@@ -468,6 +468,53 @@
           "height": 7,
           "kind": "Markdown",
           "note": "The controller measures each load as the step in the bank's current when it switches that load, with no charge coming in and nothing else switching. It keeps the latest figure for each and publishes it on every pass, so a figure stays in the table until a newer one replaces it.\n\nThe cameras are measured at night and by day apart, because their infrared lights draw at night. A switch in twilight is not measured. The far cameras start five minutes after the near ones, so each group's start is a step of its own.\n\n**Base load** is the bank's mean draw over the ten minutes after every relay load has been off for ten. The recorder is wired around its relay, so it is part of the base load.\n\nThe pump is measured as it starts, with the inverter that starts just before it.\n\nValues from tests made by hand:\n\n| Load | A | Measured |\n|---|---|---|\n| Pump moving water, with inverter | 46.4 | 2026-11-14, controller run |\n| Pump running dry, with inverter | 17.4 | 2026-11-14, controller run |\n| Far cameras by day | 2.0 | 2026-11-14, walk-down |\n| Near cameras by day | 2.4 | 2026-11-14, walk-down, hand reading |\n| Base load by day | 1.6 | 2026-11-14, walk-down, hand reading |\n| Far cameras at night | 2.9 | 2026-11-14, walk-down |\n| Near cameras at night | 3.4 | 2026-11-14, walk-down |\n| Base load at night | 1.8 | 2026-11-14, walk-down |\n"
+        },
+        {
+          "name": "Time the bank has read full",
+          "xPos": 0,
+          "yPos": 23,
+          "width": 12,
+          "height": 3,
+          "kind": "Xy",
+          "queries": [
+            {
+              "query": "// How long the bank has read full in every place the controller checks: the\n// shunt's voltage high, its current at a tail, and the Chins at 100%. When it\n// passes the controller's hold and the shunt still reads under its limit, the\n// controller counts the shunt's state of charge as due a reset. See\n// monitoring/control/resync.py.\n\nfrom(bucket: \"raw\")\n    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\"\n                and\n                r.device == \"control\"\n                and\n                r._field == \"resync_full_seconds\",\n    )\n    |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)\n    |> map(fn: (r) => ({_time: r._time, _value: r._value / 60.0, _field: \"minutes full\"}))\n    |> group(columns: [\"_field\"])\n"
+            }
+          ],
+          "geom": "line",
+          "xCol": "_time",
+          "yCol": "_value",
+          "position": "overlaid",
+          "colors": [
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#31C0F6"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#A500A5"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#FF7E27"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "label": "min",
+              "base": "10",
+              "scale": "linear"
+            }
+          ]
         }
       ]
     }

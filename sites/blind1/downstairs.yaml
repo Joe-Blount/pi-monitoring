@@ -50,16 +50,6 @@ battery:
     - {name: weize_a,  capacity_ah: 100, bms_amps: 100, monitored: false}
     - {name: weize_b,  capacity_ah: 100, bms_amps: 100, monitored: false}
 
-  soc_sources: [corrected, bms]
-  stale_after: 10m
-
-  # All three packs self-heat, so heater current inflates the shunt's figure
-  # while charging in the cold.
-  resync_on_full: true
-  full_when:
-    charge_state_in: [float]
-    bms_reports_full: true
-
 
 devices:
 
@@ -210,6 +200,28 @@ control:
     # nothing; its draw is part of the base load until it is rewired.
     wired_around: [nvr]
     state_file: /var/lib/monitoring/blind1-loads.json
+
+  # When the shunt's count is due a reset to 100%. The shunt drifts, and a
+  # bank that is full says so in three places: the shunt reads a high
+  # voltage, its current has fallen to a tail, and the pack's BMS reports
+  # 100%. All three, held for hold, with the shunt reading under
+  # shunt_soc_below, publish resync_due. This only reports: nothing is
+  # written to the shunt. Heater current from the self-heating packs counts
+  # as charge in the shunt but not in the pack's own figure, so the pack is
+  # the one to trust at the top. volts_above is a first guess to settle from
+  # a full charge on the generator. See monitoring/control/resync.py.
+  resync:
+    sources:
+      shunt_soc: {device: shunt, field: state_of_charge_pct}
+      shunt_volts: {device: shunt, field: shunt_volts}
+      shunt_amps: {device: shunt, field: shunt_amps}
+      pack_soc: {device: bms, field: state_of_charge_pct}
+    volts_above: 14.0
+    amps_within: 1.0
+    pack_soc_at_least: 100
+    shunt_soc_below: 99
+    hold: 5m
+    stale_after: 3m
 
   loads:
 

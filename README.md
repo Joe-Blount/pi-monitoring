@@ -59,6 +59,7 @@ monitoring/
     decide.py        the decision: a snapshot in, what each load should do out
     loop.py          the service: reads, decides, drives the relays, publishes
     meter.py         what each load draws, measured where it is switched
+    resync.py        when the shunt's state of charge is due a reset to 100%
     irrigation.py    the inverter and pump sequence
     sun.py           sunrise and sunset, for windows measured from them
     page.py          the override page

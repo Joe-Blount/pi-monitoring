@@ -97,7 +97,7 @@ DAY_SECONDS = 86400.0
 #: since restarted at zero, so keeping them would hold a dwell for as long as
 #: the machine had previously been up. A path here could only move the writes
 #: onto the card in exchange for state that is thrown away on arrival.
-CONTROL_KEYS = {"enabled", "loads", "loop_interval", "meter",
+CONTROL_KEYS = {"enabled", "loads", "loop_interval", "meter", "resync",
                 "relay_trigger", "spare_pins"}
 
 #: Keys this module answers for itself, with the reason an operator needs.
@@ -129,6 +129,11 @@ SOURCE_KEYS = {"device", "field"}
 
 #: The keys of a control block's meter. See monitoring/control/meter.py.
 METER_KEYS = {"shunt", "charge", "wired_around", "state_file"}
+
+#: The keys of a control block's resync. See monitoring/control/resync.py.
+RESYNC_KEYS = {"sources", "volts_above", "amps_within", "pack_soc_at_least",
+               "shunt_soc_below", "hold", "stale_after"}
+RESYNC_SOURCES = ("shunt_soc", "shunt_volts", "shunt_amps", "pack_soc")
 
 #: Keys an irrigation load may carry, and the keys of each of its blocks.
 IRRIGATION_KEYS = {"type", "enabled", "on_stale_data", "inverter", "pump",
@@ -1023,6 +1028,55 @@ def load_meter(node, loads):
             if isinstance(part, dict)])
     return {"shunt": shunt, "charge": charge, "wired_around": list(wired),
             "running_undriven": running_undriven, "state_file": state_file}
+
+
+def load_resync(node):
+    """The node's shunt reset detector, or None when its control block has
+    none.
+
+    `sources` names the four readings: the shunt's state of charge, volts
+    and current, and the pack's state of charge. A reset is due once the
+    volts are above `volts_above`, the current is within `amps_within` of
+    zero either way, the pack is at least `pack_soc_at_least`, and the shunt
+    reads below `shunt_soc_below`. The first three are held for `hold`, all
+    on readings no older than `stale_after`.
+    """
+    raw = node.control.get("resync")
+    if raw is None:
+        return None
+    where = "control resync"
+    _only(where, raw, RESYNC_KEYS)
+    _required(where, raw, "sources", "volts_above", "amps_within",
+              "pack_soc_at_least", "shunt_soc_below", "hold", "stale_after")
+    named = raw["sources"]
+    _only(where + " sources", named, set(RESYNC_SOURCES))
+    _required(where + " sources", named, *RESYNC_SOURCES)
+    devices = {device.name for device in node.devices if device.enabled}
+    out = {key: _source("%s sources %s" % (where, key), named[key], devices)
+           for key in RESYNC_SOURCES}
+    out["volts_above"] = _number(where, raw["volts_above"], "volts_above")
+    out["amps_within"] = _number(where, raw["amps_within"], "amps_within")
+    if out["amps_within"] < 0:
+        _fail(where, "amps_within cannot be negative")
+    out["pack_soc_at_least"] = _number(where, raw["pack_soc_at_least"],
+                                       "pack_soc_at_least")
+    if not 50 <= out["pack_soc_at_least"] <= 100:
+        _fail(where, "pack_soc_at_least must be from 50 to 100, found %r; "
+                     "below 50 a pack that is not full would count as full"
+                     % (raw["pack_soc_at_least"],))
+    out["shunt_soc_below"] = _number(where, raw["shunt_soc_below"],
+                                     "shunt_soc_below")
+    if not 0 < out["shunt_soc_below"] <= 100:
+        _fail(where, "shunt_soc_below must be above 0 and at most 100, "
+                     "found %r" % (raw["shunt_soc_below"],))
+    out["hold"] = _duration(where, raw["hold"], "hold", allow_zero=False)
+    out["stale_after"] = _duration(where, raw["stale_after"], "stale_after",
+                                   allow_zero=False)
+    if out["stale_after"] >= out["hold"]:
+        _fail(where, "stale_after must be shorter than hold: a reading as "
+                     "old as the hold would prove the whole hold by "
+                     "itself")
+    return out
 
 
 def outputs(load):

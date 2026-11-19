@@ -51,26 +51,6 @@ battery:
     - {name: pack_a,     capacity_ah: 100, bms_amps: 100, monitored: false}
     - {name: pack_b,     capacity_ah: 100, bms_amps: 100, monitored: false}
 
-  # Where state of charge comes from, in priority order. The first source with
-  # a reading newer than stale_after wins.
-  #
-  #   corrected  the project's own figure: the shunt integrated, but
-  #              resynchronized to full on a detected full event
-  #   bms        whatever the smart pack reports
-  #   shunt_raw  the shunt's own figure, kept for comparison, not for control
-  soc_sources: [corrected, bms]
-  stale_after: 10m
-
-  # Self-heating packs corrupt a coulomb counter: while charging in the cold,
-  # heater current passes through the shunt and is counted as charge entering
-  # the battery when it actually left as heat. The shunt therefore reads high
-  # in exactly the season when accuracy matters. The fix is to resynchronize
-  # on a full event detected WITHOUT the shunt.
-  resync_on_full: true
-  full_when:
-    charge_state_in: [float]
-    bms_reports_full: true
-
 
 # ---------------------------------------------------------------------------
 # Devices

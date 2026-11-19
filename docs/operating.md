@@ -406,6 +406,22 @@ It shows:
   [docs/queries/blind1-loads.flux](queries/blind1-loads.flux), and the
   meter is [monitoring/control/meter.py](../monitoring/control/meter.py).
 
+- **The shunt's reset check.** The shunt counts amp-hours and drifts, so
+  its state of charge needs setting to 100% when the bank is full. The
+  controller decides when, from readings it already has. The bank reads full
+  when the shunt's voltage is above `volts_above`, its current is within
+  `amps_within` of zero, and the pack's BMS is at `pack_soc_at_least`, all on
+  readings no older than `stale_after`. After it has read full for `hold`, a
+  reset is due whenever the shunt still reads under `shunt_soc_below`. The
+  cell "Time the bank has read full" graphs that time in minutes. The check
+  only reports. It writes nothing to the shunt, so a reset is made by hand in
+  the shunt's app until the check has been watched through real charges. Pick
+  `volts_above` from the voltage the bank holds at the end of a full charge.
+  The check keeps nothing across a restart of the controller, so the bank
+  has to read full for the whole `hold` again afterward. A node file with no
+  `resync` block does no check. The check is
+  [monitoring/control/resync.py](../monitoring/control/resync.py).
+
 The supply and state of charge graphs follow the dashboard's time range. The
 daily cells start at the midnight on or before the range's start and run
 through today. The
@@ -725,6 +741,10 @@ the point with no `load` tag:
 | `clock_reason` | Why it is, or is not. |
 | `passes` | How many decision passes the controller has made since it started. |
 | `loop_monotonic` | Its own uptime clock, in seconds. Not a wall time. |
+| `resync_readings_fresh` | `1.0` when all four readings the shunt reset check needs are fresh. `0.0` means the check cannot see the bank, which reads the same in the other two fields as a bank that is not full. Only on a node with a `resync` block. |
+| `resync_full_seconds` | How long the bank has read full, in seconds. `0.0` when it does not. |
+| `resync_due` | `1.0` while the bank has read full for the hold and the shunt still reads under its limit. |
+| `resync_due_at` | The epoch seconds at which a reset last became due, stamped once the clock is trusted, counted back to the pass the reset became due on. Absent until a reset has been due since the controller started. |
 | `published_age_seconds` | How long ago the controller wrote what the collector just read, measured by the collector. A loop that has wedged shows here as an age that keeps growing while every other field holds still. |
 
 When the controller has published nothing, or what it published is from a

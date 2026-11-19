@@ -32,11 +32,14 @@ class FakeDevice:
 
 
 class FakeNode:
-    def __init__(self, loads, devices=("bms", "mppt", "shunt"), meter=None):
+    def __init__(self, loads, devices=("bms", "mppt", "shunt"), meter=None,
+                 resync=None):
         self.devices = [FakeDevice(name) for name in devices]
         self.control = {"loads": loads, "relay_trigger": "high"}
         if meter is not None:
             self.control["meter"] = meter
+        if resync is not None:
+            self.control["resync"] = resync
 
 
 LADDER = {
@@ -66,7 +69,8 @@ def reading(soc=60.0, cell=3.30, age=1.0):
 
 
 def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
-          switches=None, loads=None, boot=BOOT, prune=None, meter=None):
+          switches=None, loads=None, boot=BOOT, prune=None, meter=None,
+          resync=None):
     """A loop whose world is entirely under the test's control."""
     pin = relay.Pretend(23, relay.ENERGIZE_TO_SHED, relay.HIGH)
     published = {}
@@ -76,7 +80,8 @@ def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
              else reading()}
 
     machine = loop.Loop(
-        FakeNode(loads or {"cameras": CAMERAS}, meter=meter), LOCATION, ZONE,
+        FakeNode(loads or {"cameras": CAMERAS}, meter=meter, resync=resync),
+        LOCATION, ZONE,
         relays={"cameras": pin},
         now=lambda: state["now"],
         monotonic=lambda: state["mono"],
@@ -1034,3 +1039,121 @@ def test_a_restart_right_after_the_heat_came_on_does_not_count_the_outage(
     restarted, pin, _ = garage_heating_loop(tmp_path, world)
     restarted.once()
     assert pin.levels == [True]
+
+
+# -- the shunt reset detector ------------------------------------------------
+
+def resyncing():
+    return {
+        "sources": {
+            "shunt_soc": {"device": "shunt", "field": "state_of_charge_pct"},
+            "shunt_volts": {"device": "shunt", "field": "shunt_volts"},
+            "shunt_amps": {"device": "shunt", "field": "shunt_amps"},
+            "pack_soc": {"device": "bms", "field": "state_of_charge_pct"},
+        },
+        "volts_above": 14.0, "amps_within": 1.0, "pack_soc_at_least": 100,
+        "shunt_soc_below": 99, "hold": "5m", "stale_after": "3m",
+    }
+
+
+def full_bank(volts=14.3):
+    out = reading(soc=100.0)
+    out["shunt"] = {"fields": {"shunt_volts": volts, "shunt_amps": 0.3,
+                               "state_of_charge_pct": 96.0},
+                    "age_seconds": 10.0}
+    return out
+
+
+def test_a_bank_that_stays_full_is_published_as_due_a_reset(tmp_path):
+    machine, pin, published, state = build(tmp_path, resync=resyncing())
+    for mono in range(0, 400, 10):
+        state["mono"] = float(mono)
+        state["readings"] = full_bank()
+        machine.once()
+    assert published["fields"]["resync_due"] == 1.0
+    assert published["fields"]["resync_due_at"] > 0.0
+
+
+def test_a_bank_that_is_not_full_is_published_as_not_due(tmp_path):
+    machine, pin, published, state = build(tmp_path, resync=resyncing())
+    for mono in range(0, 400, 10):
+        state["mono"] = float(mono)
+        state["readings"] = full_bank(volts=13.4)
+        machine.once()
+    assert published["fields"]["resync_due"] == 0.0
+    assert "resync_due_at" not in published["fields"]
+
+
+def test_a_node_with_no_resync_publishes_no_resync_fields(tmp_path):
+    machine, _, published, _ = build(tmp_path)
+    machine.once()
+    assert not [k for k in published["fields"] if k.startswith("resync")]
+
+
+def test_a_dry_run_leaves_the_detector_unchanged(tmp_path):
+    machine, _, published, state = build(tmp_path, resync=resyncing())
+    for mono in range(0, 400, 10):
+        state["mono"] = float(mono)
+        state["readings"] = full_bank()
+        machine.once(persist=False)
+    state["mono"] = 400.0
+    state["readings"] = full_bank()
+    machine.once()
+    assert published["fields"]["resync_full_seconds"] == 0.0
+    assert published["fields"]["resync_due"] == 0.0
+
+
+def test_a_failing_detector_is_reported_once_and_never_stops_the_loop(
+        tmp_path, capsys):
+    machine, pin, published, state = build(tmp_path, resync=resyncing())
+    for mono in range(0, 400, 10):
+        state["mono"] = float(mono)
+        state["readings"] = full_bank()
+        machine.once()
+    assert published["fields"]["resync_due"] == 1.0
+
+    def broken(*_):
+        raise ValueError("no good")
+    machine._resync.observe = broken
+    driven = len(pin.levels)
+    for mono in range(400, 430, 10):
+        state["mono"] = float(mono)
+        machine.once()
+    assert len(pin.levels) == driven + 3
+    assert capsys.readouterr().err.count("shunt reset check: no good") == 1
+    assert not [k for k in published["fields"] if k.startswith("resync")]
+
+    del machine._resync.observe
+    state["mono"] = 430.0
+    state["readings"] = full_bank()
+    machine.once()
+    assert published["fields"]["resync_due"] == 0.0
+    assert published["fields"]["resync_full_seconds"] == 0.0
+
+
+def test_a_detector_whose_fields_fail_never_stops_the_loop(tmp_path, capsys):
+    machine, pin, published, state = build(tmp_path, resync=resyncing())
+
+    def broken(_mono):
+        raise ValueError("no fields")
+    machine._resync.fields = broken
+    driven = len(pin.levels)
+    for mono in range(0, 30, 10):
+        state["mono"] = float(mono)
+        state["readings"] = full_bank()
+        machine.once()
+    assert len(pin.levels) == driven + 3
+    assert "shunt reset check: no fields" in capsys.readouterr().err
+    assert not [k for k in published["fields"] if k.startswith("resync")]
+
+
+def test_a_reset_due_on_an_untrusted_clock_is_published_without_a_moment(
+        tmp_path):
+    machine, _, published, state = build(
+        tmp_path, resync=resyncing(), trusted=False)
+    for mono in range(0, 400, 10):
+        state["mono"] = float(mono)
+        state["readings"] = full_bank()
+        machine.once()
+    assert published["fields"]["resync_due"] == 1.0
+    assert "resync_due_at" not in published["fields"]

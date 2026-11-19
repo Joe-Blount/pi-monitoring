@@ -32,7 +32,8 @@ import datetime
 import os
 import sys
 
-from . import clock, decide, files, meter, override, relay, spec, sun
+from . import (clock, decide, files, meter, override, relay, resync, spec,
+               sun)
 
 
 class LoopError(RuntimeError):
@@ -110,6 +111,11 @@ class Loop:
         self._meter = None if metered is None else meter.Meter(
             metered, self.specs, files.read_json(metered["state_file"]))
         self._meter_failing = False
+        # Whether the shunt's count is due a reset to 100%. It only reports.
+        resyncing = spec.load_resync(node)
+        self._resync = None if resyncing is None else resync.Resync(resyncing)
+        self._resync_failing = False
+        self._resync_fields = {}
         self.started = self._monotonic()
         self.passes = 0
         #: The level this process has driven on each pin. Not the stored
@@ -196,6 +202,8 @@ class Loop:
                               mono_now, verdict, suns)
 
         self.passes += 1
+        if persist and self._resync is not None:
+            self._watch_resync(readings, mono_now, local_now, verdict)
         if persist:
             files.write_state(self.state, self._state_path, boot=self._boot)
             self._save_persisted()
@@ -228,6 +236,23 @@ class Loop:
             if not self._meter_failing:
                 sys.stderr.write("load meter: %s\n" % exc)
             self._meter_failing = True
+
+    def _watch_resync(self, readings, mono_now, local_now, verdict):
+        """Give the reset detector this pass. A failure is reported and
+        otherwise ignored: controlling is the job."""
+        try:
+            self._resync.observe(
+                mono_now, local_now.timestamp() if verdict.trusted else None,
+                readings)
+            self._resync_fields = self._resync.fields(mono_now)
+            self._resync_failing = False
+        except Exception as exc:
+            # The hold has not seen this pass, so it starts again.
+            self._resync.lost()
+            self._resync_fields = {}
+            if not self._resync_failing:
+                sys.stderr.write("shunt reset check: %s\n" % exc)
+            self._resync_failing = True
 
     def _prune_expired(self, switches, now_epoch):
         """Take forces past their expiry out of the switches file.
@@ -433,6 +458,7 @@ class Loop:
             loads[name] = load
         document = {"fields": fields, "loads": loads,
                     "monotonic": float(mono_now), "boot_id": self._boot}
+        fields.update(self._resync_fields)
         if self._meter is not None:
             fields.update(self._meter.base_fields())
             # Apart from the loads, so a load the node file disables still

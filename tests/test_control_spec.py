@@ -1311,3 +1311,71 @@ def test_a_disabled_load_whose_fail_safe_runs_it_is_listed_as_running():
 
 def test_a_disabled_load_wired_around_its_relay_is_part_of_the_base_load():
     assert spec.load_meter(meter_node(), {})["running_undriven"] == []
+
+
+# -- the shunt reset detector ---------------------------------------------
+
+RESYNC = {
+    "sources": {
+        "shunt_soc": {"device": "shunt", "field": "state_of_charge_pct"},
+        "shunt_volts": {"device": "shunt", "field": "shunt_volts"},
+        "shunt_amps": {"device": "shunt", "field": "shunt_amps"},
+        "pack_soc": {"device": "bms", "field": "state_of_charge_pct"},
+    },
+    "volts_above": 14.0,
+    "amps_within": 1.0,
+    "pack_soc_at_least": 100,
+    "shunt_soc_below": 99,
+    "hold": "5m",
+    "stale_after": "3m",
+}
+
+
+def resync_node(**changes):
+    node = FakeNode({"cameras": CAMERAS}, devices=("bms", "mppt", "shunt"))
+    raw = dict(RESYNC, **changes)
+    node.control["resync"] = {k: v for k, v in raw.items() if v is not None}
+    return node
+
+
+def test_a_node_with_no_resync_checks_nothing():
+    assert spec.load_resync(FakeNode({"cameras": CAMERAS})) is None
+
+
+def test_the_resync_block_parses():
+    parsed = spec.load_resync(resync_node())
+    assert parsed["shunt_soc"] == RESYNC["sources"]["shunt_soc"]
+    assert parsed["pack_soc"] == RESYNC["sources"]["pack_soc"]
+    assert parsed["volts_above"] == 14.0
+    assert parsed["pack_soc_at_least"] == 100.0
+    assert parsed["hold"] == 300.0
+    assert parsed["stale_after"] == 180.0
+
+
+@pytest.mark.parametrize("changes, words", [
+    ({"volts_above": None}, "volts_above"),
+    ({"hold": None}, "hold"),
+    ({"hold": "-5m"}, "hold"),
+    ({"hold": "0s"}, "hold"),
+    ({"hold": "3m"}, "stale_after"),
+    ({"hold": "2m"}, "stale_after"),
+    ({"pack_soc_at_least": 10}, "pack_soc_at_least"),
+    ({"pack_soc_at_least": 1000}, "pack_soc_at_least"),
+    ({"stale_after": "0s"}, "stale_after"),
+    ({"amps_within": -1}, "amps_within"),
+    ({"shunt_soc_below": 0}, "shunt_soc_below"),
+    ({"shunt_soc_below": 101}, "shunt_soc_below"),
+    ({"volts_above": True}, "volts_above"),
+    ({"write": True}, "write"),
+    ({"sources": dict(RESYNC["sources"],
+                      pack_soc={"device": "nowhere",
+                                "field": "state_of_charge_pct"})},
+     "nowhere"),
+    ({"sources": {k: v for k, v in RESYNC["sources"].items()
+                  if k != "shunt_volts"}}, "shunt_volts"),
+])
+def test_a_resync_block_that_could_not_decide_honestly_is_refused(
+        changes, words):
+    with pytest.raises(spec.SpecError) as raised:
+        spec.load_resync(resync_node(**changes))
+    assert words in str(raised.value)

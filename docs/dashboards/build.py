@@ -132,6 +132,28 @@ from(bucket: "raw")
     |> group(columns: ["_field"])
 """
 
+FULL_FOR = """\
+// How long the bank has read full in every place the controller checks: the
+// shunt's voltage high, its current at a tail, and the Chins at 100%. When it
+// passes the controller's hold and the shunt still reads under its limit, the
+// controller counts the shunt's state of charge as due a reset. See
+// monitoring/control/resync.py.
+
+from(bucket: "raw")
+    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs"
+                and
+                r.device == "control"
+                and
+                r._field == "resync_full_seconds",
+    )
+    |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)
+    |> map(fn: (r) => ({_time: r._time, _value: r._value / 60.0, _field: "minutes full"}))
+    |> group(columns: ["_field"])
+"""
+
 # The Chins reports its own current and the shunt the whole bank's. The
 # Weize pair has no meter of its own, so its share is the difference.
 PACK_AMPS = """\
@@ -505,6 +527,7 @@ def build():
         (6, 13, 6, 3, xy("Share of the bank's current", PACK_SHARE, "%")),
         (0, 16, 7, 7, loads_table()),
         (7, 16, 5, 7, note("How loads are measured", LOADS_NOTE)),
+        (0, 23, 12, 3, xy("Time the bank has read full", FULL_FOR, "min")),
     ]
     return dashboard(
         "blind-energy", "Blind energy",
