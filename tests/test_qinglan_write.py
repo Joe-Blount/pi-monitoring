@@ -163,8 +163,11 @@ def test_a_damaged_record_cannot_vouch_for_the_twenty_hours(tmp_path, damage):
     ask(tmp_path, 70)
     out = driver(tmp_path, transport).read()
     assert transport.written == []
-    assert "cannot be read" in out.get("soc_write_refused", "cannot be read")
     assert not (tmp_path / "request.json").exists()
+    assert out["soc_write_refused"].endswith("cannot be read")
+    ask(tmp_path, 70, at=NOW + 5400 - 60)
+    driver(tmp_path, transport, now=NOW + 5400).read()
+    assert transport.written == []
 
 
 def test_a_missing_record_is_no_history(tmp_path):
@@ -314,3 +317,48 @@ def test_a_read_never_sends_the_write_prefix():
     driver_.read()
     assert all(written[0] != qinglan.WRITE_PREFIX
                for written in client.writes)
+
+
+def test_a_damaged_record_keeps_refusing_after_the_first_request(tmp_path):
+    transport = Transport(fx.real_messages())
+    (tmp_path / "record.json").write_text("{not json")
+    ask(tmp_path, 70)
+    driver(tmp_path, transport).read()
+    ask(tmp_path, 70, at=NOW + 5400 - 60)
+    driver(tmp_path, transport, now=NOW + 5400).read()
+    assert transport.written == []
+
+
+@pytest.mark.parametrize("body", [
+    '{"last_write_at": NaN, "last_write_percent": NaN}',
+    '{"last_write_at": Infinity}',
+    '{"last_write_at": 1e400}',
+    '{"last_write_at": 5.0, "last_write_percent": NaN}'])
+def test_a_record_value_that_is_not_a_finite_number_is_not_published(
+        tmp_path, body):
+    transport = Transport(fx.real_messages())
+    (tmp_path / "record.json").write_text(body)
+    out = driver(tmp_path, transport).read()
+    import math
+    assert all(math.isfinite(v) for v in out.values()
+               if isinstance(v, float))
+
+
+def test_a_request_time_too_large_to_convert_is_refused_and_removed(tmp_path):
+    transport = Transport(fx.real_messages())
+    (tmp_path / "request.json").write_text(
+        '{"percent": 70, "requested_at": %s}' % ("9" * 400))
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert not (tmp_path / "request.json").exists()
+    assert "too old" in out["soc_write_refused"]
+
+
+def test_a_failure_while_the_frame_is_going_out_counts_as_sent():
+    class Dies(fx.FakeClient):
+        async def write_gatt_char(self, _uuid, data, response=True):
+            self.writes.append(bytes(data))
+            raise RuntimeError("link dropped mid write")
+    client = Dies("C8:47:80:52:16:A9", 1.0)
+    assert transport_using(client).write(70) is False
+    assert client.writes == [qinglan.soc_write_frame(ADDRESS, 70)]

@@ -96,7 +96,7 @@ devices:
       # The one write this driver can make: lowering the shunt's count when
       # the load controller leaves a request (see resync clamp below). The
       # driver lowers the count only, once in twenty hours, on a request
-      # under an hour old, and keeps what it did in the record file.
+      # under ten minutes old, and keeps what it did in the record file.
       soc_request_file: /run/monitoring/shunt-soc-request.json
       soc_record_file: /var/lib/monitoring/shunt-soc-write.json
       # Current is published signed, positive into the battery, the same

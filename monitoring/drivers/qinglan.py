@@ -247,7 +247,7 @@ MIN_WRITE_PCT, MAX_WRITE_PCT = 1, 99
 #: most a write may lower the count by. A request is acted on at a poll, so
 #: ten minutes is several polls. The drop limit is a last check on a ceiling
 #: drawn from a pack that misreports: a count too far from the shunt's own is
-#: corrected over several days, not in one write.
+#: refused, and corrected by hand.
 REQUEST_MAX_AGE = 600.0
 MIN_WRITE_GAP = 20 * 3600.0
 MAX_DROP_PCT = 40
@@ -485,7 +485,7 @@ class QinlanDriver(Driver):
         """
         try:
             return self._serve(live)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, OverflowError) as exc:
             sys.stderr.write("state of charge request: %s\n" % exc)
             return {}
 
@@ -499,9 +499,13 @@ class QinlanDriver(Driver):
                       if damaged else self._refusal(request, live, record,
                                                     now))
             if reason is not None:
-                record = dict(record, last_refusal=reason,
-                              last_refusal_at=now)
-                self._keep(record)
+                refused = dict(record, last_refusal=reason,
+                               last_refusal_at=now)
+                if not damaged:
+                    # A damaged record is left as it is, so that it keeps
+                    # refusing until it is repaired.
+                    self._keep(refused)
+                record = refused
                 _remove(self.request_file)
             else:
                 record = self._write_attempt(request, live, record, now)
@@ -536,19 +540,16 @@ class QinlanDriver(Driver):
     @staticmethod
     def _published(record):
         fields = {}
-        wrote = record.get("last_write_at")
-        if isinstance(wrote, (int, float)) and not isinstance(wrote, bool):
-            fields["soc_write_at"] = float(wrote)
-            percent = record.get("last_write_percent")
-            if isinstance(percent, (int, float)) and not isinstance(
-                    percent, bool):
-                fields["soc_write_percent"] = float(percent)
-        refused = record.get("last_refusal_at")
+        wrote = _number(record.get("last_write_at"))
+        if wrote is not None:
+            fields["soc_write_at"] = wrote
+            percent = _number(record.get("last_write_percent"))
+            if percent is not None:
+                fields["soc_write_percent"] = percent
+        refused = _number(record.get("last_refusal_at"))
         if (isinstance(record.get("last_refusal"), str)
-                and isinstance(refused, (int, float))
-                and not isinstance(refused, bool)
-                and (not isinstance(wrote, (int, float))
-                     or refused > wrote)):
+                and refused is not None
+                and (wrote is None or refused > wrote)):
             fields["soc_write_refused"] = record["last_refusal"]
         return fields
 
@@ -559,9 +560,8 @@ class QinlanDriver(Driver):
                 or not MIN_WRITE_PCT <= percent <= MAX_WRITE_PCT):
             return "the request does not name a whole percent from %d to %d" % (
                 MIN_WRITE_PCT, MAX_WRITE_PCT)
-        asked = request.get("requested_at")
-        if (isinstance(asked, bool) or not isinstance(asked, (int, float))
-                or not 0 <= now - asked <= REQUEST_MAX_AGE):
+        asked = _number(request.get("requested_at"))
+        if asked is None or not 0 <= now - asked <= REQUEST_MAX_AGE:
             return "the request is missing its time or is too old"
         current = live.get("state_of_charge_pct")
         implied = live.get("implied_state_of_charge_pct")
@@ -577,8 +577,8 @@ class QinlanDriver(Driver):
                     % MAX_DROP_PCT)
         last = record.get("last_write_at")
         if last is not None:
-            if (isinstance(last, bool) or not isinstance(last, (int, float))
-                    or not last == last):
+            last = _number(last)
+            if last is None:
                 return "the record of the last write cannot be read"
             if now - last < MIN_WRITE_GAP:
                 return "the count was written less than twenty hours ago"
@@ -628,6 +628,18 @@ def _read_json(path):
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def _number(value):
+    """A finite number as a float, or None for anything else, including a
+    value too large to convert."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if number == number and abs(number) != float("inf") else None
 
 
 def _read_record(path):
@@ -742,8 +754,10 @@ class _BleakTransport:
         try:
             async with connected(self._client()) as client:
                 await client.start_notify(IO_UUID, on_notify)
-                await client.write_gatt_char(IO_UUID, frame, response=True)
+                # From here the frame may reach the device, whatever happens
+                # to the call, so a failure is no longer a failure to send.
                 self._sent = True
+                await client.write_gatt_char(IO_UUID, frame, response=True)
                 try:
                     gaps = 0
                     while (bytes(frame) not in bytes(buffer)
