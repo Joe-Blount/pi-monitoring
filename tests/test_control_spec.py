@@ -1457,3 +1457,25 @@ def test_a_load_name_cannot_start_with_an_underscore(tmp_path):
     node = config.load(str(path), known_drivers=driver_registry.names())
     with pytest.raises(spec.SpecError):
         spec.load_control(node)
+
+
+def test_a_clamp_takes_a_request_file_and_a_default_retry():
+    parsed = spec.load_resync(ceiling_node(
+        clamp={"request_file": "/run/x/request.json"}))
+    assert parsed["clamp"] == {"request_file": "/run/x/request.json",
+                               "retry": 3600.0}
+    assert spec.load_resync(ceiling_node())["clamp"] is None
+
+
+@pytest.mark.parametrize("clamp", [
+    {}, {"request_file": "relative.json"}, {"request_file": 5},
+    {"request_file": "/x", "retry": 0}, {"request_file": "/x", "other": 1},
+    "yes"])
+def test_a_clamp_with_wrong_settings_is_refused(clamp):
+    with pytest.raises(spec.SpecError):
+        spec.load_resync(ceiling_node(clamp=clamp))
+
+
+def test_a_clamp_needs_a_ceiling_to_ask_for():
+    with pytest.raises(spec.SpecError):
+        spec.load_resync(resync_node(clamp={"request_file": "/x"}))

@@ -1668,3 +1668,102 @@ def test_a_removal_that_could_not_read_the_file_stays_pending(tmp_path):
     machine.once()
     machine.once()
     assert len(attempts) == 2 and attempts[-1] == ["cameras"]
+
+
+# -- lowering the shunt's count ------------------------------------------------
+
+def clamping(tmp_path, **clamp):
+    request = tmp_path / "request.json"
+    block = dict(resyncing(), clamp=dict({"request_file": str(request)},
+                                         **clamp))
+    packs = {"packs": [
+        {"name": "chins", "capacity_ah": 320, "monitored": True},
+        {"name": "other", "capacity_ah": 200, "monitored": False}]}
+    machine, _, published, state = build(tmp_path, resync=block,
+                                         battery=packs)
+    return machine, published, state, request
+
+
+def feed(machine, state, start, stop, shunt_soc=92.0, pack=50.0, step=10):
+    for mono in range(start, stop, step):
+        state["mono"] = float(mono)
+        out = reading(soc=pack)
+        out["shunt"] = {"fields": {"shunt_volts": 13.0, "shunt_amps": -3.0,
+                                   "state_of_charge_pct": shunt_soc},
+                        "age_seconds": 10.0}
+        state["readings"] = out
+        machine.once()
+
+
+def test_a_shunt_over_the_ceiling_for_the_hold_leaves_a_request(tmp_path):
+    machine, published, state, request = clamping(tmp_path)
+    feed(machine, state, 0, 290)
+    assert not request.exists()
+    feed(machine, state, 290, 400)
+    asked = json.loads(request.read_text())
+    assert asked["percent"] == 69
+    assert asked["reason"] == "ceiling"
+    assert asked["requested_at"] == pytest.approx(
+        state["now"].timestamp(), abs=1)
+    assert published["fields"]["resync_clamp_percent"] == 69.0
+    assert published["fields"]["resync_clamp_requested_at"] == asked[
+        "requested_at"]
+
+
+def test_one_request_waits_and_a_new_one_waits_for_the_retry(tmp_path):
+    machine, _, state, request = clamping(tmp_path, retry="1h")
+    feed(machine, state, 0, 400)
+    assert request.exists()
+    request.unlink()
+    feed(machine, state, 400, 3800)
+    assert not request.exists()
+    feed(machine, state, 3800, 4000)
+    assert request.exists()
+    request.unlink()
+    feed(machine, state, 4000, 4300)
+    assert not request.exists()
+
+
+def test_a_shunt_under_the_ceiling_leaves_no_request(tmp_path):
+    machine, published, state, request = clamping(tmp_path)
+    feed(machine, state, 0, 600, shunt_soc=70.0)
+    assert not request.exists()
+    assert "resync_clamp_percent" not in published["fields"]
+
+
+def test_no_request_is_left_without_a_trusted_clock(tmp_path):
+    request = tmp_path / "request.json"
+    block = dict(resyncing(), clamp={"request_file": str(request)})
+    packs = {"packs": [
+        {"name": "chins", "capacity_ah": 320, "monitored": True},
+        {"name": "other", "capacity_ah": 200, "monitored": False}]}
+    machine, _, _, state = build(tmp_path, resync=block, battery=packs,
+                                 trusted=False)
+    feed(machine, state, 0, 600)
+    assert not request.exists()
+
+
+def test_a_node_with_no_clamp_leaves_no_request(tmp_path):
+    packs = {"packs": [
+        {"name": "chins", "capacity_ah": 320, "monitored": True},
+        {"name": "other", "capacity_ah": 200, "monitored": False}]}
+    machine, _, published, state = build(
+        tmp_path, resync=resyncing(), battery=packs)
+    feed(machine, state, 0, 600)
+    assert not any(tmp_path.glob("request*.json"))
+    assert "resync_clamp_percent" not in published["fields"]
+
+
+def test_a_request_that_cannot_be_written_does_not_stop_control(
+        tmp_path, capsys):
+    request = tmp_path / "missing" / "deeper" / "request.json"
+    block = dict(resyncing(), clamp={"request_file": str(request)})
+    packs = {"packs": [
+        {"name": "chins", "capacity_ah": 320, "monitored": True},
+        {"name": "other", "capacity_ah": 200, "monitored": False}]}
+    machine, _, published, state = build(tmp_path, resync=block,
+                                         battery=packs)
+    (tmp_path / "missing").write_text("a file, not a directory")
+    feed(machine, state, 0, 500)
+    assert published["loads"]["cameras"]["powered"] in (0.0, 1.0)
+    assert "shunt reset check" in capsys.readouterr().err

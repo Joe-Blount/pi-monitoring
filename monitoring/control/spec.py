@@ -133,7 +133,9 @@ METER_KEYS = {"shunt", "charge", "wired_around", "state_file"}
 
 #: The keys of a control block's resync. See monitoring/control/resync.py.
 RESYNC_KEYS = {"sources", "volts_above", "amps_within", "pack_soc_at_least",
-               "shunt_soc_below", "hold", "stale_after", "ceiling_margin_pct"}
+               "shunt_soc_below", "hold", "stale_after", "ceiling_margin_pct",
+               "clamp"}
+CLAMP_KEYS = {"request_file", "retry"}
 RESYNC_SOURCES = ("shunt_soc", "shunt_volts", "shunt_amps", "pack_soc")
 
 #: The keys of a control block's guard. See monitoring/control/guard.py.
@@ -1098,7 +1100,32 @@ def load_resync(node):
         _fail(where, "ceiling_margin_pct must be from 0 to 50, found %r"
                      % (raw.get("ceiling_margin_pct"),))
     out["ceiling"] = _ceiling(node.battery, margin)
+    out["clamp"] = _clamp(where, raw.get("clamp"), out["ceiling"])
     return out
+
+
+def _clamp(where, raw, ceiling):
+    """The clamp block, or None when the node file has none.
+
+    A clamp asks the shunt's collector to lower the shunt's count to the
+    ceiling, so it has nothing to ask without a ceiling.
+    """
+    if raw is None:
+        return None
+    where += " clamp"
+    _only(where, raw, CLAMP_KEYS)
+    _required(where, raw, "request_file")
+    path = raw["request_file"]
+    if not isinstance(path, str) or not path.startswith("/"):
+        _fail(where, "request_file must be an absolute path, found %r"
+                     % (path,))
+    if ceiling is None:
+        _fail(where, "needs a battery block with a monitored pack and the "
+                     "capacity of every pack, since the request is the "
+                     "ceiling those give")
+    return {"request_file": path,
+            "retry": _duration(where, raw.get("retry", "1h"), "retry",
+                               allow_zero=False)}
 
 
 def load_guard(node):

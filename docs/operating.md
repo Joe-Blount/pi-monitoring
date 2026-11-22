@@ -514,8 +514,26 @@ It shows:
   The shunt's own capacity must equal the sum of the packs' capacities, or its
   percent and the ceiling are of different totals. The check follows one
   monitored pack only. It draws no
-  ceiling when the battery block names none or more than one. This also only
-  reports.
+  ceiling when the battery block names none or more than one.
+
+  With a `clamp` block under `resync`, the controller turns an over-ceiling
+  shunt into a request to lower the shunt's count. It leaves the request file
+  named by `request_file`, holding the whole percent at or under the ceiling,
+  the time, and the reason. The controller touches no device. The shunt's
+  collector reads the file on its next poll and carries the request out. The
+  shunt device's `soc_request_file` is the same path, and its
+  `soc_record_file` is where the collector keeps what it did. The write is
+  the one write the driver can make: the battery state of charge, command
+  `E6`. The driver refuses a request that does not lower the count it just
+  read, one for a percent outside 1 to 99, one over an hour old, and any
+  request less than twenty hours after the last write. A refused request is
+  removed and the reason published. A write that cannot reach the shunt is
+  tried again on later polls until the request is an hour old. The
+  controller does not leave a second request until `retry` (one hour by
+  default) has passed. Take the `clamp` block out to go back to reporting
+  only. Nothing here sets the count to 100. That stays a button in the
+  shunt's app. The shunt's own field `soc_write_at` is the time of the last
+  write, and `resync_clamp_requested_at` is the time of the last request.
   The check keeps nothing across a restart of the controller, so the bank
   has to read full for the whole `hold` again afterward. A node file with no
   `resync` block does no check. The check is
@@ -897,6 +915,7 @@ the point with no `load` tag:
 | `resync_full_seconds` | How long the bank has read full, in seconds. `0.0` when it does not. |
 | `resync_due` | `1.0` while the bank has read full for the hold and the shunt still reads under its limit. |
 | `resync_ceiling_pct` | The most the bank can hold, in percent, from the monitored pack's charge and the capacity of the other packs. Absent without a fresh pack and shunt reading, or when the battery block does not name exactly one monitored pack and a capacity for every pack. |
+| `resync_clamp_percent`, `resync_clamp_requested_at` | The percent in the last request to lower the shunt's count, and when it was left. Absent without a `clamp` block, or before the first request since the controller started. |
 | `resync_over_ceiling` | `1.0` while the shunt has read above the ceiling by more than the margin for the whole hold. Absent when the ceiling is absent, so read it with `resync_ceiling_pct`. |
 | `resync_due_at` | The epoch seconds at which a reset last became due, stamped once the clock is trusted, counted back to the pass the reset became due on. Absent until a reset has been due since the controller started. |
 | `guard_zone` | The low-battery guard's zone: `0` open, `1` limited, `2` closed. Absent on a node with no guard. |

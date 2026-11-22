@@ -61,9 +61,21 @@ The twenty-five commands that write a value are deliberately absent. They
 include the factory reset, the accumulated-data clear and the zero-current
 calibration, and sending one by mistake destroys the counter history this
 device exists to keep.
+
+One write is allowed, and only that one: the battery state of charge, command
+``E6``, sent as ``F9``, the bus address, the command and a 32-bit big-endian
+percent. It lowers the shunt's count to a figure the bank can hold, when the
+load controller leaves a request file and the shunt reads above the request.
+The write is never made on the driver's own initiative, never raises the
+count, never goes below 1 percent, is made at most once in twenty hours, and
+is refused if the request is older than an hour. Every other write command is
+still unencodable: ``soc_write_frame`` builds this one frame and nothing else.
 """
 
+import json
+import os
 import sys
+import time
 
 from ..duration import seconds as _seconds
 from .base import Driver, DriverError, connected, required, run_abandonable
@@ -218,6 +230,41 @@ def request(command, address):
             "device address %r is outside %d to %d"
             % (address, MIN_ADDRESS, MAX_ADDRESS))
     return bytes([command, address])
+
+
+#: The prefix of a write, and the one command it is allowed to carry.
+WRITE_PREFIX = 0xF9
+SOC_COMMAND = 0xE6
+
+#: The lowest and highest percent a state-of-charge write may carry. A write
+#: of 100 is the vendor application's "synchronize" button and is not sent
+#: here: this driver only ever lowers the count.
+MIN_WRITE_PCT, MAX_WRITE_PCT = 1, 99
+
+#: How long a request stays good, and the least time between two writes.
+REQUEST_MAX_AGE = 3600.0
+MIN_WRITE_GAP = 20 * 3600.0
+
+
+def soc_write_frame(address, percent):
+    """The one write this driver can encode: a battery state of charge.
+
+    Nothing else can be built. A percent that is not a whole number from
+    MIN_WRITE_PCT to MAX_WRITE_PCT, or a bus address outside the device's
+    range, is refused here, whatever the caller passes.
+    """
+    if (isinstance(percent, bool) or not isinstance(percent, int)
+            or not MIN_WRITE_PCT <= percent <= MAX_WRITE_PCT):
+        raise DriverError(
+            "a state of charge write carries a whole number from %d to %d, "
+            "found %r" % (MIN_WRITE_PCT, MAX_WRITE_PCT, percent))
+    if (isinstance(address, bool) or not isinstance(address, int)
+            or not MIN_ADDRESS <= address <= MAX_ADDRESS):
+        raise DriverError(
+            "device address %r is outside %d to %d"
+            % (address, MIN_ADDRESS, MAX_ADDRESS))
+    return bytes([WRITE_PREFIX, address, SOC_COMMAND]) + percent.to_bytes(
+        4, "big")
 
 
 def frame_is_valid(frame, command, address):
@@ -392,6 +439,16 @@ class QinlanDriver(Driver):
         # Injected by the tests. Production builds one from bleak on demand,
         # so importing this module needs no Bluetooth stack.
         self.transport = self.params.get("transport")
+        # Where the load controller leaves a request to lower the count, and
+        # where this driver keeps what it did about one. Both absent means no
+        # write is ever made.
+        self.request_file = self.params.get("soc_request_file")
+        self.record_file = self.params.get("soc_record_file")
+        if bool(self.request_file) != bool(self.record_file):
+            raise DriverError(
+                "device %r needs soc_request_file and soc_record_file "
+                "together, or neither" % name)
+        self._clock = self.params.get("clock") or time.time
 
     def _exchange(self, commands):
         transport = self.transport or _BleakTransport(
@@ -404,7 +461,87 @@ class QinlanDriver(Driver):
                 transport.close()
 
     def read(self):
-        return parse(self._exchange(READ_COMMANDS))
+        out = parse(self._exchange(READ_COMMANDS))
+        if self.request_file:
+            out.update(self._serve_soc_request(out))
+        return out
+
+    def _serve_soc_request(self, live):
+        """Carry out the controller's request to lower the count, if it
+        meets every rule, and report what was done.
+
+        A request that is refused is removed with its reason kept, so a
+        refused one is not retried every poll. A write that fails to reach
+        the device is left in place to try again, until it is too old.
+        """
+        record = _read_json(self.record_file)
+        request = _read_json(self.request_file)
+        now = self._clock()
+        if request is not None:
+            reason = self._refusal(request, live, record, now)
+            if reason is None:
+                frame = soc_write_frame(self.device_address,
+                                        request["percent"])
+                try:
+                    confirmed = self._write(frame)
+                except DriverError as exc:
+                    sys.stderr.write("state of charge write failed: %s\n"
+                                     % exc)
+                    confirmed = None
+                if confirmed is not None:
+                    record = dict(record or {}, last_write_at=now,
+                                  last_write_percent=request["percent"],
+                                  last_write_was=live.get(
+                                      "state_of_charge_pct"),
+                                  last_write_confirmed=confirmed)
+                    _write_json(self.record_file, record)
+                    _remove(self.request_file)
+            else:
+                record = dict(record or {}, last_refusal=reason,
+                              last_refusal_at=now)
+                _write_json(self.record_file, record)
+                _remove(self.request_file)
+        fields = {}
+        record = record or {}
+        if isinstance(record.get("last_write_at"), (int, float)):
+            fields["soc_write_at"] = float(record["last_write_at"])
+            fields["soc_write_percent"] = float(
+                record.get("last_write_percent", 0))
+        if isinstance(record.get("last_refusal"), str):
+            fields["soc_write_refused"] = record["last_refusal"]
+        return fields
+
+    def _refusal(self, request, live, record, now):
+        """Why a request must not be carried out, or None."""
+        percent = request.get("percent")
+        if (isinstance(percent, bool) or not isinstance(percent, int)
+                or not MIN_WRITE_PCT <= percent <= MAX_WRITE_PCT):
+            return "the request does not name a whole percent from %d to %d" % (
+                MIN_WRITE_PCT, MAX_WRITE_PCT)
+        asked = request.get("requested_at")
+        if (isinstance(asked, bool) or not isinstance(asked, (int, float))
+                or not 0 <= now - asked <= REQUEST_MAX_AGE):
+            return "the request is missing its time or is more than an hour old"
+        current = live.get("state_of_charge_pct")
+        if current is None or percent >= current:
+            return ("the shunt reads %s percent, and a write only lowers the "
+                    "count" % ("no value" if current is None
+                               else "%g" % current))
+        last = (record or {}).get("last_write_at")
+        if (isinstance(last, (int, float)) and not isinstance(last, bool)
+                and now - last < MIN_WRITE_GAP):
+            return "the count was written less than twenty hours ago"
+        return None
+
+    def _write(self, frame):
+        transport = self.transport or _BleakTransport(
+            self.address, self.device_address, self.timeout, self.settle,
+            self.params.get("client_factory"))
+        try:
+            return transport.write(frame)
+        finally:
+            if transport is not self.transport:
+                transport.close()
 
     def check(self):
         messages = self._exchange((IDENTITY_COMMAND,))
@@ -431,6 +568,34 @@ class QinlanDriver(Driver):
         if unanswered:
             out["unanswered_commands"] = ", ".join("%#04x" % c for c in unanswered)
         return out
+
+
+def _read_json(path):
+    try:
+        with open(path) as handle:
+            value = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _write_json(path, value):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    temporary = "%s.%d.tmp" % (path, os.getpid())
+    with open(temporary, "w") as handle:
+        json.dump(value, handle)
+        os.fchmod(handle.fileno(), 0o644)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 class _BleakTransport:
@@ -468,6 +633,57 @@ class _BleakTransport:
         return run_abandonable(
             self.address, self.timeout,
             lambda: asyncio.run(self._guarded(commands)))
+
+    def write(self, frame):
+        """Send one write frame and say whether the device echoed it.
+
+        Returns True when the echo came back as sent. Anything else that
+        went wrong is a DriverError, so the caller can tell a write that
+        may not have reached the device from one that did.
+        """
+        import asyncio
+        return run_abandonable(
+            self.address, self.timeout,
+            lambda: asyncio.run(self._write_guarded(frame)))
+
+    async def _write_guarded(self, frame):
+        import asyncio
+        try:
+            return await asyncio.wait_for(self._write_frame(frame),
+                                          timeout=self.timeout)
+        except asyncio.TimeoutError:
+            raise DriverError(
+                "%s did not finish within %g seconds, so the write was "
+                "given up" % (self.address, self.timeout))
+
+    async def _write_frame(self, frame):
+        import asyncio
+        buffer = bytearray()
+        arrived = asyncio.Event()
+
+        def on_notify(_sender, data):
+            buffer.extend(bytes(data))
+            arrived.set()
+
+        try:
+            async with connected(self._client()) as client:
+                await client.start_notify(IO_UUID, on_notify)
+                await client.write_gatt_char(IO_UUID, frame, response=True)
+                gaps = 0
+                while bytes(frame) not in bytes(buffer) and gaps < REPLY_GAPS:
+                    arrived.clear()
+                    try:
+                        await asyncio.wait_for(arrived.wait(),
+                                               timeout=self.settle)
+                        gaps = 0
+                    except asyncio.TimeoutError:
+                        gaps += 1
+                await client.stop_notify(IO_UUID)
+        except DriverError:
+            raise
+        except Exception as exc:
+            raise DriverError("cannot write to %s: %s" % (self.address, exc))
+        return bytes(frame) in bytes(buffer)
 
     async def _guarded(self, commands):
         """Run the exchange under one hard deadline.

@@ -30,6 +30,7 @@ degradation nobody would notice from the data, so it refuses instead.
 
 import datetime
 import json
+import math
 import os
 import sys
 
@@ -125,6 +126,10 @@ class Loop:
         self._resync = None if resyncing is None else resync.Resync(resyncing)
         self._resync_failing = False
         self._resync_fields = {}
+        # The last request to lower the shunt's count: when, on the
+        # monotonic clock, and as (percent, epoch) for publishing.
+        self._clamp_mono = None
+        self._clamp_asked = None
         # What a day as long as today's would use at each shed level, from
         # the meter's figures. Worked out again when the day or the figures
         # change, and on every pass after a failure.
@@ -376,6 +381,8 @@ class Loop:
                 mono_now, local_now.timestamp() if verdict.trusted else None,
                 readings)
             self._resync_fields = self._resync.fields(mono_now)
+            self._resync_fields.update(self._clamp(local_now, mono_now,
+                                                   verdict))
             self._resync_failing = False
         except Exception as exc:
             # The hold has not seen this pass, so it starts again.
@@ -384,6 +391,44 @@ class Loop:
             if not self._resync_failing:
                 sys.stderr.write("shunt reset check: %s\n" % exc)
             self._resync_failing = True
+
+    def _clamp(self, local_now, mono_now, verdict):
+        """Ask the shunt's collector to lower the count to the ceiling, when
+        the shunt has read above it for the whole hold.
+
+        The controller touches no device. It leaves a request file with the
+        whole percent at or under the ceiling, and the collector, which owns
+        the shunt, carries it out under rules of its own: only ever a lower
+        count, once in twenty hours, on a request under an hour old. One
+        request is waiting at a time, and a new one is not left until the
+        retry time has passed. Returns the fields to publish.
+        """
+        clamp = self._resync.spec.get("clamp")
+        if clamp is None:
+            return {}
+        fields = {}
+        if self._clamp_asked is not None:
+            fields["resync_clamp_percent"] = float(self._clamp_asked[0])
+            fields["resync_clamp_requested_at"] = float(self._clamp_asked[1])
+        ceiling = self._resync.ceiling
+        if (not self._resync.over or ceiling is None or not verdict.trusted
+                or os.path.exists(clamp["request_file"])):
+            return fields
+        if (self._clamp_mono is not None
+                and mono_now - self._clamp_mono < clamp["retry"]):
+            return fields
+        percent = int(math.floor(ceiling))
+        if not 1 <= percent <= 99:
+            return fields
+        now = local_now.timestamp()
+        files.write_json(clamp["request_file"], {
+            "percent": percent, "requested_at": now, "reason": "ceiling"},
+            mode=0o644)
+        self._clamp_mono = mono_now
+        self._clamp_asked = (percent, now)
+        fields["resync_clamp_percent"] = float(percent)
+        fields["resync_clamp_requested_at"] = float(now)
+        return fields
 
     def _watch_estimate(self, local_now, suns):
         """Work out a day's amp-hours at each shed level when the day or the

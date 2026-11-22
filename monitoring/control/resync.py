@@ -24,8 +24,9 @@ the shunt is still likely to be above the true charge, because the other
 packs are rarely full. The ceiling trusts the monitored pack's own figure: a
 pack that reads too low draws it too low, so each point of pack error moves
 the ceiling by the pack's share of the bank. It also assumes the shunt's
-percent is of the same total capacity as the packs' capacities. This only
-reports it too.
+percent is of the same total capacity as the packs' capacities. This module
+only reports it. With a clamp configured, the loop turns it into a request
+for the shunt's collector to lower the count to the ceiling.
 
 Nothing here is kept across a restart of the controller: after one, the
 bank has to read full for the whole hold again before a reset is due.
@@ -64,6 +65,18 @@ class Resync:
         self._over_since = None
         self._ceiling = None
         self._over = False
+
+    @property
+    def over(self):
+        """Whether the shunt has read above the ceiling, by more than the
+        margin, for the whole hold."""
+        return self._over
+
+    @property
+    def ceiling(self):
+        """The ceiling on the shunt's percent, or None when it cannot be
+        worked out."""
+        return self._ceiling
 
     def lost(self):
         """Forget the hold, for a pass this detector could not take."""
