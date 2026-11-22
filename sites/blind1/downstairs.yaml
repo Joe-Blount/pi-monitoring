@@ -209,7 +209,12 @@ control:
   # written to the shunt. Heater current from the self-heating packs counts
   # as charge in the shunt but not in the pack's own figure, so the pack is
   # the one to trust at the top. volts_above is a first guess to settle from
-  # a full charge on the generator. See monitoring/control/resync.py.
+  # a full charge on the generator. The battery block's packs also give a
+  # ceiling: the bank cannot hold more than the Chins' own charge plus the
+  # other packs full, and resync_over_ceiling says when the shunt reads above
+  # it. The ceiling trusts the Chins' own figure, and it assumes the shunt's
+  # capacity is the sum of the packs' capacities above. See
+  # monitoring/control/resync.py.
   resync:
     sources:
       shunt_soc: {device: shunt, field: state_of_charge_pct}

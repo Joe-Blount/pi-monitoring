@@ -15,6 +15,7 @@ nothing to check.
 """
 
 import datetime
+import math
 
 from ..duration import DurationError
 from ..duration import seconds as _seconds
@@ -132,7 +133,7 @@ METER_KEYS = {"shunt", "charge", "wired_around", "state_file"}
 
 #: The keys of a control block's resync. See monitoring/control/resync.py.
 RESYNC_KEYS = {"sources", "volts_above", "amps_within", "pack_soc_at_least",
-               "shunt_soc_below", "hold", "stale_after"}
+               "shunt_soc_below", "hold", "stale_after", "ceiling_margin_pct"}
 RESYNC_SOURCES = ("shunt_soc", "shunt_volts", "shunt_amps", "pack_soc")
 
 #: Keys an irrigation load may carry, and the keys of each of its blocks.
@@ -1040,6 +1041,12 @@ def load_resync(node):
     zero either way, the pack is at least `pack_soc_at_least`, and the shunt
     reads below `shunt_soc_below`. The first three are held for `hold`, all
     on readings no older than `stale_after`.
+
+    The battery block's packs also give a ceiling: the bank cannot hold more
+    than the monitored pack's own charge plus every other pack full. With a
+    monitored pack and the capacity of each pack, the shunt reading more than
+    `ceiling_margin_pct` (2 by default) above that ceiling, for `hold`, is
+    reported as a reading the bank cannot have.
     """
     raw = node.control.get("resync")
     if raw is None:
@@ -1076,7 +1083,42 @@ def load_resync(node):
         _fail(where, "stale_after must be shorter than hold: a reading as "
                      "old as the hold would prove the whole hold by "
                      "itself")
+    margin = _number(where, raw.get("ceiling_margin_pct", 2),
+                     "ceiling_margin_pct")
+    if not 0 <= margin <= 50:
+        _fail(where, "ceiling_margin_pct must be from 0 to 50, found %r"
+                     % (raw.get("ceiling_margin_pct"),))
+    out["ceiling"] = _ceiling(node.battery, margin)
     return out
+
+
+def _ceiling(battery, margin):
+    """The capacities behind the ceiling, or None when the battery block
+    does not name exactly one monitored pack and a usable capacity for every
+    pack.
+
+    The pack reading the check follows is one pack's. With two monitored
+    packs it could not say how full the second is, so no ceiling is drawn.
+    """
+    packs = battery.get("packs") if isinstance(battery, dict) else None
+    if not isinstance(packs, list) or not packs:
+        return None
+    monitored = []
+    others = 0.0
+    for pack in packs:
+        capacity = pack.get("capacity_ah") if isinstance(pack, dict) else None
+        if (isinstance(capacity, bool)
+                or not isinstance(capacity, (int, float))
+                or not math.isfinite(capacity) or capacity <= 0):
+            return None
+        if pack.get("monitored") is True:
+            monitored.append(float(capacity))
+        else:
+            others += float(capacity)
+    if len(monitored) != 1:
+        return None
+    return {"monitored_ah": monitored[0], "others_ah": others,
+            "margin_pct": margin}
 
 
 def outputs(load):

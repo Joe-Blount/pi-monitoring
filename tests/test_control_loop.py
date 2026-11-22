@@ -33,9 +33,10 @@ class FakeDevice:
 
 class FakeNode:
     def __init__(self, loads, devices=("bms", "mppt", "shunt"), meter=None,
-                 resync=None):
+                 resync=None, battery=None):
         self.devices = [FakeDevice(name) for name in devices]
         self.control = {"loads": loads, "relay_trigger": "high"}
+        self.battery = battery or {}
         if meter is not None:
             self.control["meter"] = meter
         if resync is not None:
@@ -70,7 +71,7 @@ def reading(soc=60.0, cell=3.30, age=1.0):
 
 def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
           switches=None, loads=None, boot=BOOT, prune=None, meter=None,
-          resync=None):
+          resync=None, battery=None):
     """A loop whose world is entirely under the test's control."""
     pin = relay.Pretend(23, relay.ENERGIZE_TO_SHED, relay.HIGH)
     published = {}
@@ -80,7 +81,8 @@ def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
              else reading()}
 
     machine = loop.Loop(
-        FakeNode(loads or {"cameras": CAMERAS}, meter=meter, resync=resync),
+        FakeNode(loads or {"cameras": CAMERAS}, meter=meter, resync=resync,
+                 battery=battery),
         LOCATION, ZONE,
         relays={"cameras": pin},
         now=lambda: state["now"],
@@ -1338,3 +1340,23 @@ def test_a_fan_the_node_file_turns_off_does_not_block_the_estimate(tmp_path):
                        "control_pin": 24, "polarity": "energize_to_shed"}})
     machine.once()
     assert estimate_fields(published)["est_ah_2"] == pytest.approx(48.0)
+
+
+def test_a_shunt_above_what_the_bank_can_hold_is_published_as_over_the_ceiling(
+        tmp_path):
+    packs = {"packs": [
+        {"name": "chins", "capacity_ah": 320, "monitored": True},
+        {"name": "other", "capacity_ah": 200, "monitored": False}]}
+    machine, _, published, state = build(
+        tmp_path, resync=resyncing(), battery=packs)
+    for mono in range(0, 400, 10):
+        state["mono"] = float(mono)
+        out = reading(soc=50.0)
+        out["shunt"] = {"fields": {"shunt_volts": 13.0, "shunt_amps": -3.0,
+                                   "state_of_charge_pct": 92.0},
+                        "age_seconds": 10.0}
+        state["readings"] = out
+        machine.once()
+    assert published["fields"]["resync_over_ceiling"] == 1.0
+    assert published["fields"]["resync_ceiling_pct"] == pytest.approx(
+        100.0 * 360.0 / 520.0)

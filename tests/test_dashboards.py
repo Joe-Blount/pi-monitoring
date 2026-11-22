@@ -291,4 +291,5 @@ def test_the_steps_the_24_hour_cell_checks_are_the_steps_it_adds_up():
 def test_the_last_24_hours_cell_shows_nothing_when_another_charger_ran():
     text = _cell("Load, last 24 hours")["queries"][0]["query"]
     assert 'into_wh: if r.charging > 0.5 then r.cumulative_energy_wh else 0.0' in text
+    assert "into_wh: accumulator.into_wh + r.into_wh" in text
     assert "r.into_wh <= r.solar_wh + 50.0" in text

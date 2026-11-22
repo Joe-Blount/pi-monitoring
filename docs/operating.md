@@ -442,6 +442,20 @@ It shows:
   only reports. It writes nothing to the shunt, so a reset is made by hand in
   the shunt's app until the check has been watched through real charges. Pick
   `volts_above` from the voltage the bank holds at the end of a full charge.
+  The check also publishes a ceiling for the shunt. The bank cannot hold more
+  than the monitored pack's own charge plus every other pack full. The
+  battery block's packs give those capacities. `resync_ceiling_pct` is that
+  figure. `resync_over_ceiling` is `1.0` when the shunt reads more than
+  `ceiling_margin_pct` above it, 2 points by default, for the whole `hold`.
+  The ceiling is a limit, not the true charge. The shunt can still read
+  high when the other packs are not full. The limit assumes that the monitored
+  pack reports its own charge correctly. A pack that reads too low draws the
+  ceiling too low, by the pack's share of the bank for each point of error.
+  The shunt's own capacity must equal the sum of the packs' capacities, or its
+  percent and the ceiling are of different totals. The check follows one
+  monitored pack only. It draws no
+  ceiling when the battery block names none or more than one. This also only
+  reports.
   The check keeps nothing across a restart of the controller, so the bank
   has to read full for the whole `hold` again afterward. A node file with no
   `resync` block does no check. The check is
@@ -819,9 +833,11 @@ the point with no `load` tag:
 | `clock_reason` | Why it is, or is not. |
 | `passes` | How many decision passes the controller has made since it started. |
 | `loop_monotonic` | Its own uptime clock, in seconds. Not a wall time. |
-| `resync_readings_fresh` | `1.0` when all four readings the shunt reset check needs are fresh. `0.0` means the check cannot see the bank, which reads the same in the other two fields as a bank that is not full. Only on a node with a `resync` block. |
+| `resync_readings_fresh` | `1.0` when all four readings the shunt reset check needs are fresh. `0.0` means the check cannot see the bank, which reads the same in the full and due fields as a bank that is not full. Only on a node with a `resync` block. |
 | `resync_full_seconds` | How long the bank has read full, in seconds. `0.0` when it does not. |
 | `resync_due` | `1.0` while the bank has read full for the hold and the shunt still reads under its limit. |
+| `resync_ceiling_pct` | The most the bank can hold, in percent, from the monitored pack's charge and the capacity of the other packs. Absent without a fresh pack and shunt reading, or when the battery block does not name exactly one monitored pack and a capacity for every pack. |
+| `resync_over_ceiling` | `1.0` while the shunt has read above the ceiling by more than the margin for the whole hold. Absent when the ceiling is absent, so read it with `resync_ceiling_pct`. |
 | `resync_due_at` | The epoch seconds at which a reset last became due, stamped once the clock is trusted, counted back to the pass the reset became due on. Absent until a reset has been due since the controller started. |
 | `est_ah_normal` | The amp-hours a day as long as today's would use with nothing shed and no irrigation. Only on a node with a load meter, only with a trusted clock, and only once the base load and every camera branch have a measured figure. |
 | `est_ah_1`, `est_ah_2`, and so on | The same day with every camera group at the first, second, and later level of its shed ladder. |

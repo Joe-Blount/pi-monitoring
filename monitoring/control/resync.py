@@ -16,15 +16,30 @@ value that leaves its limit for one reading, starts the hold again. The hold
 that holds is the first three conditions: the bank reads full. Once it has
 held, a reset is due whenever the shunt reads under its limit.
 
+The same readings give a ceiling on the shunt. The bank cannot hold more than
+the monitored pack's own charge plus every other pack full, so a shunt above
+that, by more than a margin and for the whole hold, reads a charge the bank
+cannot have. The ceiling is a figure the shunt could be pulled down to, and
+the shunt is still likely to be above the true charge, because the other
+packs are rarely full. The ceiling trusts the monitored pack's own figure: a
+pack that reads too low draws it too low, so each point of pack error moves
+the ceiling by the pack's share of the bank. It also assumes the shunt's
+percent is of the same total capacity as the packs' capacities. This only
+reports it too.
+
 Nothing here is kept across a restart of the controller: after one, the
 bank has to read full for the whole hold again before a reset is due.
 """
+
+import math
 
 
 def _number(readings, source, max_age):
     reading = readings.get(source["device"]) or {}
     value = (reading.get("fields") or {}).get(source["field"])
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
         return None
     if not reading.get("age_seconds", float("inf")) <= max_age:
         return None
@@ -46,6 +61,9 @@ class Resync:
         self._fresh = False
         self._last = None
         self._due_mono = None
+        self._over_since = None
+        self._ceiling = None
+        self._over = False
 
     def lost(self):
         """Forget the hold, for a pass this detector could not take."""
@@ -55,6 +73,9 @@ class Resync:
         self._fresh = False
         self._last = None
         self._due_mono = None
+        self._over_since = None
+        self._ceiling = None
+        self._over = False
 
     def observe(self, mono, wall, readings):
         """Take one pass's readings. `wall` is the epoch on a trusted clock,
@@ -68,6 +89,7 @@ class Resync:
 
         previous, self._last = self._last, mono
         self._fresh = None not in (volts, amps, shunt_soc, pack_soc)
+        self._watch_ceiling(mono, previous, shunt_soc, pack_soc)
         full = (self._fresh
                 and volts > spec["volts_above"]
                 and abs(amps) <= spec["amps_within"]
@@ -96,10 +118,32 @@ class Resync:
             self._due_at = wall - (mono - self._due_mono)
             self._stamped = True
 
+    def _watch_ceiling(self, mono, previous, shunt_soc, pack_soc):
+        shape = self.spec.get("ceiling")
+        if shape is None or shunt_soc is None or pack_soc is None:
+            self._ceiling = None
+            self._over_since = None
+            self._over = False
+            return
+        total = shape["monitored_ah"] + shape["others_ah"]
+        # A reading outside 0 to 100 is held to those bounds.
+        charge = min(100.0, max(0.0, pack_soc)) / 100.0
+        held = charge * shape["monitored_ah"] + shape["others_ah"]
+        self._ceiling = 100.0 * held / total
+        if shunt_soc <= self._ceiling + shape["margin_pct"]:
+            self._over_since = None
+            self._over = False
+            return
+        if (self._over_since is None
+                or mono - previous > self.spec["stale_after"]):
+            self._over_since = mono
+        self._over = mono - self._over_since >= self.spec["hold"]
+
     def fields(self, mono):
         """The published fields: whether every reading is fresh, how long the
-        bank has read full, whether a reset is due, and when it last became
-        due."""
+        bank has read full, whether a reset is due, when it last became due,
+        and the ceiling with whether the shunt has read above it. The ceiling
+        fields are absent while it cannot be worked out."""
         out = {
             "resync_readings_fresh": 1.0 if self._fresh else 0.0,
             "resync_full_seconds": 0.0 if self._since is None
@@ -108,4 +152,7 @@ class Resync:
         }
         if self._due_at is not None:
             out["resync_due_at"] = float(self._due_at)
+        if self._ceiling is not None:
+            out["resync_ceiling_pct"] = float(self._ceiling)
+            out["resync_over_ceiling"] = 1.0 if self._over else 0.0
         return out

@@ -202,3 +202,162 @@ def test_a_reset_due_before_the_clock_was_trusted_is_stamped_with_its_true_momen
         detector.observe(float(mono), None, readings())
     detector.observe(400.0, 2.0e9, readings())
     assert detector.fields(400.0)["resync_due_at"] == 2.0e9 - 100.0
+
+
+CEILING = dict(SPEC, ceiling={"monitored_ah": 320.0, "others_ah": 200.0,
+                              "margin_pct": 2.0})
+
+
+def run_ceiling(detector, seconds, start=0.0, step=10.0, **kwargs):
+    mono = start
+    while mono <= start + seconds:
+        detector.observe(mono, 1.0e9 + mono, readings(**kwargs))
+        mono += step
+    return mono - step
+
+
+def test_the_ceiling_is_what_the_bank_holds_with_every_other_pack_full():
+    detector = resync.Resync(CEILING)
+    detector.observe(0.0, None, readings(pack_soc=50.0, shunt_soc=92.0))
+    out = detector.fields(0.0)
+    assert out["resync_ceiling_pct"] == pytest.approx(100.0 * 360.0 / 520.0)
+
+
+def test_a_shunt_over_the_ceiling_for_the_hold_is_reported_over():
+    detector = resync.Resync(CEILING)
+    end = run_ceiling(detector, 200, volts=13.0, amps=-3.0, pack_soc=50.0,
+                      shunt_soc=92.0)
+    assert detector.fields(end)["resync_over_ceiling"] == 0.0
+    end = run_ceiling(detector, 150, start=end + 10, volts=13.0, amps=-3.0,
+                      pack_soc=50.0, shunt_soc=92.0)
+    assert detector.fields(end)["resync_over_ceiling"] == 1.0
+
+
+def test_a_shunt_within_the_margin_of_the_ceiling_is_not_over():
+    detector = resync.Resync(CEILING)
+    end = run_ceiling(detector, 400, pack_soc=50.0, shunt_soc=70.0)
+    assert detector.fields(end)["resync_over_ceiling"] == 0.0
+    end = run_ceiling(detector, 400, start=end + 10, pack_soc=50.0,
+                      shunt_soc=71.5)
+    assert detector.fields(end)["resync_over_ceiling"] == 1.0
+
+
+def test_one_reading_back_under_the_ceiling_starts_the_hold_again():
+    detector = resync.Resync(CEILING)
+    end = run_ceiling(detector, 250, pack_soc=50.0, shunt_soc=92.0)
+    detector.observe(end + 10, None, readings(pack_soc=50.0, shunt_soc=65.0))
+    end = run_ceiling(detector, 250, start=end + 20, pack_soc=50.0,
+                      shunt_soc=92.0)
+    assert detector.fields(end)["resync_over_ceiling"] == 0.0
+
+
+def test_a_stale_pack_reading_publishes_no_ceiling():
+    detector = resync.Resync(CEILING)
+    detector.observe(0.0, None, readings(pack_age=400.0, shunt_soc=92.0))
+    assert "resync_ceiling_pct" not in detector.fields(0.0)
+    assert "resync_over_ceiling" not in detector.fields(0.0)
+
+
+def test_a_node_with_no_ceiling_publishes_none():
+    detector = resync.Resync(SPEC)
+    detector.observe(0.0, None, readings(pack_soc=50.0, shunt_soc=92.0))
+    assert "resync_ceiling_pct" not in detector.fields(0.0)
+
+
+def test_the_ceiling_never_passes_a_full_bank():
+    detector = resync.Resync(CEILING)
+    detector.observe(0.0, None, readings(pack_soc=100.0, shunt_soc=100.0))
+    assert detector.fields(0.0)["resync_ceiling_pct"] == 100.0
+
+
+def test_a_gap_between_passes_longer_than_a_reading_may_be_old_restarts_it():
+    spec = dict(CEILING, hold=30.0, stale_after=10.0)
+    fresh = dict(shunt_age=1.0, pack_age=1.0, pack_soc=50.0, shunt_soc=92.0)
+    detector = resync.Resync(spec)
+    detector.observe(0.0, None, readings(**fresh))
+    detector.observe(60.0, None, readings(**fresh))
+    assert detector.fields(60.0)["resync_over_ceiling"] == 0.0
+
+
+@pytest.mark.parametrize("pack, expected", [(150.0, 100.0), (-20.0, 100.0 * 200.0 / 520.0)])
+def test_a_pack_reading_out_of_range_is_held_to_the_ceilings_bounds(
+        pack, expected):
+    detector = resync.Resync(CEILING)
+    detector.observe(0.0, None, readings(pack_soc=pack, shunt_soc=50.0))
+    assert detector.fields(0.0)["resync_ceiling_pct"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_a_reading_that_is_not_finite_is_no_reading(bad):
+    detector = resync.Resync(CEILING)
+    for mono in range(0, 400, 10):
+        detector.observe(float(mono), None, readings(pack_soc=bad))
+    out = detector.fields(390.0)
+    assert out["resync_readings_fresh"] == 0.0
+    assert "resync_ceiling_pct" not in out
+    detector = resync.Resync(CEILING)
+    for mono in range(0, 400, 10):
+        detector.observe(float(mono), None,
+                         readings(pack_soc=50.0, shunt_soc=bad))
+    assert "resync_over_ceiling" not in detector.fields(390.0)
+
+
+def test_a_pass_with_a_stale_reading_starts_the_ceiling_hold_again():
+    detector = resync.Resync(CEILING)
+    end = run_ceiling(detector, 250, pack_soc=50.0, shunt_soc=92.0)
+    detector.observe(end + 10, None,
+                     readings(pack_soc=50.0, shunt_soc=92.0, pack_age=400.0))
+    end = run_ceiling(detector, 250, start=end + 20, pack_soc=50.0,
+                      shunt_soc=92.0)
+    assert detector.fields(end)["resync_over_ceiling"] == 0.0
+
+
+def test_a_pass_with_a_stale_reading_withdraws_the_ceiling_fields():
+    detector = resync.Resync(CEILING)
+    detector.observe(0.0, None, readings(pack_soc=50.0, shunt_soc=92.0))
+    assert "resync_ceiling_pct" in detector.fields(0.0)
+    detector.observe(10.0, None,
+                     readings(pack_soc=50.0, shunt_soc=92.0, pack_age=400.0))
+    out = detector.fields(10.0)
+    assert "resync_ceiling_pct" not in out
+    assert "resync_over_ceiling" not in out
+
+
+def test_a_pass_the_detector_could_not_take_clears_the_ceiling_too():
+    detector = resync.Resync(CEILING)
+    end = run_ceiling(detector, 400, pack_soc=50.0, shunt_soc=92.0)
+    assert detector.fields(end)["resync_over_ceiling"] == 1.0
+    detector.lost()
+    out = detector.fields(end)
+    assert "resync_ceiling_pct" not in out
+    detector.observe(end + 10, None,
+                     readings(pack_soc=50.0, shunt_soc=92.0))
+    assert detector.fields(end + 10)["resync_over_ceiling"] == 0.0
+
+
+def test_the_ceiling_is_held_to_a_full_bank_above_a_full_pack():
+    detector = resync.Resync(dict(CEILING, ceiling={
+        "monitored_ah": 320.0, "others_ah": 0.0, "margin_pct": 2.0}))
+    detector.observe(0.0, None, readings(pack_soc=120.0, shunt_soc=50.0))
+    assert detector.fields(0.0)["resync_ceiling_pct"] == 100.0
+
+
+@pytest.mark.parametrize("make", [
+    lambda: _without("bms"),
+    lambda: _without("shunt"),
+    lambda: _without("shunt", "state_of_charge_pct"),
+    lambda: _without("bms", "state_of_charge_pct"),
+    lambda: dict(readings(), bms={"fields": {"state_of_charge_pct": True},
+                                  "age_seconds": 1.0}),
+    lambda: dict(readings(), bms={"fields": {"state_of_charge_pct": "50"},
+                                  "age_seconds": 1.0}),
+    lambda: dict(readings(), bms={"fields": {"state_of_charge_pct": 50.0}}),
+])
+def test_a_ceiling_is_never_drawn_from_a_reading_that_is_missing_or_not_one(
+        make):
+    detector = resync.Resync(CEILING)
+    for mono in range(0, 400, 10):
+        detector.observe(float(mono), None, make())
+    out = detector.fields(390.0)
+    assert "resync_ceiling_pct" not in out
+    assert "resync_over_ceiling" not in out

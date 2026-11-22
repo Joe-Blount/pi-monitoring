@@ -24,6 +24,7 @@ class FakeNode:
         self.devices = [FakeDevice(name) for name in devices]
         self.devices += [FakeDevice(name, enabled=False) for name in disabled]
         self.control = {"loads": loads}
+        self.battery = {}
         if trigger is not None:
             self.control["relay_trigger"] = trigger
 
@@ -1379,3 +1380,66 @@ def test_a_resync_block_that_could_not_decide_honestly_is_refused(
     with pytest.raises(spec.SpecError) as raised:
         spec.load_resync(resync_node(**changes))
     assert words in str(raised.value)
+
+
+PACKS = [{"name": "chins", "capacity_ah": 320, "monitored": True},
+         {"name": "a", "capacity_ah": 100, "monitored": False},
+         {"name": "b", "capacity_ah": 100, "monitored": False}]
+
+
+def ceiling_node(packs=PACKS, **changes):
+    node = resync_node(**changes)
+    node.battery = {"packs": packs}
+    return node
+
+
+def test_the_ceiling_comes_from_the_battery_blocks_packs():
+    parsed = spec.load_resync(ceiling_node())
+    assert parsed["ceiling"] == {"monitored_ah": 320.0, "others_ah": 200.0,
+                                 "margin_pct": 2.0}
+
+
+def test_a_node_whose_packs_do_not_say_which_is_monitored_has_no_ceiling():
+    unmonitored = [dict(pack, monitored=False) for pack in PACKS]
+    assert spec.load_resync(ceiling_node(unmonitored))["ceiling"] is None
+    assert spec.load_resync(resync_node())["ceiling"] is None
+
+
+@pytest.mark.parametrize("bad", [0, -5, "x", True, None])
+def test_a_pack_with_no_usable_capacity_leaves_no_ceiling(bad):
+    packs = [dict(PACKS[0]), dict(PACKS[1], capacity_ah=bad)]
+    assert spec.load_resync(ceiling_node(packs))["ceiling"] is None
+
+
+def test_the_ceiling_margin_can_be_set_and_is_checked():
+    assert spec.load_resync(ceiling_node(ceiling_margin_pct=5))[
+        "ceiling"]["margin_pct"] == 5.0
+    for bad in (-1, 51, True, "2"):
+        with pytest.raises(spec.SpecError):
+            spec.load_resync(ceiling_node(ceiling_margin_pct=bad))
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_a_pack_capacity_that_is_not_finite_leaves_no_ceiling(bad):
+    packs = [dict(PACKS[0]), dict(PACKS[1], capacity_ah=bad)]
+    assert spec.load_resync(ceiling_node(packs))["ceiling"] is None
+
+
+def test_a_second_monitored_pack_leaves_no_ceiling():
+    packs = [dict(PACKS[0]), dict(PACKS[1], monitored=True), dict(PACKS[2])]
+    assert spec.load_resync(ceiling_node(packs))["ceiling"] is None
+
+
+@pytest.mark.parametrize("bad", [-1, 51, True, "2"])
+def test_a_bad_ceiling_margin_is_refused_even_with_no_battery_block(bad):
+    with pytest.raises(spec.SpecError):
+        spec.load_resync(resync_node(ceiling_margin_pct=bad))
+
+
+@pytest.mark.parametrize("battery", [None, [], "packs", 5,
+                                     {"packs": "x"}, {"packs": []},
+                                     {"packs": ["x"]}, {"packs": [None]}])
+def test_a_battery_block_that_is_not_a_list_of_packs_leaves_no_ceiling(battery):
+    node = resync_node()
+    node.battery = battery
+    assert spec.load_resync(node)["ceiling"] is None
