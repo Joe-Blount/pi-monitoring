@@ -96,12 +96,12 @@ def reading(soc=None, cell=None, age=0.0, device="bms"):
 
 
 def run(soc=None, cell=3.30, now=None, state=None, switches=None,
-        clock_trusted=True, mono=0.0, spec=None):
+        clock_trusted=True, mono=0.0, spec=None, blocked=False):
     """One pass of the whole decision for a single camera load."""
     decisions, new_state = decide.decide(
         now or at(12), mono, clock_trusted,
         reading(soc, cell), switches or {"shedding_enabled": True, "loads": {}},
-        {"cameras": spec or SPEC}, state or {}, SUNS)
+        {"cameras": spec or SPEC}, state or {}, SUNS, blocked=blocked)
     return decisions["cameras"], new_state
 
 
@@ -3040,3 +3040,284 @@ def test_a_hold_or_force_with_an_expiry_that_is_not_finite_holds_nothing(
         "force": "off", "expires_epoch": expires}}}
     off, _ = run(80.0, now=at(12), switches=forced_off)
     assert off.connected
+
+
+# -- a level held as a minimum or a cap --------------------------------------
+
+def bounded(level, bound, **extra):
+    return held(level, bound=bound, **extra)
+
+
+def deep(soc):
+    """A state with the battery's own levels latched for this charge."""
+    return settle(soc)[1]
+
+
+def test_a_minimum_gives_the_load_its_level_when_the_battery_has_shed_deeper():
+    state = deep(20.0)
+    decision, _ = run(20.0, now=at(12), state=state,
+                      switches=bounded(1, "at_least"))
+    assert decision.connected and decision.reason_code == decide.OVERRIDE
+    assert decision.tier == 2
+
+
+def test_a_minimum_changes_nothing_while_the_battery_gives_as_much():
+    state = deep(45.0)
+    decision, _ = run(45.0, now=at(12), state=state,
+                      switches=bounded(2, "at_least"))
+    assert decision.reason_code != decide.OVERRIDE
+
+
+def test_a_cap_sheds_a_load_the_battery_would_run():
+    decision, _ = run(80.0, now=at(23), switches=bounded(1, "at_most"))
+    assert not decision.connected and decision.reason_code == decide.OVERRIDE
+
+
+def test_a_cap_changes_nothing_while_the_battery_has_shed_as_deep():
+    state = deep(20.0)
+    decision, _ = run(20.0, now=at(12), state=state,
+                      switches=bounded(1, "at_most"))
+    assert decision.reason_code != decide.OVERRIDE
+
+
+def test_a_minimum_is_not_held_while_the_clock_is_untrusted():
+    state = deep(20.0)
+    decision, _ = run(20.0, now=at(12), state=state, clock_trusted=False,
+                      switches=bounded(1, "at_least"))
+    assert decision.reason_code != decide.OVERRIDE
+
+
+def test_a_cap_that_includes_a_step_that_never_runs_is_held_without_a_clock():
+    decision, _ = run(80.0, clock_trusted=False,
+                      switches=bounded(3, "at_most"))
+    assert not decision.connected and decision.reason_code == decide.OVERRIDE
+    decision, _ = run(80.0, clock_trusted=False,
+                      switches=bounded(1, "at_most"))
+    assert decision.reason_code != decide.OVERRIDE
+
+
+def test_a_level_with_an_unknown_bound_holds_nothing():
+    decision, _ = run(80.0, switches=bounded(3, "about"))
+    assert decision.connected and decision.reason_code != decide.OVERRIDE
+
+
+def test_the_floor_wins_over_a_minimum():
+    decision, _ = run(80.0, cell=3.0, switches=bounded(1, "at_least"))
+    assert not decision.connected and decision.reason_code == decide.FLOOR
+
+
+# -- overrides that add load while the battery is low ------------------------
+
+@pytest.mark.parametrize("entry", [
+    {"force": "on"},
+    {"force": "level", "level": 1, "bound": "at_least"},
+    {"force": "level", "level": 1},
+])
+def test_a_blocked_battery_drops_an_override_that_adds_load(entry):
+    state = deep(20.0)
+    entry = dict(entry, expires_epoch=LATER)
+    decision, new_state = run(20.0, now=at(12), state=state, blocked=True,
+                              switches={"shedding_enabled": True,
+                                        "loads": {"cameras": entry}})
+    assert decision.reason_code != decide.OVERRIDE
+    assert not decision.connected
+    assert "not applied while the battery is low" in decision.reason
+    assert new_state["cameras"]["override_ignored"] == ["cameras"]
+
+
+@pytest.mark.parametrize("entry", [
+    {"force": "off"},
+    {"force": "level", "level": 3},
+    {"force": "level", "level": 1, "bound": "at_most"},
+])
+def test_a_blocked_battery_keeps_an_override_that_sheds(entry):
+    entry = dict(entry, expires_epoch=LATER)
+    decision, new_state = run(80.0, now=at(12), blocked=True,
+                              switches={"shedding_enabled": True,
+                                        "loads": {"cameras": entry}})
+    assert "override_ignored" not in new_state["cameras"]
+    assert decision.reason_code == decide.OVERRIDE
+
+
+def test_an_open_battery_drops_nothing():
+    state = deep(20.0)
+    decision, new_state = run(20.0, now=at(12), state=state,
+                              switches=bounded(1, "at_least"))
+    assert decision.connected
+    assert "override_ignored" not in new_state["cameras"]
+
+
+def test_a_dropped_override_is_not_remembered_on_the_next_pass():
+    state = deep(20.0)
+    _, state = run(20.0, now=at(12), state=state, blocked=True,
+                   switches=bounded(1, "at_least"))
+    _, state = run(20.0, now=at(12), state=state, blocked=True,
+                   switches={"shedding_enabled": True, "loads": {}})
+    assert "override_ignored" not in state["cameras"]
+
+
+def test_a_cap_still_binds_while_shedding_is_off():
+    state = deep(20.0)
+    off = bounded(1, "at_most")
+    off["shedding_enabled"] = False
+    decision, _ = run(20.0, now=at(23), state=state, switches=off)
+    assert not decision.connected and decision.reason_code == decide.OVERRIDE
+
+
+def test_a_minimum_does_not_remove_service_while_shedding_is_off():
+    state = deep(20.0)
+    off = bounded(1, "at_least")
+    off["shedding_enabled"] = False
+    decision, _ = run(20.0, now=at(23), state=state, switches=off)
+    assert decision.connected
+
+
+def test_a_dropped_override_that_sheds_gets_past_the_minimum_run_time():
+    state = settle(80.0, spec=TIMED)[1]
+    _, state = run(20.0, now=at(12), state=state, spec=TIMED, mono=2.0)
+    waiting, _ = run(20.0, now=at(12), state=state, spec=TIMED, mono=3.0)
+    assert waiting.reason_code == decide.HELD_BY_TIMER and waiting.connected
+    entry = {"force": "on", "expires_epoch": LATER}
+    dropped, _ = run(20.0, now=at(12), state=state, spec=TIMED, mono=3.0,
+                     blocked=True,
+                     switches={"shedding_enabled": True,
+                               "loads": {"cameras": entry}})
+    assert not dropped.connected
+    assert dropped.reason_code != decide.HELD_BY_TIMER
+
+
+def test_a_dropped_override_does_not_release_a_load_the_floor_shed():
+    entry = {"force": "on", "expires_epoch": LATER}
+    forced = {"shedding_enabled": True, "loads": {"cameras": entry}}
+    _, state = run(80.0, cell=3.30, now=at(23), spec=TIMED, mono=0.0)
+    _, state = run(80.0, cell=3.10, now=at(23), spec=TIMED, state=state,
+                   mono=1000.0)
+    assert state["cameras"]["commanded_by_floor"] is True
+    _, state = run(80.0, cell=3.30, now=at(23), spec=TIMED, state=state,
+                   mono=1010.0, blocked=True, switches=forced)
+    assert state["cameras"]["commanded_by_floor"] is True
+    decision, _ = run(80.0, cell=3.30, now=at(23), spec=TIMED, state=state,
+                      mono=1020.0)
+    assert decision.reason_code == decide.HELD_BY_TIMER
+
+
+# -- the guard on other loads, and the longest override ----------------------
+
+def test_a_dropped_force_on_leaves_a_vent_fan_to_its_own_band_as_an_expiry_does():
+    entry = {"force": "on", "expires_epoch": LATER}
+    forced = {"shedding_enabled": True, "loads": {"vent_fan": entry}}
+
+    def step(inside, mono, blocked):
+        return decide.decide(
+            at(12), mono, True,
+            {"box": {"fields": {"temp": inside}, "age_seconds": 1.0},
+             "outdoor_temp": {"fields": {"temp": 70.0}, "age_seconds": 1.0}},
+            forced, {"vent_fan": VENT}, step.state, SUNS, blocked=blocked)
+
+    step.state = {}
+    decisions, step.state = step(78.0, 0.0, False)
+    assert decisions["vent_fan"].connected
+    decisions, step.state = step(78.0, 100000.0, True)
+    assert decisions["vent_fan"].connected
+    assert step.state["vent_fan"]["override_ignored"] == ["vent_fan"]
+    decisions, step.state = step(70.0, 100400.0, True)
+    decisions, step.state = step(70.0, 100800.0, True)
+    assert not decisions["vent_fan"].connected
+
+
+def test_the_shedding_switch_reads_as_on_while_blocked():
+    state = deep(20.0)
+    off = {"shedding_enabled": False, "loads": {}}
+    decision, new_state = run(20.0, now=at(12), state=state, switches=off,
+                              blocked=True)
+    assert not decision.connected
+    assert decision.reason_code != decide.SHEDDING_DISABLED
+    assert new_state["cameras"]["override_ignored"] == ["_shedding"]
+
+
+def test_a_camera_the_shedding_switch_kept_running_is_shed_past_the_run_time():
+    off = {"shedding_enabled": False, "loads": {}}
+    state = settle(80.0, spec=TIMED)[1]
+    _, state = run(20.0, now=at(12), state=state, spec=TIMED, mono=2.0,
+                   switches=off)
+    decision, _ = run(20.0, now=at(12), state=state, spec=TIMED, mono=3.0,
+                      switches=off, blocked=True)
+    assert not decision.connected
+    assert decision.reason_code != decide.HELD_BY_TIMER
+
+
+def test_an_override_further_off_than_the_longest_is_not_read():
+    far = {"shedding_enabled": True, "loads": {"cameras": {
+        "force": "off", "expires_epoch": LATER + 86400 * 3}}}
+    decisions, _ = decide.decide(
+        at(12), 0.0, True, reading(80.0, 3.30), far, {"cameras": SPEC}, {},
+        SUNS, longest=43200.0)
+    assert decisions["cameras"].reason_code != decide.OVERRIDE
+    decisions, _ = decide.decide(
+        at(12), 0.0, True, reading(80.0, 3.30), far, {"cameras": SPEC}, {},
+        SUNS)
+    assert decisions["cameras"].reason_code == decide.OVERRIDE
+
+
+GUARDED_FAN = {"type": "cpu_fan", "min_run": 120.0, "min_off": 120.0,
+       "source": {"device": "host", "field": "cpu_f"}, "stale_after": 600.0,
+       "run_above_f": 160.0, "stop_below_f": 140.0}
+
+
+def guarded_fan(hot, state, mono, switches=None, blocked=False):
+    decisions, new_state = decide.decide(
+        at(12), mono, True,
+        {"host": {"fields": {"cpu_f": hot}, "age_seconds": 1.0}},
+        switches or {"shedding_enabled": True, "loads": {}},
+        {"fan": GUARDED_FAN}, state, SUNS, blocked=blocked)
+    return decisions["fan"], new_state
+
+
+def test_a_fan_the_automation_wants_on_keeps_running_while_a_force_is_ignored():
+    forced = {"shedding_enabled": True, "loads": {"fan": {
+        "force": "on", "expires_epoch": LATER}}}
+    decision, state = guarded_fan(170.0, {}, 0.0)
+    assert decision.connected
+    ran = 0
+    for step in range(1, 40):
+        decision, state = guarded_fan(170.0, state, step * 10.0, switches=forced,
+                              blocked=True)
+        ran += decision.connected
+    assert ran >= 38
+
+
+def test_an_override_ends_up_to_the_longest_is_read_and_beyond_it_is_not():
+    for ahead, read in ((43200.0 + 30, True), (43200.0 + 120, False)):
+        entry = {"force": "off", "expires_epoch": at(12).timestamp() + ahead}
+        decisions, _ = decide.decide(
+            at(12), 0.0, True, reading(80.0, 3.30),
+            {"shedding_enabled": True, "loads": {"cameras": entry}},
+            {"cameras": SPEC}, {}, SUNS, longest=43200.0)
+        assert (decisions["cameras"].reason_code == decide.OVERRIDE) is read
+
+
+def test_a_force_that_was_never_in_force_does_not_stop_a_vent_fan_the_automation_runs():
+    state = vent_running()
+    forced = {"shedding_enabled": True, "loads": {"vent_fan": {
+        "force": "on", "expires_epoch": LATER}}}
+    for step in range(1, 6):
+        decisions, state = decide.decide(
+            at(12), 200.0 + step * 10, True,
+            {"box": {"fields": {"temp": 78.0}, "age_seconds": 1.0},
+             "outdoor_temp": {"fields": {"temp": 70.0}, "age_seconds": 1.0}},
+            forced, {"vent_fan": VENT}, state, SUNS, blocked=True)
+        assert decisions["vent_fan"].connected
+
+
+def test_a_shedding_switch_left_off_does_not_hide_the_first_drop_of_an_override():
+    off = {"shedding_enabled": False, "loads": {"cameras": {
+        "force": "level", "level": 1, "expires_epoch": LATER}}}
+    state = {}
+    for mono, soc in ((0.0, 40.0), (10.0, 40.0), (20.0, 40.0)):
+        _, state = run(soc, now=at(12), state=state, spec=TIMED, mono=mono,
+                       switches=off, blocked=True)
+    _, state = run(20.0, now=at(12), state=state, spec=TIMED, mono=30.0,
+                   switches=off, blocked=True)
+    decision, _ = run(20.0, now=at(12), state=state, spec=TIMED, mono=40.0,
+                      switches=off, blocked=True)
+    assert decision.reason_code != decide.HELD_BY_TIMER

@@ -98,8 +98,8 @@ DAY_SECONDS = 86400.0
 #: since restarted at zero, so keeping them would hold a dwell for as long as
 #: the machine had previously been up. A path here could only move the writes
 #: onto the card in exchange for state that is thrown away on arrival.
-CONTROL_KEYS = {"enabled", "loads", "loop_interval", "meter", "resync",
-                "relay_trigger", "spare_pins"}
+CONTROL_KEYS = {"enabled", "guard", "loads", "loop_interval", "meter",
+                "resync", "relay_trigger", "spare_pins"}
 
 #: Keys this module answers for itself, with the reason an operator needs.
 #:
@@ -135,6 +135,11 @@ METER_KEYS = {"shunt", "charge", "wired_around", "state_file"}
 RESYNC_KEYS = {"sources", "volts_above", "amps_within", "pack_soc_at_least",
                "shunt_soc_below", "hold", "stale_after", "ceiling_margin_pct"}
 RESYNC_SOURCES = ("shunt_soc", "shunt_volts", "shunt_amps", "pack_soc")
+
+#: The keys of a control block's guard. See monitoring/control/guard.py.
+GUARD_KEYS = {"sources", "stale_after", "limit_below_pct", "block_below_pct",
+              "rearm_pct", "brief", "brief_cooldown", "max_duration"}
+GUARD_SOURCES = ("pack_soc", "shunt_soc")
 
 #: Keys an irrigation load may carry, and the keys of each of its blocks.
 IRRIGATION_KEYS = {"type", "enabled", "on_stale_data", "inverter", "pump",
@@ -967,6 +972,10 @@ def load_control(node):
     for name in (node.control.get("loads") or {}):
         if not isinstance(name, str):
             _fail("load %r" % (name,), "a load name must be text; quote it")
+        if name.startswith("_"):
+            _fail("load %r" % (name,), "a load name cannot start with an "
+                                       "underscore; the loop's own state "
+                                       "keys do")
     for name in sorted((node.control.get("loads") or {})):
         spec = load_spec(name, node.control["loads"][name], devices)
         if spec is not None:
@@ -1089,6 +1098,57 @@ def load_resync(node):
         _fail(where, "ceiling_margin_pct must be from 0 to 50, found %r"
                      % (raw.get("ceiling_margin_pct"),))
     out["ceiling"] = _ceiling(node.battery, margin)
+    return out
+
+
+def load_guard(node):
+    """The node's low-battery guard, or None when its control block has none.
+
+    `sources` names the charge readings the guard reads: `pack_soc` is
+    trusted whenever it is fresh and `shunt_soc` is read only when it is not,
+    because the shunt's count drifts and a pack's own figure does not.
+    Neither one fresh counts as a low battery.
+
+    Below `limit_below_pct` an override that adds load is refused, except for
+    one that lasts `brief`, allowed once in `brief_cooldown`. Below
+    `block_below_pct` none is allowed. The limit stays in force until the
+    charge reaches `rearm_pct`. No override lasts longer than `max_duration`.
+    """
+    raw = node.control.get("guard")
+    if raw is None:
+        return None
+    where = "control guard"
+    _only(where, raw, GUARD_KEYS)
+    _required(where, raw, "sources")
+    named = raw["sources"]
+    _only(where + " sources", named, set(GUARD_SOURCES))
+    if not named:
+        _fail(where + " sources", "needs at least one of %s"
+              % ", ".join(GUARD_SOURCES))
+    devices = {device.name for device in node.devices if device.enabled}
+    out = {"sources": {key: _source("%s sources %s" % (where, key),
+                                    named[key], devices)
+                       for key in GUARD_SOURCES if key in named}}
+    out["stale_after"] = _duration(where, raw.get("stale_after", "3m"),
+                                   "stale_after", allow_zero=False)
+    for key, default in (("limit_below_pct", 15), ("block_below_pct", 10),
+                         ("rearm_pct", 20)):
+        out[key] = _number(where, raw.get(key, default), key)
+    if not 0 <= out["block_below_pct"] < out["limit_below_pct"] \
+            < out["rearm_pct"] <= 100:
+        _fail(where, "needs 0 <= block_below_pct < limit_below_pct < "
+                     "rearm_pct <= 100, found %g, %g and %g"
+                     % (out["block_below_pct"], out["limit_below_pct"],
+                        out["rearm_pct"]))
+    out["brief"] = _duration(where, raw.get("brief", "5m"), "brief",
+                             allow_zero=False)
+    out["brief_cooldown"] = _duration(where, raw.get("brief_cooldown", "1h"),
+                                      "brief_cooldown")
+    if out["brief_cooldown"] <= out["brief"]:
+        _fail(where, "brief_cooldown must be longer than brief, or a brief "
+                     "override could be asked for again before it ends")
+    out["max_duration"] = _duration(where, raw.get("max_duration", "12h"),
+                                    "max_duration", allow_zero=False)
     return out
 
 

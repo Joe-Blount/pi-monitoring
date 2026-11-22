@@ -1,5 +1,5 @@
-"""A small web page to force this node's loads on or off, or to hold a
-sheddable load at one of its levels.
+"""A small web page to force this node's loads on or off, or to pin, floor or
+cap a sheddable load at one of its levels.
 
 The page is a second door to the switches file, not a second controller. It
 reads what the loop published and what the collectors cached, and it changes
@@ -21,6 +21,7 @@ import datetime
 import html
 import http.server
 import ipaddress
+import json
 import math
 import os
 import socket
@@ -29,6 +30,7 @@ import urllib.parse
 
 from monitoring import config, duration
 from monitoring import drivers as driver_registry
+from monitoring.control import guard as guard_zone
 from monitoring.control import (files, levels, location, modes, override,
                                 spec)
 
@@ -57,6 +59,8 @@ h1{font-size:1.3rem}.warn{background:#c62828;color:#fff;padding:.6rem}
 .on{color:#2e7d32;font-weight:bold}.off{color:#c62828;font-weight:bold}
 button,select,input{font-size:1rem;padding:.4rem;margin:.2rem 0}
 .muted{opacity:.7;font-size:.9rem}
+.preview{background:#e8f0fe;color:#111;padding:.4rem;border-radius:.3rem;margin:.3rem 0}
+@media (prefers-color-scheme:dark){.preview{background:#1d2b44;color:#eee}}
 """
 
 
@@ -156,12 +160,15 @@ class View:
         #: The levels an operator can hold each sheddable load at, by relay
         #: name, as (level, words).
         self.levels = {}
+        #: The low-battery guard's settings, or None when the node has none.
+        self.guard = None
         #: Loads the node file declares but turns off, shown without buttons.
         self.disabled = []
         try:
             self.node = config.load(paths.node,
                                     known_drivers=driver_registry.names())
             self.loads = spec.load_control(self.node)
+            self.guard = spec.load_guard(self.node)
             for load in self.loads.values():
                 for output, _, _ in spec.outputs(load):
                     self.row_load[output] = load
@@ -189,6 +196,31 @@ class View:
         self.readings = files.read_readings(paths.readings,
                                             this_boot=paths.boot)
         self.published, self.published_age = self._published()
+        self.fields = (files.read_json(paths.published) or {}).get(
+            "fields") or {}
+
+    def guard_state(self):
+        """The guard's zone as the controller last published it: 0 open, 1
+        limited, 2 closed. A node with a guard whose controller has not
+        published one is closed, since an unknown charge is a low one. A node
+        with no guard is always open."""
+        if self.guard is None:
+            return guard_zone.OPEN
+        value = self.fields.get("guard_zone")
+        stale = self.published_age is None or self.published_age > (
+            self.stale_after())
+        if stale or isinstance(value, bool) or value not in (0, 1, 2):
+            return guard_zone.CLOSED
+        return int(value)
+
+    def scale(self, name):
+        """The levels a load can be set to, in order of how much it runs: a
+        pair of (value, words) from always on to off. A value is "on", "off"
+        or the number of a ladder level."""
+        steps = [(level, words) for level, words in self.levels.get(name, ())
+                 if words != levels.describe(
+                     [{"schedule": {"type": "never"}}])]
+        return [("on", "Always on")] + steps + [("off", "Off")]
 
     def _published(self):
         record = files.read_json(self.paths.published)
@@ -213,6 +245,14 @@ class View:
             words = levels.held_words(entry.get("level"),
                                       load["shed_ladder"]["tiers"])
         return words or "a level this load does not have"
+
+    @staticmethod
+    def hold_verb(entry):
+        """How a stored force reads: forced, pinned, kept at least, limited."""
+        if entry.get("force") != "level":
+            return "Forced"
+        return {"at_least": "Kept at least at", "at_most": "Limited to"}.get(
+            entry.get("bound"), "Pinned to")
 
     def stale_after(self):
         interval = 30.0
@@ -253,6 +293,67 @@ class View:
         return out
 
 
+BOUNDS = (("exactly", "Pin to"), ("at_least", "Keep at least"),
+          ("at_most", "Limit to"))
+
+FULL = "full"
+
+
+def _minutes(seconds):
+    return "%d min" % max(1, round(seconds / 60.0))
+
+
+def _guard_banner(view):
+    """What the low-battery guard allows, said once at the top."""
+    if view.guard is None:
+        return []
+    state = view.guard_state()
+    if state == guard_zone.OPEN:
+        return []
+    charge = view.fields.get("guard_charge_pct")
+    where = ("" if charge is None or view.published_age is None
+             or view.published_age > view.stale_after()
+             else "Battery is at %.0f%%. " % charge)
+    if state == guard_zone.CLOSED:
+        if charge is None:
+            where = "There is no fresh charge reading, so the battery counts as low. "
+        return ["<p class=warn>%sOverrides that add load are off. Limits still "
+                "work.</p>" % esc_text(where)]
+    left = view.fields.get("guard_brief_left_seconds") or 0
+    wait = view.fields.get("guard_brief_wait_seconds") or 0
+    text = ("%sOverrides that add load are off, except one brief override of "
+            "%s." % (where, _minutes(view.guard["brief"])))
+    if left > 0:
+        text += " One is running, %s left." % _minutes(left)
+    elif wait > 0:
+        text += " The next one can start in %s." % _minutes(wait)
+    return ["<p class=error>%s</p>" % esc_text(text)]
+
+
+def esc_text(text):
+    return html.escape(text)
+
+
+PREVIEW_SCRIPT = """
+function preview(form){
+ var tier=form.dataset.tier, rank=JSON.parse(form.dataset.rank),
+  names=JSON.parse(form.dataset.names), mode=form.mode.value,
+  level=form.level.value, out=form.querySelector('.preview'),
+  verbs={exactly:'Pin to',at_least:'Keep at least',at_most:'Limit to'};
+ var want=rank[level], base=tier===''?null:Number(tier), eff;
+ if(base===null){out.textContent='The battery level is not known.';return;}
+ eff=mode==='exactly'?want:mode==='at_least'?Math.min(base,want):Math.max(base,want);
+ var asked=verbs[mode]+' '+names[level]+': ';
+ function name(r){for(var k in rank){if(rank[k]===r)return names[k];}
+  return 'a deeper level';}
+ out.textContent=asked+(eff===base?'no change; the battery already gives '+name(base)+'.'
+  :'the load runs '+name(eff)+(eff<base?' (more power use).':' (less power use).'));
+}
+document.querySelectorAll('form[data-rank]').forEach(function(f){
+ f.addEventListener('change',function(){preview(f)});preview(f);});
+"""
+
+
 def render(view, message=None):
     esc = html.escape
     parts = ["<!doctype html><html lang=en><head><meta charset=utf-8>",
@@ -277,6 +378,8 @@ def render(view, message=None):
         parts.append("<p class=muted>Controller published %s.</p>"
                      % _age_text(view.published_age))
 
+    parts.extend(_guard_banner(view))
+
     for device, field, value, age in view.headline():
         shown = "no reading" if value is None else "%g" % value
         parts.append("<div>%s %s: <b>%s</b> <span class=muted>(%s)</span>"
@@ -284,6 +387,10 @@ def render(view, message=None):
                                  _age_text(age)))
 
     shedding = view.switches["shedding_enabled"]
+    if not shedding and view.guard_state() != guard_zone.OPEN:
+        parts.append("<p class=error>The switch says shedding is off, but the "
+                     "controller reads it as on while the battery is low or "
+                     "its charge is unknown.</p>")
     parts.append(
         "<form method=post action=/shedding><p>Shedding is <b>%s</b>. "
         "<button name=state value=%s>Turn shedding %s</button></p></form>"
@@ -301,14 +408,31 @@ def render(view, message=None):
                 "value=%s>%s</button></form>"
                 % (esc(name, quote=True), choices(durations), state, label))
 
-    def hold_form(name, steps):
-        options = "".join("<option value=%d>%s</option>" % (level, esc(words))
-                          for level, words in steps)
-        return ("<form method=post action=/hold><input type=hidden "
-                "name=load value='%s'><select name=level>%s</select> "
-                "<select name=for>%s</select> <input type=datetime-local "
-                "name=until> <button>Hold this level</button></form>"
-                % (esc(name, quote=True), options, choices(DURATIONS)))
+    def band_form(name, steps, tier):
+        ranks = {str(value): (0 if value == "on" else 1000 if value == "off"
+                              else value) for value, _ in steps}
+        names = {str(value): words for value, words in steps}
+        modes_html = "".join("<option value=%s>%s</option>" % (value, label)
+                             for value, label in BOUNDS)
+        levels_html = "".join(
+            "<option value=%s>%s</option>" % (esc(str(value), quote=True),
+                                              esc(words))
+            for value, words in steps)
+        durations = choices(DURATIONS)
+        if view.node is not None and "resync" in view.node.control:
+            durations = durations.replace(
+                "<option value=until>", "<option value=%s>until the bank "
+                "reads full</option><option value=until>" % FULL)
+        return ("<form method=post action=/band data-tier='%s' "
+                "data-rank='%s' data-names='%s'><input type=hidden "
+                "name=load value='%s'><select name=mode>%s</select> "
+                "<select name=level>%s</select> for <select name=for>%s"
+                "</select> <input type=datetime-local name=until> "
+                "<div class=preview></div><button>Apply</button></form>"
+                % ("" if tier is None else int(tier),
+                   esc(json.dumps(ranks), quote=True),
+                   esc(json.dumps(names), quote=True),
+                   esc(name, quote=True), modes_html, levels_html, durations))
 
     now = time.time()
     for name in sorted(view.rows):
@@ -358,7 +482,7 @@ def render(view, message=None):
                 "<form method=post action=/clear><input type=hidden name=load"
                 " value='%s'>%s <b>%s</b> %s <button>%s</button></form>"
                 % (esc(name, quote=True),
-                   "Held at" if entry["force"] == "level" else "Forced",
+                   view.hold_verb(entry),
                    esc(view.hold_words(name, entry)), esc(when),
                    "Stop" if kind == "run" and entry["force"] == "on"
                    else "Clear"))
@@ -374,11 +498,16 @@ def render(view, message=None):
             parts.append(force_form(name, RUN_DURATIONS, "on", "Run"))
             parts.append(force_form(name, DURATIONS, "off", "Keep off"))
         else:
-            parts.append(force_form(name, DURATIONS, "on", "Force on"))
-            parts.append(force_form(name, DURATIONS, "off", "Force off"))
-            steps = view.levels.get(name)
-            if steps:
-                parts.append(hold_form(name, steps))
+            if view.levels.get(name):
+                level = published.get("shed_level")
+                # With shedding off the battery gives the load every hour,
+                # unless the guard is blocking, which reads shedding as on.
+                if not shedding and view.guard_state() == guard_zone.OPEN:
+                    level = 0
+                parts.append(band_form(name, view.scale(name), level))
+            else:
+                parts.append(force_form(name, DURATIONS, "on", "Force on"))
+                parts.append(force_form(name, DURATIONS, "off", "Force off"))
         parts.append("</div>")
     for name in view.disabled:
         parts.append("<div class=load><b>%s</b>: not controlled"
@@ -386,9 +515,17 @@ def render(view, message=None):
                      "<div class=muted>The controller leaves this relay "
                      "released.</div></div>"
                      % esc(name))
+    if view.rows:
+        parts.append("<form method=post action=/clear-all><button>Clear all "
+                     "overrides</button></form>")
+        parts.append("<p class=muted>The cell voltage floor beats every "
+                     "override. Overrides that add load are refused while "
+                     "the battery is low.</p>")
     if view.zone is None:
         parts.append("<p class=muted>The location file cannot be read, so a "
                      "local time cannot be placed.</p>")
+    if any(view.levels.get(name) for name in view.rows):
+        parts.append("<script>%s</script>" % PREVIEW_SCRIPT)
     parts.append("</body></html>")
     return "".join(parts)
 
@@ -476,12 +613,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _apply(self, action, field):
         path = self.paths.switches
+        view = View(self.paths)
         if action == "/shedding":
             if field("state") not in override.STATES:
                 raise override.OverrideError("shedding is 'on' or 'off'")
+            if (field("state") == "off"
+                    and view.guard_state() != guard_zone.OPEN):
+                # Shedding off adds load, so it is refused as an override
+                # that adds load is. The controller reads it as on anyway.
+                raise override.OverrideError(
+                    "The battery is low, so shedding cannot be switched off.")
             override.set_shedding(field("state") == "on", path=path)
             return
-        view = View(self.paths)
+        if action == "/clear-all":
+            override.clear_all(path=path)
+            return
         name = field("load")
         if name not in view.rows:
             raise override.OverrideError("%r is not a load on this node"
@@ -494,36 +640,114 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise override.OverrideError("%r has no lockout" % name)
             override.clear_lockout(name, time.time(), path=path)
             return
-        if action not in ("/force", "/hold"):
+        if action not in ("/force", "/hold", "/band"):
             raise LookupError(action)
+
+        # What is being asked for: a force, or a level held in some way.
+        bound = "exactly"
+        if action == "/force":
+            state, level = field("state"), None
+            if state not in override.STATES:
+                raise override.OverrideError("a force is 'on' or 'off'")
+        elif action == "/hold":
+            state, level = "level", self._level(view, name, field("level"))
+        else:
+            bound = field("mode")
+            if bound not in override.BOUNDS:
+                raise override.OverrideError(
+                    "choose to pin, keep at least or limit")
+            state, level = self._band(view, name, bound, field("level"))
         offered = (RUN_DURATIONS if view.rows[name] == "run"
-                   and field("state") == "on" else DURATIONS)
+                   and state == "on" else DURATIONS)
+        now = time.time()
+        full = (action == "/band" and field("for") == FULL
+                and "resync" in view.node.control)
         choice = field("for")
-        if choice == "until":
+        if full:
+            expires = now + (view.guard["max_duration"] if view.guard
+                             else 12 * 3600)
+        elif choice == "until":
             if view.zone is None:
                 raise override.OverrideError(
                     "the location file cannot be read, so a local time "
                     "cannot be placed; choose a duration")
             expires = override.expiry_until(field("until"), view.zone)
-            if expires <= time.time():
+            if expires <= now:
                 raise override.OverrideError("that time has already passed")
         elif choice in offered:
-            expires = override.expiry_for(choice, time.time())
+            expires = override.expiry_for(choice, now)
         else:
             raise override.OverrideError(
                 "choose one of %s, or until" % ", ".join(offered))
-        if action == "/hold":
-            try:
-                level = int(field("level"))
-            except ValueError:
-                raise override.OverrideError("choose a level to hold")
+
+        brief = False
+        if self._adds_load(view, name, state, level, bound):
+            zone = view.guard_state()
+            if zone == guard_zone.CLOSED:
+                raise override.OverrideError(
+                    "The battery is low, so an override that adds load is "
+                    "not allowed. A limit is.")
+            if zone == guard_zone.LIMITED:
+                wait = view.fields.get("guard_brief_wait_seconds") or 0
+                if wait > 0:
+                    raise override.OverrideError(
+                        "The battery is low and the brief override was used "
+                        "recently. The next one can start in %s."
+                        % _minutes(wait))
+                expires, brief, full = now + view.guard["brief"], True, False
+        override.check_longest(
+            expires, now, view.guard["max_duration"] if view.guard else None)
+
+        if state in override.STATES:
+            override.force(name, state, expires, path=path,
+                           known=set(view.rows), brief=brief, until_full=full)
+        else:
             override.hold_level(
                 name, level, expires, path=path,
                 levels={row: {step for step, _ in steps}
-                        for row, steps in view.levels.items()})
-            return
-        override.force(name, field("state"), expires, path=path,
-                       known=set(view.rows))
+                        for row, steps in view.levels.items()},
+                bound=bound, brief=brief, until_full=full)
+
+    @staticmethod
+    def _level(view, name, text):
+        try:
+            return int(text)
+        except ValueError:
+            raise override.OverrideError("choose a level to hold")
+
+    def _band(self, view, name, bound, text):
+        """What a pin, minimum or cap at the chosen level comes to: a stored
+        force on or off at the ends of the scale, or a held level between.
+        Returns (state, level)."""
+        if not view.levels.get(name):
+            raise override.OverrideError("%r has no levels to choose from"
+                                         % name)
+        if text == "on":
+            if bound == "at_most":
+                raise override.OverrideError(
+                    "A limit at always on changes nothing")
+            return "on", None
+        if text == "off":
+            if bound == "at_least":
+                raise override.OverrideError(
+                    "A minimum of off changes nothing")
+            return "off", None
+        return "level", self._level(view, name, text)
+
+    @staticmethod
+    def _adds_load(view, name, state, level, bound):
+        """Whether the override asked for can add load."""
+        if state == "on":
+            return True
+        if state == "off":
+            return False
+        if bound == "at_most":
+            return False
+        tier = (view.published.get(name) or {}).get("shed_level")
+        return guard_zone.expands(
+            {"force": "level", "level": level, "bound": bound},
+            None if tier is None else int(tier)) or (
+                tier is None and bound == "exactly")
 
 
 class Server(http.server.HTTPServer):

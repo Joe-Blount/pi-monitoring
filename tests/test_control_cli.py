@@ -102,7 +102,7 @@ SOLAR_LADDER = """\
 
 
 def controlled_node(tmp_path, loop_interval=None, polarity="energize_to_shed",
-                    ladder=LADDER):
+                    ladder=LADDER, extra_control=""):
     """A node with one real load, a real GPIO pin, and no reading for it.
 
     No loop_interval line at all when `loop_interval` is None, so a test can
@@ -111,6 +111,7 @@ def controlled_node(tmp_path, loop_interval=None, polarity="energize_to_shed",
     latched passes SOLAR_LADDER instead.
     """
     body = NODE_HEADER + "control:\n  enabled: true\n  relay_trigger: high\n"
+    body += extra_control
     if loop_interval is not None:
         body += "  loop_interval: %s\n" % loop_interval
     body += "  loads:\n    cameras:\n      type: dc_branch\n"
@@ -1075,3 +1076,45 @@ def test_the_loop_prunes_the_switches_file_it_reads(control_module, tmp_path,
     built["prune"](10.0)
     with open(relocated) as handle:
         assert json.load(handle)["loads"] == {}
+
+
+def test_override_level_can_bind_as_a_minimum_or_a_cap(tmp_path):
+    result = run_switches(tmp_path, "override", "cameras", "level",
+                          "--mode", "day only", "--bound", "at-least",
+                          "--for", "1h")
+    assert result.returncode == 0, result.stderr
+    assert "cameras: kept at least at Day only" in result.stdout
+    entry = json.loads(switches_path(tmp_path).read_text())["loads"][
+        "cameras"]
+    assert entry["bound"] == "at_least"
+    result = run_switches(tmp_path, "override", "cameras", "level",
+                          "--mode", "day only", "--bound", "at-most",
+                          "--for", "1h")
+    assert "cameras: limited to Day only" in result.stdout
+    status = run_switches(tmp_path, "shedding", "status")
+    assert "cameras limited to Day only (on 05:00 to 22:00, off at night), until" in (
+        status.stdout)
+
+
+def test_override_bound_goes_with_level_only(tmp_path):
+    result = run_switches(tmp_path, "override", "cameras", "on",
+                          "--bound", "at-least", "--for", "2h")
+    assert result.returncode != 0
+
+
+def test_override_clear_all_removes_every_override(tmp_path):
+    run_switches(tmp_path, "override", "cameras", "on", "--for", "1h")
+    result = run_switches(tmp_path, "override", "clear", "--all")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(switches_path(tmp_path).read_text())["loads"] == {}
+
+
+def test_override_longer_than_the_guards_maximum_is_refused(tmp_path):
+    controlled_node(tmp_path, extra_control=(
+        "  guard:\n    sources:\n      pack_soc: "
+        "{device: bms, field: state_of_charge_pct}\n    max_duration: 2h\n"))
+    result = run_switches(tmp_path, "override", "cameras", "off",
+                          "--for", "3h")
+    assert result.returncode != 0
+    assert "at most 2 hours" in result.stderr
+    assert not switches_path(tmp_path).exists()

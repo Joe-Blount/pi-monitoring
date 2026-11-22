@@ -201,6 +201,24 @@ control:
     wired_around: [nvr]
     state_file: /var/lib/monitoring/blind1-loads.json
 
+  # The low-battery guard. An override that adds load (a force on, a minimum,
+  # a pin above what the battery gives, shedding switched off) is dropped at
+  # limit_below_pct and under. Between block_below_pct and limit_below_pct one
+  # brief override is allowed, and under block_below_pct none. The Chins'
+  # own figure is read when it is fresh and the shunt's only when it is not,
+  # and neither fresh counts as low. See monitoring/control/guard.py.
+  guard:
+    sources:
+      pack_soc: {device: bms, field: state_of_charge_pct}
+      shunt_soc: {device: shunt, field: state_of_charge_pct}
+    stale_after: 3m
+    limit_below_pct: 15
+    block_below_pct: 10
+    rearm_pct: 20
+    brief: 5m
+    brief_cooldown: 1h
+    max_duration: 12h
+
   # When the shunt's count is due a reset to 100%. The shunt drifts, and a
   # bank that is full says so in three places: the shunt reads a high
   # voltage, its current has fallen to a tail, and the pack's BMS reports

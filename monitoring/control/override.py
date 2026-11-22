@@ -27,6 +27,10 @@ STATES = ("on", "off")
 #: Everything a stored force may say: on, off, or a held level.
 FORCES = STATES + ("level",)
 
+#: How a held level binds: exactly that level, never less service than it
+#: (at least), or never more (at most).
+BOUNDS = ("exactly", "at_least", "at_most")
+
 #: The forms a local time is read in: the one the command line documents, and
 #: the one a browser's date and time field sends.
 LOCAL_TIME_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M")
@@ -80,8 +84,12 @@ def _change(path, change):
         files.write_switches(change(switches), path)
 
 
-def force(name, state, expires_epoch, path=None, known=None):
+def force(name, state, expires_epoch, path=None, known=None, brief=False,
+          until_full=False):
     """Force one load on or off until a wall time.
+
+    `brief` marks a force asked for under the low-battery guard's brief
+    allowance.
 
     `known` is the set of load names a caller can vouch for. A name outside
     it is refused, so a typo cannot write a force that no load ever reads.
@@ -100,13 +108,27 @@ def force(name, state, expires_epoch, path=None, known=None):
 
     def change(switches):
         loads = dict(switches["loads"])
-        loads[name] = {"force": state, "expires_epoch": float(expires_epoch)}
+        entry = {"force": state, "expires_epoch": float(expires_epoch)}
+        if brief:
+            entry["brief"] = True
+        if until_full:
+            entry["until_full"] = True
+        loads[name] = entry
         return dict(switches, loads=loads)
     _change(path, change)
 
 
-def hold_level(name, level, expires_epoch, path=None, levels=None):
+def hold_level(name, level, expires_epoch, path=None, levels=None,
+               bound="exactly", brief=False, until_full=False):
     """Hold one sheddable load at a level of its ladder until a wall time.
+
+    `bound` says how the level binds. Exactly runs the load as at that level
+    whatever the battery says. At least runs it at that level or a shallower
+    one, so the battery can only give it more. At most runs it at that level
+    or a deeper one, so the battery can only shed it further. `brief` marks a
+    hold asked for under the low-battery guard's brief allowance.
+    `until_full` ends the hold early, when the bank reads full, as well as
+    at its expiry.
 
     `levels` maps each load an operator can hold at a level to the levels
     its ladder has. A name or level outside it is refused, so a typo cannot
@@ -116,6 +138,9 @@ def hold_level(name, level, expires_epoch, path=None, levels=None):
             or not isinstance(expires_epoch, (int, float))
             or not math.isfinite(expires_epoch)):
         raise OverrideError("a hold must carry a finite expiry")
+    if bound not in BOUNDS:
+        raise OverrideError("a hold binds as one of %s, found %r"
+                            % (", ".join(BOUNDS), bound))
     if levels is not None:
         if name not in levels:
             raise OverrideError(
@@ -126,8 +151,13 @@ def hold_level(name, level, expires_epoch, path=None, levels=None):
 
     def change(switches):
         loads = dict(switches["loads"])
-        loads[name] = {"force": "level", "level": int(level),
-                       "expires_epoch": float(expires_epoch)}
+        entry = {"force": "level", "level": int(level), "bound": bound,
+                 "expires_epoch": float(expires_epoch)}
+        if brief:
+            entry["brief"] = True
+        if until_full:
+            entry["until_full"] = True
+        loads[name] = entry
         return dict(switches, loads=loads)
     _change(path, change)
 
@@ -137,6 +167,37 @@ def clear(name, path=None):
     def change(switches):
         loads = dict(switches["loads"])
         loads.pop(name, None)
+        return dict(switches, loads=loads)
+    _change(path, change)
+
+
+def clear_if_unchanged(seen, path=None):
+    """Remove each load's force only if the file still holds the one that
+    was read, so a force written in between is kept.
+
+    Returns False when the file cannot be read, so the caller can try
+    again, and True otherwise."""
+    def change(switches):
+        loads = {name: entry for name, entry in switches["loads"].items()
+                 if seen.get(name, object()) != entry}
+        return dict(switches, loads=loads)
+    path = _path(path)
+    with _locked(path):
+        switches = files.read_switches(path)
+        if not switches["readable"]:
+            # A file that cannot be read has nothing to remove, and writing
+            # over it would replace whatever is in it.
+            return False
+        files.write_switches(change(switches), path)
+        return True
+
+
+def clear_all(path=None):
+    """Remove every operator force. A lockout request is not a force and
+    stays."""
+    def change(switches):
+        loads = {name: entry for name, entry in switches["loads"].items()
+                 if not (isinstance(entry, dict) and "force" in entry)}
         return dict(switches, loads=loads)
     _change(path, change)
 
@@ -208,6 +269,24 @@ def expiry_for(text, now, what="the duration"):
         return now + duration.seconds(text, what)
     except duration.DurationError as exc:
         raise OverrideError(str(exc))
+
+
+def check_longest(expires, now, longest):
+    """Refuse an expiry further off than the longest an override may last.
+
+    `longest` is in seconds, or None for no limit.
+    """
+    if longest is not None and expires - now > longest + 1:
+        raise OverrideError(
+            "an override can last at most %s" % _span(longest))
+
+
+def _span(seconds):
+    if seconds % 3600 == 0:
+        hours = int(seconds // 3600)
+        return "%d hour%s" % (hours, "" if hours == 1 else "s")
+    minutes = int(seconds // 60)
+    return "%d minute%s" % (minutes, "" if minutes == 1 else "s")
 
 
 def expiry_until(text, zone, forms=LOCAL_TIME_FORMATS):

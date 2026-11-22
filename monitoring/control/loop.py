@@ -33,8 +33,8 @@ import json
 import os
 import sys
 
-from . import (clock, decide, estimate, files, levels, meter, override, relay,
-               resync, spec, sun)
+from . import (clock, decide, estimate, files, guard, levels, meter, override,
+               relay, resync, spec, sun)
 
 
 class LoopError(RuntimeError):
@@ -56,7 +56,8 @@ class Loop:
     def __init__(self, node, location, zone, relays=None, now=None,
                  monotonic=None, trust=None, readings=None, switches=None,
                  state_path=None, high_water_path=None, publish=None,
-                 published_path=None, boot=None, prune=None):
+                 published_path=None, boot=None, prune=None, drop=None,
+                 restore_shedding=None):
         self.node = node
         self.specs = spec.load_control(node)
 
@@ -85,6 +86,13 @@ class Loop:
         self._high_water_path = high_water_path
         self._publish = publish if publish is not None else files.write_json
         self._prune = prune or override.prune_expired
+        self._drop = drop or override.clear_if_unchanged
+        self._restore_shedding = restore_shedding or (
+            lambda: override.set_shedding(True))
+        self._drop_failing = False
+        # The overrides that end when the bank reads full, as stored while it
+        # did, and not yet removed.
+        self._full_pending = {}
 
         self.state = files.read_state(self._state_path,
                                       this_boot=self._boot)
@@ -123,6 +131,17 @@ class Loop:
         self._estimate_fields = {}
         self._estimate_key = None
         self._estimate_failing = False
+        # What overrides the charge allows. Without one nothing is blocked.
+        guarding = spec.load_guard(node)
+        self._guard = None if guarding is None else guard.Guard(guarding)
+        if self._guard is not None:
+            self._guard.restore(self.state.get("_guard"))
+            if "_guard" not in self.state:
+                # No record from this boot, so the hour since the last brief
+                # override cannot be told. It counts from the start.
+                self._guard.assume_recent_brief()
+        self._guard_fields = {}
+        self._guard_failing = False
         self.started = self._monotonic()
         self.passes = 0
         #: The level this process has driven on each pin. Not the stored
@@ -192,9 +211,19 @@ class Loop:
         prior = self.state
         switches = self._switches()
         readings = self._readings()
+        blocked = self._watch_guard(readings, switches, mono_now,
+                                    local_now.timestamp(), verdict.trusted)
+        shedding_forced_on = blocked and not switches["shedding_enabled"]
         decisions, self.state = decide.decide(
             local_now, mono_now, verdict.trusted,
-            readings, switches, self.specs, self.state, suns)
+            readings, switches, self.specs, self.state, suns, blocked=blocked,
+            longest=None if self._guard is None
+            else self._guard.spec["max_duration"])
+        if self._guard is not None:
+            self.state["_guard"] = self._guard.snapshot()
+        if persist:
+            self._drop_ignored(switches, shedding_forced_on,
+                               local_now.timestamp(), verdict.trusted)
 
         if apply:
             driven = []
@@ -245,6 +274,99 @@ class Loop:
             if not self._meter_failing:
                 sys.stderr.write("load meter: %s\n" % exc)
             self._meter_failing = True
+
+    def _asked_brief(self, switches, now_epoch, trusted):
+        """Whether an override that adds load is stored marked as a brief
+        one, and not yet expired."""
+        for entry in switches["loads"].values():
+            if (not isinstance(entry, dict) or entry.get("brief") is not True
+                    or entry.get("force") not in ("on", "level")
+                    or entry.get("bound") == "at_most"):
+                continue
+            expires = entry.get("expires_epoch")
+            if (isinstance(expires, bool)
+                    or not isinstance(expires, (int, float))
+                    or (trusted and now_epoch >= expires)):
+                continue
+            return True
+        return False
+
+    def _watch_guard(self, readings, switches, mono_now, now_epoch, trusted):
+        """Whether the charge forbids an override that adds load on this
+        pass. A failure blocks them, since a guard that cannot tell must not
+        let one through, and is reported once; controlling goes on."""
+        if self._guard is None:
+            return False
+        try:
+            asked = self._asked_brief(switches, now_epoch, trusted)
+            self._guard.observe(mono_now, readings, asked)
+            self._guard_fields = self._guard.fields(mono_now)
+            self._guard_failing = False
+            return self._guard.blocked(mono_now)
+        except Exception as exc:
+            self._guard_fields = {}
+            if not self._guard_failing:
+                sys.stderr.write("low-battery guard: %s\n" % exc)
+            self._guard_failing = True
+            return True
+
+    def _bank_full(self):
+        """Whether the reset check has seen the bank full for its whole
+        hold."""
+        if self._resync is None:
+            return False
+        seconds = self._resync_fields.get("resync_full_seconds")
+        return seconds is not None and seconds >= self._resync.spec["hold"]
+
+    def _drop_ignored(self, switches, shedding_forced_on, now_epoch=None,
+                      trusted=False):
+        """Take out of the switches file the overrides the guard dropped, so
+        they do not bind again when the battery recovers, and those asked to
+        last until the bank reads full once it does.
+
+        An override is removed only when the guard has a fresh charge under
+        its limit: with no reading it is ignored and kept. Each is removed
+        only if the file still holds what this pass read, so a change made
+        in between is not lost.
+        """
+        seen = {}
+        low = self._guard is not None and self._guard.low
+        if low:
+            for held in self.state.values():
+                if isinstance(held, dict):
+                    for name in held.get("override_ignored") or ():
+                        if name in switches["loads"]:
+                            seen[name] = switches["loads"][name]
+        if self._guard is not None and trusted:
+            # An override that ends further off than the longest allowed is
+            # never read, and is taken out so it cannot bind later as its
+            # end comes within reach.
+            longest = self._guard.spec["max_duration"]
+            for name, entry in switches["loads"].items():
+                if decide.too_long(entry, now_epoch, longest):
+                    seen[name] = entry
+        if self._bank_full():
+            # The entries stored while the bank reads full are the ones to
+            # remove, and they stay pending until the write succeeds. One
+            # stored after the bank leaves full is not among them.
+            for name, entry in switches["loads"].items():
+                if isinstance(entry, dict) and entry.get("until_full") is True:
+                    self._full_pending[name] = entry
+        seen.update(self._full_pending)
+        if not seen and not (shedding_forced_on and low):
+            return
+        try:
+            if seen and self._drop(seen) is False:
+                raise OSError("the switches file cannot be read")
+            if shedding_forced_on and low:
+                self._restore_shedding()
+            self._drop_failing = False
+            self._full_pending = {}
+        except OSError as exc:
+            if not self._drop_failing:
+                sys.stderr.write("could not write the switches file: %s\n"
+                                 % exc)
+            self._drop_failing = True
 
     def _watch_resync(self, readings, mono_now, local_now, verdict):
         """Give the reset detector this pass. A failure is reported and
@@ -504,6 +626,7 @@ class Loop:
         document = {"fields": fields, "loads": loads,
                     "monotonic": float(mono_now), "boot_id": self._boot}
         fields.update(self._resync_fields)
+        fields.update(self._guard_fields)
         fields.update(self._estimate_fields)
         if self._meter is not None:
             fields.update(self._meter.base_fields())

@@ -348,9 +348,10 @@ def test_the_page_offers_each_level_by_its_words_and_never_by_number(served):
     server, _ = served
     _, text = request(server, "GET", "/")
     assert "<option value=1>%s</option>" % DAY_ONLY in text
-    assert "<option value=2>Off to save battery</option>" in text
-    assert "Hold this level" in text
-    assert "Always on</option>" not in text
+    assert "<option value=on>Always on</option>" in text
+    assert "<option value=off>Off</option>" in text
+    assert "Pin to" in text and "Keep at least" in text and "Limit to" in text
+    assert "Off to save battery</option>" not in text
 
 
 def test_a_level_held_from_the_page_is_written_with_its_expiry(served):
@@ -369,7 +370,7 @@ def test_a_held_level_is_shown_in_words_and_can_be_cleared(served):
     request(server, "POST", "/hold",
             {"load": "cameras", "level": "2", "for": "1h"})
     _, text = request(server, "GET", "/")
-    assert "Held at <b>Off to save battery</b>" in text
+    assert "Pinned to <b>Off to save battery</b>" in text
     status, _ = request(server, "POST", "/clear", {"load": "cameras"})
     assert status == 303
     assert switches(paths)["loads"] == {}
@@ -418,7 +419,7 @@ def test_a_hold_from_another_site_is_refused(served):
 def test_a_load_with_no_ladder_offers_no_levels(irrigated):
     server, _ = irrigated
     _, text = request(server, "GET", "/")
-    assert "Hold this level" not in text
+    assert "action=/band" not in text
 
 
 def test_a_held_load_shows_what_it_goes_back_to_beside_the_hold(served):
@@ -427,5 +428,220 @@ def test_a_held_load_shows_what_it_goes_back_to_beside_the_hold(served):
     request(server, "POST", "/hold",
             {"load": "cameras", "level": "2", "for": "1h"})
     _, text = request(server, "GET", "/")
-    assert "Held at <b>Off to save battery</b>" in text
+    assert "Pinned to <b>Off to save battery</b>" in text
     assert "Then: " in text
+
+
+# -- a pin, a minimum or a cap ------------------------------------------------
+
+def band(server, **form):
+    base = {"load": "cameras", "mode": "exactly", "level": "1", "for": "1h"}
+    base.update(form)
+    return request(server, "POST", "/band", base)
+
+
+@pytest.mark.parametrize("mode", ["exactly", "at_least", "at_most"])
+def test_a_level_is_held_with_the_way_it_binds(served, mode):
+    server, paths = served
+    status, _ = band(server, mode=mode)
+    assert status == 303
+    entry = switches(paths)["loads"]["cameras"]
+    assert (entry["force"], entry["level"], entry["bound"]) == (
+        "level", 1, mode)
+
+
+def test_always_on_and_off_at_the_ends_of_the_scale_are_forces(served):
+    server, paths = served
+    assert band(server, level="on", mode="at_least")[0] == 303
+    assert switches(paths)["loads"]["cameras"]["force"] == "on"
+    assert band(server, level="off", mode="at_most")[0] == 303
+    assert switches(paths)["loads"]["cameras"]["force"] == "off"
+    assert band(server, level="on", mode="exactly")[0] == 303
+    assert switches(paths)["loads"]["cameras"]["force"] == "on"
+
+
+@pytest.mark.parametrize("level, mode", [("on", "at_most"),
+                                         ("off", "at_least")])
+def test_a_bound_that_changes_nothing_is_refused(served, level, mode):
+    server, paths = served
+    status, text = band(server, level=level, mode=mode)
+    assert status == 400 and "changes nothing" in text
+    assert not os.path.exists(paths.switches)
+
+
+@pytest.mark.parametrize("form", [{"mode": "about"}, {"level": "x"},
+                                  {"for": "9d"}, {"load": "nowhere"}])
+def test_a_band_with_a_wrong_field_is_refused(served, form):
+    server, paths = served
+    assert band(server, **form)[0] == 400
+    assert not os.path.exists(paths.switches)
+
+
+def test_the_page_says_how_each_override_binds(served):
+    server, _ = served
+    for mode, words in (("exactly", "Pinned to"), ("at_least",
+                        "Kept at least at"), ("at_most", "Limited to")):
+        band(server, mode=mode)
+        _, text = request(server, "GET", "/")
+        assert "%s <b>%s</b>" % (words, DAY_ONLY) in text
+
+
+def test_clearing_all_overrides_leaves_a_lockout_request(served):
+    server, paths = served
+    band(server)
+    files.write_json(paths.switches, {"shedding_enabled": True, "loads": dict(
+        switches(paths)["loads"], **{"x.clear_lockout": {"at": 1.0}})})
+    status, _ = request(server, "POST", "/clear-all", {})
+    assert status == 303
+    assert list(switches(paths)["loads"]) == ["x.clear_lockout"]
+
+
+# -- the low-battery guard on the page ---------------------------------------
+
+GUARDED = ("  guard:\n    sources:\n      pack_soc: "
+           "{device: bms, field: state_of_charge_pct}\n"
+           "    max_duration: 2h\n")
+
+
+@pytest.fixture
+def guarded(tmp_path, monkeypatch):
+    from tests.test_control_cli import controlled_node
+    monkeypatch.setenv("MONITORING_LOCATION", str(location_file(tmp_path)))
+    paths = page.Paths(str(controlled_node(tmp_path, extra_control=GUARDED)),
+                       switches=str(tmp_path / "switches.json"),
+                       published=str(tmp_path / "control.json"),
+                       readings=str(tmp_path / "readings"), boot=BOOT)
+    server = page.Server(("127.0.0.1", 0), page.handler_for(paths))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server, paths
+    server.shutdown()
+    server.server_close()
+
+
+def publish_guard(paths, zone, **fields):
+    fields = dict({"passes": 1.0, "guard_zone": float(zone)}, **fields)
+    files.write_json(paths.published, {
+        "fields": fields, "boot_id": BOOT, "monotonic": files.monotonic(),
+        "loads": {"cameras": {"powered": 1.0, "shed_level": 2.0,
+                              "reason": "x"}}})
+
+
+def test_an_open_battery_allows_a_minimum(guarded):
+    server, paths = guarded
+    publish_guard(paths, 0)
+    assert band(server, mode="at_least")[0] == 303
+    assert "brief" not in switches(paths)["loads"]["cameras"]
+
+
+def test_a_closed_battery_refuses_a_minimum_and_a_force_on(guarded):
+    server, paths = guarded
+    publish_guard(paths, 2, guard_charge_pct=8.0)
+    for form in ({"mode": "at_least"}, {"level": "on"}):
+        status, text = band(server, **form)
+        assert status == 400 and "battery is low" in text
+    status, _ = request(server, "POST", "/force",
+                        {"load": "cameras", "state": "on", "for": "5m"})
+    assert status == 400
+    assert not os.path.exists(paths.switches)
+
+
+def test_a_closed_battery_still_takes_a_limit_and_a_force_off(guarded):
+    server, paths = guarded
+    publish_guard(paths, 2)
+    assert band(server, mode="at_most")[0] == 303
+    assert band(server, level="off")[0] == 303
+
+
+def test_a_closed_battery_refuses_a_level_shallower_than_the_battery_gives(
+        guarded):
+    server, paths = guarded
+    publish_guard(paths, 2)
+    # The battery has the load at level 2, so level 1 would add load.
+    assert band(server, mode="exactly", level="1")[0] == 400
+    assert request(server, "POST", "/hold",
+                   {"load": "cameras", "level": "1", "for": "1h"})[0] == 400
+    assert band(server, mode="exactly", level="2")[0] == 303
+
+
+def test_a_limited_battery_gives_one_brief_override_of_the_set_length(guarded):
+    server, paths = guarded
+    publish_guard(paths, 1, guard_brief_wait_seconds=0.0)
+    before = time.time()
+    assert band(server, mode="at_least", **{"for": "4h"})[0] == 303
+    entry = switches(paths)["loads"]["cameras"]
+    assert entry["brief"] is True
+    assert before + 290 < entry["expires_epoch"] < time.time() + 310
+
+
+def test_a_limited_battery_refuses_a_second_brief_override_in_the_cooldown(
+        guarded):
+    server, paths = guarded
+    publish_guard(paths, 1, guard_brief_wait_seconds=1800.0)
+    status, text = band(server, mode="at_least")
+    assert status == 400 and "30 min" in text
+
+
+def test_a_node_with_a_guard_and_no_publication_counts_as_closed(guarded):
+    server, paths = guarded
+    status, _ = band(server, mode="at_least")
+    assert status == 400
+
+
+def test_an_override_longer_than_the_guards_maximum_is_refused(guarded):
+    server, paths = guarded
+    publish_guard(paths, 0)
+    status, text = band(server, mode="at_most", **{"for": "4h"})
+    assert status == 400 and "at most 2 hours" in text
+    assert band(server, mode="at_most", **{"for": "1h"})[0] == 303
+
+
+def test_the_page_tells_what_the_guard_allows(guarded):
+    server, paths = guarded
+    publish_guard(paths, 1, guard_charge_pct=13.0,
+                  guard_brief_wait_seconds=0.0)
+    _, text = request(server, "GET", "/")
+    assert "Battery is at 13%" in text and "one brief override of 5 min" in text
+    publish_guard(paths, 2)
+    _, text = request(server, "GET", "/")
+    assert "no fresh charge reading" in text.lower()
+
+
+def test_shedding_cannot_be_switched_off_while_the_battery_is_low(guarded):
+    server, paths = guarded
+    publish_guard(paths, 1)
+    status, text = request(server, "POST", "/shedding", {"state": "off"})
+    assert status == 400 and "shedding cannot be switched off" in text
+    publish_guard(paths, 0)
+    assert request(server, "POST", "/shedding", {"state": "off"})[0] == 303
+
+
+def test_a_cap_is_not_counted_as_adding_load_when_the_level_is_unknown(
+        guarded):
+    server, paths = guarded
+    files.write_json(paths.published, {
+        "fields": {"passes": 1.0, "guard_zone": 2.0}, "boot_id": BOOT,
+        "monotonic": files.monotonic(), "loads": {}})
+    assert band(server, mode="at_most")[0] == 303
+    assert "brief" not in switches(paths)["loads"]["cameras"]
+
+
+def test_a_stale_publication_shows_no_charge(guarded):
+    server, paths = guarded
+    files.write_json(paths.published, {
+        "fields": {"guard_zone": 1.0, "guard_charge_pct": 54.0},
+        "boot_id": BOOT, "monotonic": files.monotonic() - 10000,
+        "loads": {}})
+    _, text = request(server, "GET", "/")
+    assert "Battery is at 54%" not in text
+
+
+def test_the_preview_baseline_is_every_hour_while_shedding_is_off(guarded):
+    server, paths = guarded
+    publish_guard(paths, 0)
+    files.write_json(paths.switches, {"shedding_enabled": False, "loads": {}})
+    _, text = request(server, "GET", "/")
+    assert "data-tier='0'" in text
+    publish_guard(paths, 1)
+    _, text = request(server, "GET", "/")
+    assert "data-tier='2'" in text

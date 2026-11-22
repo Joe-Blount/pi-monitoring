@@ -1443,3 +1443,17 @@ def test_a_battery_block_that_is_not_a_list_of_packs_leaves_no_ceiling(battery):
     node = resync_node()
     node.battery = battery
     assert spec.load_resync(node)["ceiling"] is None
+
+
+def test_a_load_name_cannot_start_with_an_underscore(tmp_path):
+    from monitoring import config
+    from monitoring import drivers as driver_registry
+    from tests.test_control_cli import NODE_HEADER, LADDER
+    path = tmp_path / "node.yaml"
+    path.write_text(NODE_HEADER + "control:\n  enabled: true\n"
+                    "  relay_trigger: high\n  loads:\n    _guard:\n"
+                    "      type: dc_branch\n      control_pin: 23\n"
+                    "      polarity: energize_to_shed\n" + LADDER)
+    node = config.load(str(path), known_drivers=driver_registry.names())
+    with pytest.raises(spec.SpecError):
+        spec.load_control(node)

@@ -13,7 +13,7 @@ import zoneinfo
 import pytest
 import yaml
 
-from monitoring.control import clock, files, loop, relay, sun
+from monitoring.control import clock, decide, files, loop, relay, sun
 from monitoring.control.spec import SpecError
 
 ZONE = zoneinfo.ZoneInfo("America/Chicago")
@@ -33,7 +33,7 @@ class FakeDevice:
 
 class FakeNode:
     def __init__(self, loads, devices=("bms", "mppt", "shunt"), meter=None,
-                 resync=None, battery=None):
+                 resync=None, battery=None, guard=None):
         self.devices = [FakeDevice(name) for name in devices]
         self.control = {"loads": loads, "relay_trigger": "high"}
         self.battery = battery or {}
@@ -41,6 +41,8 @@ class FakeNode:
             self.control["meter"] = meter
         if resync is not None:
             self.control["resync"] = resync
+        if guard is not None:
+            self.control["guard"] = guard
 
 
 LADDER = {
@@ -71,7 +73,8 @@ def reading(soc=60.0, cell=3.30, age=1.0):
 
 def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
           switches=None, loads=None, boot=BOOT, prune=None, meter=None,
-          resync=None, battery=None):
+          resync=None, battery=None, guard=None, drop=None,
+          restore_shedding=None):
     """A loop whose world is entirely under the test's control."""
     pin = relay.Pretend(23, relay.ENERGIZE_TO_SHED, relay.HIGH)
     published = {}
@@ -82,7 +85,7 @@ def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
 
     machine = loop.Loop(
         FakeNode(loads or {"cameras": CAMERAS}, meter=meter, resync=resync,
-                 battery=battery),
+                 battery=battery, guard=guard),
         LOCATION, ZONE,
         relays={"cameras": pin},
         now=lambda: state["now"],
@@ -94,7 +97,8 @@ def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
         published_path=str(tmp_path / "published.json"),
         high_water_path=str(tmp_path / "hw.json"),
         publish=lambda _path, data: published.update(data),
-        boot=boot, prune=prune or (lambda _now: None))
+        boot=boot, prune=prune or (lambda _now: None), drop=drop,
+        restore_shedding=restore_shedding)
     return machine, pin, published, state
 
 
@@ -1360,3 +1364,307 @@ def test_a_shunt_above_what_the_bank_can_hold_is_published_as_over_the_ceiling(
     assert published["fields"]["resync_over_ceiling"] == 1.0
     assert published["fields"]["resync_ceiling_pct"] == pytest.approx(
         100.0 * 360.0 / 520.0)
+
+
+# -- the low-battery guard ---------------------------------------------------
+
+GUARD = {"sources": {"pack_soc": {"device": "bms",
+                                  "field": "state_of_charge_pct"}}}
+
+
+#: An hour after the noon the loop under test reads.
+SOON = datetime.datetime(2026, 6, 21, 13, tzinfo=ZONE).timestamp()
+
+
+def forced_on():
+    return {"shedding_enabled": True, "loads": {"cameras": {
+        "force": "on", "expires_epoch": SOON}}}
+
+
+def test_a_low_battery_drops_a_force_on_and_removes_it_from_the_file(tmp_path):
+    dropped = []
+    machine, pin, published, _ = build(
+        tmp_path, readings=reading(soc=12.0), guard=GUARD,
+        switches=forced_on(), drop=dropped.extend)
+    machine.once()
+    assert dropped == ["cameras"]
+    assert published["fields"]["guard_zone"] == 1.0
+    assert published["fields"]["guard_charge_pct"] == 12.0
+    assert published["loads"]["cameras"]["reason_code"] != decide.OVERRIDE
+
+
+def test_a_full_battery_leaves_a_force_on_alone(tmp_path):
+    dropped = []
+    machine, _, published, _ = build(
+        tmp_path, readings=reading(soc=80.0), guard=GUARD,
+        switches=forced_on(), drop=dropped.extend)
+    machine.once()
+    assert dropped == []
+    assert published["fields"]["guard_zone"] == 0.0
+    assert published["loads"]["cameras"]["reason_code"] == decide.OVERRIDE
+
+
+def test_a_brief_force_on_is_honoured_once_for_its_window(tmp_path):
+    dropped = []
+    brief = forced_on()
+    brief["loads"]["cameras"]["brief"] = True
+    machine, _, published, state = build(
+        tmp_path, readings=reading(soc=12.0), guard=GUARD, switches=brief,
+        drop=dropped.extend)
+    machine.once()
+    # A loop with no record of the last brief override counts the hour from
+    # its first pass, so the first request waits.
+    assert dropped == ["cameras"]
+    assert published["fields"]["guard_brief_wait_seconds"] > 0
+    state["mono"] = 3600.0
+    machine.once()
+    assert published["loads"]["cameras"]["reason_code"] == decide.OVERRIDE
+    state["mono"] = 3901.0
+    dropped.clear()
+    machine.once()
+    assert dropped == ["cameras"]
+
+
+def test_a_node_with_no_guard_blocks_nothing(tmp_path):
+    dropped = []
+    machine, _, published, _ = build(
+        tmp_path, readings=reading(soc=3.0), switches=forced_on(),
+        drop=dropped.extend)
+    machine.once()
+    assert dropped == []
+    assert "guard_zone" not in published["fields"]
+
+
+def test_a_force_that_ends_when_the_bank_reads_full_is_removed_then(tmp_path):
+    dropped = []
+    switches = {"shedding_enabled": True, "loads": {"cameras": {
+        "force": "level", "level": 1, "bound": "at_most",
+        "until_full": True, "expires_epoch": SOON}}}
+    machine, _, _, state = build(tmp_path, readings=reading(soc=80.0),
+                                 switches=switches, drop=dropped.extend)
+    seen = {"seconds": 100.0}
+
+    class Detector:
+        spec = {"hold": 300.0}
+
+        def observe(self, *args):
+            pass
+
+        def fields(self, _mono):
+            return {"resync_full_seconds": seen["seconds"]}
+
+    machine._resync = Detector()
+    machine.once()
+    machine.once()
+    assert dropped == []
+    seen["seconds"] = 300.0
+    machine.once()
+    machine.once()
+    assert dropped == ["cameras"]
+
+
+def test_a_gap_in_the_charge_readings_ignores_an_override_and_keeps_it(
+        tmp_path):
+    dropped = []
+    machine, _, published, _ = build(
+        tmp_path, readings={}, guard=GUARD, switches=forced_on(),
+        drop=dropped.extend)
+    machine.once()
+    assert dropped == []
+    assert published["loads"]["cameras"]["reason_code"] != decide.OVERRIDE
+    assert published["fields"]["guard_zone"] == 2.0
+
+
+def test_switching_shedding_off_does_not_pass_the_guard(tmp_path):
+    restored = []
+    off = {"shedding_enabled": False, "loads": {}}
+    machine, _, published, _ = build(
+        tmp_path, readings=reading(soc=5.0), guard=GUARD, switches=off,
+        drop=lambda seen: None, restore_shedding=lambda: restored.append(1))
+    machine.once()
+    assert restored == [1]
+    assert published["loads"]["cameras"]["reason_code"] != (
+        decide.SHEDDING_DISABLED)
+    assert published["loads"]["cameras"]["powered"] == 0.0
+
+
+def test_shedding_off_is_left_alone_while_the_charge_is_unknown(tmp_path):
+    restored = []
+    off = {"shedding_enabled": False, "loads": {}}
+    machine, *_ = build(tmp_path, readings={}, guard=GUARD, switches=off,
+                        restore_shedding=lambda: restored.append(1))
+    machine.once()
+    assert restored == []
+
+
+def test_an_open_guard_stays_open_across_a_restart_of_the_loop(tmp_path):
+    machine, *_ = build(tmp_path, readings=reading(soc=60.0), guard=GUARD)
+    machine.once()
+    machine, _, published, _ = build(tmp_path, readings=reading(soc=17.0),
+                                     guard=GUARD)
+    machine.once()
+    assert published["fields"]["guard_zone"] == 0.0
+
+
+def test_the_limit_is_kept_across_a_restart_of_the_loop(tmp_path):
+    machine, *_ = build(tmp_path, readings=reading(soc=12.0), guard=GUARD)
+    machine.once()
+    machine, _, published, _ = build(tmp_path, readings=reading(soc=17.0),
+                                     guard=GUARD)
+    machine.once()
+    assert published["fields"]["guard_zone"] == 1.0
+
+
+def test_an_override_is_left_in_the_file_between_the_limit_and_the_rearm_level(
+        tmp_path):
+    dropped = []
+    machine, _, published, _ = build(
+        tmp_path, readings=reading(soc=17.0), guard=GUARD,
+        switches=forced_on(), drop=dropped.extend)
+    machine.once()
+    machine.once()
+    assert dropped == []
+    assert published["loads"]["cameras"]["reason_code"] != decide.OVERRIDE
+
+
+def test_an_expired_or_shed_override_marked_brief_asks_for_no_window(tmp_path):
+    machine, *_ = build(tmp_path, guard=GUARD)
+    shed = {"loads": {"a": {"force": "off", "brief": True,
+                            "expires_epoch": 4e9},
+                      "b": {"force": "on", "brief": True, "expires_epoch": 1},
+                      "c": {"force": "level", "level": 1, "brief": True,
+                            "bound": "at_most", "expires_epoch": 4e9}}}
+    assert not machine._asked_brief(shed, 1e9, True)
+    shed["loads"]["d"] = {"force": "on", "brief": True, "expires_epoch": 4e9}
+    assert machine._asked_brief(shed, 1e9, True)
+
+
+def test_the_drop_goes_through_the_file_and_keeps_a_newer_force(tmp_path):
+    from monitoring.control import override
+    path = str(tmp_path / "switches.json")
+    override.force("cameras", "on", 4e9, path=path)
+    seen = files.read_switches(path)["loads"]
+    override.force("cameras", "off", 4e9, path=path)
+    override.clear_if_unchanged(seen, path=path)
+    assert files.read_switches(path)["loads"]["cameras"]["force"] == "off"
+    override.clear_if_unchanged(files.read_switches(path)["loads"], path=path)
+    assert files.read_switches(path)["loads"] == {}
+
+
+def test_a_force_further_off_than_the_longest_override_is_not_read(tmp_path):
+    long_force = {"shedding_enabled": True, "loads": {"cameras": {
+        "force": "on", "expires_epoch": SOON + 7 * 86400}}}
+    machine, _, published, _ = build(
+        tmp_path, readings=reading(soc=80.0), guard=GUARD,
+        switches=long_force)
+    machine.once()
+    assert published["loads"]["cameras"]["reason_code"] != decide.OVERRIDE
+
+
+def test_a_guard_that_blocks_sheds_a_camera_the_shedding_switch_kept_on(
+        tmp_path):
+    off = {"shedding_enabled": False, "loads": {}}
+    loads = {"cameras": dict(CAMERAS, min_run=600, min_off=0)}
+    machine, _, published, state = build(
+        tmp_path, readings=reading(soc=40.0), guard=GUARD, switches=off,
+        loads=loads, drop=lambda seen: None,
+        restore_shedding=lambda: None)
+    state["readings"] = reading(soc=60.0)
+    machine.once()
+    state["readings"] = reading(soc=5.0)
+    state["mono"] = 10.0
+    machine.once()
+    assert published["loads"]["cameras"]["powered"] == 0.0
+
+
+def test_an_override_too_long_is_removed_from_the_file(tmp_path):
+    dropped = {}
+    long_force = {"shedding_enabled": True, "loads": {"cameras": {
+        "force": "on", "expires_epoch": SOON + 7 * 86400}}}
+    machine, *_ = build(tmp_path, readings=reading(soc=80.0), guard=GUARD,
+                        switches=long_force, drop=dropped.update)
+    machine.once()
+    assert list(dropped) == ["cameras"]
+
+
+class FullDetector:
+    spec = {"hold": 300.0}
+    seconds = 300.0
+
+    def observe(self, *args):
+        pass
+
+    def fields(self, _mono):
+        return {"resync_full_seconds": self.seconds}
+
+
+def until_full(**extra):
+    return {"shedding_enabled": True, "loads": {"cameras": dict({
+        "force": "level", "level": 1, "bound": "at_most",
+        "until_full": True, "expires_epoch": SOON}, **extra)}}
+
+
+def test_a_full_bank_removal_that_failed_is_tried_again_after_the_bank_leaves_full(
+        tmp_path):
+    attempts = []
+    state = {"fail": True}
+
+    def drop(entries):
+        attempts.append(list(entries))
+        if state["fail"]:
+            raise OSError("read-only")
+
+    machine, *_ = build(tmp_path, readings=reading(soc=80.0),
+                        switches=until_full(), drop=drop)
+    detector = FullDetector()
+    machine._resync = detector
+    machine.once()
+    machine.once()
+    detector.seconds = 0.0
+    machine.once()
+    machine.once()
+    state["fail"] = False
+    machine.once()
+    assert attempts[-1] == ["cameras"] and len(attempts) >= 3
+    attempts.clear()
+    machine.once()
+    assert attempts == []
+
+
+def test_an_until_full_override_stored_after_the_bank_was_full_is_kept(
+        tmp_path):
+    attempts = []
+    store = {"value": {"shedding_enabled": True, "loads": {}}}
+    machine, *_ = build(tmp_path, readings=reading(soc=80.0),
+                        drop=lambda entries: attempts.append(list(entries)))
+    machine._switches = lambda: store["value"]
+    detector = FullDetector()
+    machine._resync = detector
+    machine.once()
+    machine.once()
+    detector.seconds = 0.0
+    machine.once()
+    machine.once()
+    store["value"] = until_full()
+    machine.once()
+    assert attempts == []
+
+
+def test_a_removal_that_could_not_read_the_file_stays_pending(tmp_path):
+    results = iter([False, True])
+    attempts = []
+
+    def drop(entries):
+        attempts.append(list(entries))
+        return next(results)
+
+    machine, *_ = build(tmp_path, readings=reading(soc=80.0),
+                        switches=until_full(), drop=drop)
+    detector = FullDetector()
+    machine._resync = detector
+    machine.once()
+    machine.once()
+    detector.seconds = 0.0
+    machine.once()
+    machine.once()
+    assert len(attempts) == 2 and attempts[-1] == ["cameras"]

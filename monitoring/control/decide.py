@@ -66,6 +66,7 @@ The floor still wins over it, as it does over every force.
 import collections
 import math
 
+from monitoring.control import guard
 from monitoring.control import levels as level_words
 
 #: What a load is told to do, and why. The reason travels with the decision
@@ -930,17 +931,21 @@ def _override(name, switches, now, clock_trusted):
 
 
 def _held_level(name, spec, switches, now, clock_trusted):
-    """The level an operator holds this ladder load at, or None.
+    """The level an operator holds this ladder load at, and how it binds, or
+    None.
 
     A level is the number of steps latched, so holding one runs the load as
-    though the battery had latched that many steps, whatever it reads. It
-    ends at its expiry like any force, and an entry with no readable expiry
-    or a level this ladder does not have holds nothing.
+    though the battery had latched that many steps. It binds exactly, or as
+    a floor on service ("at_least": never deeper than this level) or a cap
+    ("at_most": never shallower). It ends at its expiry like any force, and
+    an entry with no readable expiry or a level this ladder does not have
+    holds nothing.
 
     While the clock is untrusted only a level that includes a step that
-    never runs is held. That is the same half of the rule a force off gets:
-    an expiry cannot be judged against a clock that may be wrong, and a
-    level whose hours need the clock could not be placed in any case.
+    never runs is held, and never as a minimum. That is the same half of the
+    rule a force off gets: an expiry cannot be judged against a clock that
+    may be wrong, a level whose hours need the clock could not be placed in
+    any case, and a minimum adds load, which is the half that is refused.
     """
     entry = (switches.get("loads") or {}).get(name)
     if not isinstance(entry, dict) or entry.get("force") != "level":
@@ -949,17 +954,20 @@ def _held_level(name, spec, switches, now, clock_trusted):
     tiers = spec["shed_ladder"]["tiers"]
     if not level_words.valid(level, tiers):
         return None
+    bound = entry.get("bound", "exactly")
+    if bound not in ("exactly", "at_least", "at_most"):
+        return None
     expires = entry.get("expires_epoch")
     if (not isinstance(expires, (int, float)) or isinstance(expires, bool)
             or not math.isfinite(expires)):
         return None
     if not clock_trusted:
-        if not any(tier["schedule"]["type"] == "never"
-                   for tier in tiers[:level]):
+        if bound == "at_least" or not any(
+                tier["schedule"]["type"] == "never" for tier in tiers[:level]):
             return None
     elif now.timestamp() >= float(expires):
         return None
-    return level
+    return level, bound
 
 
 def _level_decision(name, spec, readings, now, suns, clock_trusted, level,
@@ -980,6 +988,67 @@ def _level_decision(name, spec, readings, now, suns, clock_trusted, level,
         name, runs, tier, OVERRIDE,
         "forced to %s by an operator" % level_words.describe(held),
         _reading(readings, ladder["source"], ladder["stale_after"]))
+
+
+def _strip_expanding(switches, names, tier):
+    """The switches without the overrides on `names` that add load, and the
+    names dropped. `tier` is the level the battery has put a ladder load at,
+    which a level held exactly is compared against; None leaves those."""
+    loads = switches.get("loads") or {}
+    dropped = [name for name in names
+               if guard.expands(loads.get(name), tier)]
+    if not dropped:
+        return switches, []
+    return (dict(switches, loads={name: entry for name, entry in loads.items()
+                                  if name not in dropped}), dropped)
+
+
+_DROPPED = ("; an override that adds load was not applied while the "
+            "battery is low or its charge is unknown")
+
+
+#: What a dropped shedding switch is called among dropped overrides. A load
+#: name cannot start with an underscore, so it never names a load.
+SHEDDING_SWITCH = "_shedding"
+
+
+def too_long(entry, now_epoch, longest):
+    """Whether a stored override ends further off than `longest` seconds."""
+    expires = entry.get("expires_epoch") if isinstance(entry, dict) else None
+    return (isinstance(entry, dict) and "force" in entry
+            and isinstance(expires, (int, float))
+            and not isinstance(expires, bool)
+            and expires > now_epoch + longest + 60)
+
+
+def _within_longest(switches, now, clock_trusted, longest):
+    """The switches without any override whose expiry is further off than
+    `longest` seconds. Not applied while the clock is untrusted, when an
+    expiry is not judged."""
+    if longest is None or not clock_trusted:
+        return switches
+    loads = switches.get("loads") or {}
+    kept = {name: entry for name, entry in loads.items()
+            if not too_long(entry, now.timestamp(), longest)}
+    return switches if len(kept) == len(loads) else dict(switches,
+                                                         loads=kept)
+
+
+def _binds(held, tier):
+    """Whether a held level changes what the battery decided. A level held
+    at least only matters while the battery has gone deeper than it, and at
+    most only while the battery has not gone as deep."""
+    level, bound = held
+    return (bound == "exactly" or (bound == "at_least" and tier > level)
+            or (bound == "at_most" and tier < level))
+
+
+def _note_dropped(states, name, dropped):
+    """Record the overrides dropped this pass, or none."""
+    states[name] = dict(states.get(name) or {})
+    states[name].pop("override_ignored", None)
+    if dropped:
+        states[name]["override_ignored"] = list(dropped)
 
 
 def _apply_override(decision, name, switches, now, clock_trusted):
@@ -1115,7 +1184,7 @@ SEQUENCED_TYPES = ("sequenced_ac",)
 
 
 def decide(local_now, mono_now, clock_trusted, readings, switches,
-           specs, state, suns):
+           specs, state, suns, blocked=False, longest=None):
     """Decide every load on a node. Returns (decisions, new state).
 
     Pure, and takes two clocks because they answer different questions.
@@ -1131,15 +1200,40 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
     `mono_now` drives every age and every timer, because the wall clock steps
     by hours the first time it synchronises after a restored time, and every
     dwell would expire together.
+
+    `blocked` is the low-battery guard's answer: an override that adds load
+    is dropped, and the load's state names each one dropped, so the loop can
+    take it out of the switches file and it does not return when the battery
+    does.
+
+    `longest` is the longest an override may last, in seconds. One whose
+    expiry is further off is not read, so a hand-edited file cannot hold a
+    load for longer than the page and the command line allow.
     """
     decisions = {}
     new_state = {}
+    all_switches = _within_longest(switches, local_now, clock_trusted,
+                                   longest)
+    shedding_blocked = blocked and not all_switches.get("shedding_enabled",
+                                                        True)
+    if shedding_blocked:
+        # Switching shedding off adds load, so it reads as on while blocked.
+        all_switches = dict(all_switches, shedding_enabled=True)
 
     for name in sorted(specs):
         spec = specs[name]
         prior = state.get(name) or {}
         operator = urgent = False
-
+        switches, dropped = all_switches, []
+        was_running = prior.get("commanded") is True
+        if blocked:
+            names = [name]
+            if spec["type"] in SEQUENCED_TYPES:
+                from monitoring.control import irrigation
+                names.append(irrigation.inverter_name(name))
+            switches, dropped = _strip_expanding(all_switches, names, None)
+            if shedding_blocked and spec["type"] in LADDER_TYPES:
+                dropped = dropped + [SHEDDING_SWITCH]
         if spec["type"] in SEQUENCED_TYPES:
             from monitoring.control import irrigation
             second = irrigation.inverter_name(name)
@@ -1153,19 +1247,28 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
             decisions[second] = inverter
             new_state[name] = load_state
             new_state[second] = inverter_state
+            _note_dropped(new_state, name, dropped)
             continue
 
         if spec["type"] in LADDER_TYPES:
             decision, load_state = ladder_decision(
                 name, spec, readings, local_now, mono_now, suns,
                 clock_trusted, prior)
+            if blocked:
+                switches, more = _strip_expanding(switches, [name],
+                                                  decision.tier)
+                dropped = dropped + more
             if decision.reason_code != FLOOR:
-                level = _held_level(name, spec, switches, local_now,
-                                    clock_trusted)
-                if level is not None:
+                held = _held_level(name, spec, switches, local_now,
+                                   clock_trusted)
+                # With shedding off the battery gives the load every hour, so
+                # a bound is measured against that.
+                given = (decision.tier
+                         if switches.get("shedding_enabled", True) else 0)
+                if held is not None and _binds(held, given):
                     decision, operator = _level_decision(
                         name, spec, readings, local_now, suns, clock_trusted,
-                        level, decision.tier), True
+                        held[0], decision.tier), True
                 else:
                     decision, operator = _apply_switches(
                         decision, name, switches, local_now, clock_trusted)
@@ -1203,6 +1306,20 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
                 "load type %r is declared but this controller does not drive "
                 "it" % spec["type"], None)
             load_state = dict(prior)
+
+        load_state = dict(load_state)
+        load_state.pop("override_ignored", None)
+        if dropped:
+            decision = decision._replace(reason=decision.reason + _DROPPED)
+            load_state["override_ignored"] = list(dropped)
+            # A guard that sheds a load that is running gets past the minimum
+            # run time, as the floor does: the timer must not hold up what
+            # the guard is there to stop. A load already off is left to its
+            # own timers, so a load the floor shed stays held down.
+            urgent = urgent or (
+                not decision.connected and was_running
+                and bool(set(dropped) - set(prior.get("override_ignored")
+                                            or ())))
 
         if (spec["type"] in FAN_TYPES + HEATING_TYPES
                 and not load_state.get("informed")

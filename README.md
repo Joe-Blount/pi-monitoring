@@ -60,6 +60,7 @@ monitoring/
     loop.py          the service: reads, decides, drives the relays, publishes
     meter.py         what each load draws, measured where it is switched
     resync.py        when the shunt's state of charge is due a reset to 100%
+    guard.py         what overrides the battery's charge allows
     estimate.py      what a day would use at each shed level
     irrigation.py    the inverter and pump sequence
     sun.py           sunrise and sunset, for windows measured from them

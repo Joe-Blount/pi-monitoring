@@ -130,28 +130,88 @@ Always give an end time. An override with no end time is treated as already
 expired, so it does nothing at all: write one even if it is generous, rather
 than none.
 
-## Hold the cameras at a shed level
+## Pin, keep at least, or limit a shed level
 
-A camera or recorder load sheds in levels, as the battery falls. Instead of
-forcing a load on or off, you can hold it at one level. The load then does
-what it would do if the battery had put it at that level, whatever the battery
-reads. Each level is named by what the load does at it. The override page lists
-the names for each load. On the command line, give the same words, or the
-start of them when the start names one level only, such as "day only":
+A camera or recorder load sheds in levels, as the battery falls. The override
+page and `control override` let you set a level in three ways:
+
+- **Pin to** a level. The load does what it would do at that level, whatever
+  the battery reads.
+- **Keep at least** a level. The load gets at least that much running. The
+  battery can give it more, never less.
+- **Limit to** a level. The load gets no more than that much running. The
+  battery can shed it further, never less than the limit.
+
+Each level is named by what the load does at it. The scale on the page runs
+from Always on, through the levels the load has, to Off. Always on and Off are
+the two ends, so they work as forces: pin to Always on or keep at least Always
+on is a force on, and pin to Off or limit to Off is a force off. A limit at
+Always on or a minimum of Off changes nothing, and the page refuses them.
+
+The page shows what the choice comes to before you apply it. It also offers
+"until the bank reads full" as a length, which ends the override when the
+shunt reset check has seen the bank full. This is the way to hold the cameras
+back so the bank reaches 100 percent for a shunt reset.
+
+On the command line, give the same words, or the start of them when the start
+names one level only, such as "day only":
 
 ```
-sudo control override cameras_near level --mode "Off to save battery" --for 2h
+sudo control override cameras_near level --mode "Day only" --bound at-least --for 2h
+sudo control override cameras_near level --mode "Dawn and dusk" --bound at-most --for 4h
 ```
 
-The words are not case sensitive. If they match no level, or more than one,
-the command lists the ones the load has. The level that leaves the load on all the time is not
-listed, because forcing the load on does the same.
+`--bound` is `exactly` (the default), `at-least` or `at-most`. The words are
+not case sensitive. If they match no level, or more than one, the command lists
+the ones the load has.
 
-A hold ends at its end time like any force, and `control override clear
-cameras_near` ends it sooner. The battery floor still wins over a hold. The
-published shed level keeps saying what the battery decided, and the reason
-reads "forced to" followed by the level's words. While the clock is
-untrusted, only a level that turns the load off is held, as for a force off.
+An override ends at its end time like any force. `control override clear
+cameras_near` ends one sooner, and `control override clear --all` ends every
+one. The battery floor still wins over every override. The published shed level
+keeps saying what the battery decided, and the reason reads "forced to"
+followed by the level's words. While the clock is untrusted, only a level that
+turns the load off is held, as for a force off, and a minimum is not held at
+all, because it adds load.
+
+## Low battery: overrides that add load stop
+
+An override that adds load is a force on, a minimum, or a pin to a level that
+runs more than the battery gives. A misclick or a stranger on the network could
+use one to run the bank flat. The controller's low-battery guard stops this. It
+is set in the control block of the node file, under `guard`, and it is enforced
+in the controller, so the page, the command line and a hand-edited switches file
+all meet the same rule. Switching shedding off counts as an override that adds
+load: while the guard blocks, the controller reads shedding as on, and writes it
+back on once a fresh reading is at or under 15 percent. The page refuses the
+switch. The page and the command line also
+refuse an override longer than 12 hours.
+
+The guard reads the monitored pack's state of charge when it is fresh, and the
+shunt's only when it is not. It never compares the two. The shunt drifts, and a
+known drift is not trusted over a good reading.
+
+| Charge | What is allowed |
+|--------|-----------------|
+| Above 15 percent | Every override, once the limit is not being held (see below). |
+| 10 to 15 percent, 15 included | Overrides that shed. One brief override that adds load, of 5 minutes, once an hour. The 5 minutes is one window for the node, not one per load. Ask for it on the page: the command line cannot. After a reboot it waits an hour. |
+| Under 10 percent | Overrides that shed only. |
+| No fresh reading, or a figure outside 0 to 100 | The same as under 10 percent. An override is then ignored, and left in the file, because a gap in the readings is not a low battery. |
+
+An override that adds load, set before the charge fell, is dropped and removed
+from the switches file when a fresh reading is at or under 15 percent. It does
+not come back when the charge does. Between 15 and 20 percent, once the limit
+is set, an override is ignored but left in the file. The limit stays in force
+until the charge reaches 20 percent. A gap in the readings neither sets the
+limit nor lifts it. A restart keeps it, and a guard with no history starts
+limited. No override lasts longer than 12 hours: the controller does not read one whose
+end is further off, and removes it from the file. After a reboot the hour
+between brief overrides counts from the start.
+A fan or heater whose force on is dropped is left to its own temperature rule, as it is when a force ends at its expiry. The cell voltage floor is
+separate and always wins. The settings are `limit_below_pct`, `block_below_pct`,
+`rearm_pct`, `brief`, `brief_cooldown`, `max_duration` and `stale_after`. The
+controller publishes `guard_zone` (0 open, 1 limited, 2 closed),
+`guard_charge_pct` and `guard_charge_source` (`pack_soc` or `shunt_soc`), and
+the seconds left in a brief override and until the next one can start.
 
 ## Stop the controller shedding anything, without stopping the controller
 
@@ -839,6 +899,9 @@ the point with no `load` tag:
 | `resync_ceiling_pct` | The most the bank can hold, in percent, from the monitored pack's charge and the capacity of the other packs. Absent without a fresh pack and shunt reading, or when the battery block does not name exactly one monitored pack and a capacity for every pack. |
 | `resync_over_ceiling` | `1.0` while the shunt has read above the ceiling by more than the margin for the whole hold. Absent when the ceiling is absent, so read it with `resync_ceiling_pct`. |
 | `resync_due_at` | The epoch seconds at which a reset last became due, stamped once the clock is trusted, counted back to the pass the reset became due on. Absent until a reset has been due since the controller started. |
+| `guard_zone` | The low-battery guard's zone: `0` open, `1` limited, `2` closed. Absent on a node with no guard. |
+| `guard_charge_pct`, `guard_charge_source` | The charge the guard read, and whether it came from `pack_soc` or `shunt_soc`. Absent when no reading is fresh. |
+| `guard_brief_left_seconds`, `guard_brief_wait_seconds` | Seconds left in a brief override, and seconds until the next one can start. |
 | `est_ah_normal` | The amp-hours a day as long as today's would use with nothing shed and no irrigation. Only on a node with a load meter, only with a trusted clock, and only once the base load and every camera branch have a measured figure. |
 | `est_ah_1`, `est_ah_2`, and so on | The same day with every camera group at the first, second, and later level of its shed ladder. |
 | `est_text_1`, `est_text_2`, and so on | What each of those levels does, in words, as the override page says it. |

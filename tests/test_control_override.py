@@ -215,7 +215,38 @@ def test_a_held_level_is_written_with_its_expiry(tmp_path):
     path = str(tmp_path / "switches.json")
     override.hold_level("cameras", 2, 5000.0, path=path, levels=LEVELS)
     assert files.read_switches(path)["loads"]["cameras"] == {
-        "force": "level", "level": 2, "expires_epoch": 5000.0}
+        "force": "level", "level": 2, "bound": "exactly",
+        "expires_epoch": 5000.0}
+
+
+@pytest.mark.parametrize("bound", ["at_least", "at_most"])
+def test_a_held_level_carries_how_it_binds(tmp_path, bound):
+    path = str(tmp_path / "switches.json")
+    override.hold_level("cameras", 1, 5000.0, path=path, levels=LEVELS,
+                        bound=bound, brief=True)
+    assert files.read_switches(path)["loads"]["cameras"] == {
+        "force": "level", "level": 1, "bound": bound, "brief": True,
+        "expires_epoch": 5000.0}
+
+
+def test_a_hold_with_an_unknown_bound_is_refused(tmp_path):
+    with pytest.raises(override.OverrideError):
+        override.hold_level("cameras", 1, 5000.0,
+                            path=str(tmp_path / "s.json"), bound="about")
+
+
+def test_clearing_unchanged_loads_and_all_forces(tmp_path):
+    path = str(tmp_path / "switches.json")
+    override.force("a", "on", 5000.0, path=path)
+    override.force("b", "off", 5000.0, path=path)
+    override.force("c", "on", 5000.0, path=path)
+    override.clear_lockout("p", 1.0, path=path)
+    seen = files.read_switches(path)["loads"]
+    override.clear_if_unchanged({"a": seen["a"], "b": seen["b"]}, path=path)
+    assert sorted(files.read_switches(path)["loads"]) == [
+        "c", "p.clear_lockout"]
+    override.clear_all(path=path)
+    assert sorted(files.read_switches(path)["loads"]) == ["p.clear_lockout"]
 
 
 @pytest.mark.parametrize("name, level", [
@@ -240,3 +271,11 @@ def test_an_expired_hold_is_pruned_like_any_force(tmp_path):
     override.hold_level("cameras", 1, 100.0, path=path, levels=LEVELS)
     override.prune_expired(200.0, path=path)
     assert files.read_switches(path)["loads"] == {}
+
+
+def test_an_unreadable_file_is_left_alone_by_a_conditional_clear(tmp_path):
+    path = tmp_path / "switches.json"
+    path.write_text("{not json")
+    assert override.clear_if_unchanged({"a": {"force": "on"}},
+                                       path=str(path)) is False
+    assert path.read_text() == "{not json"

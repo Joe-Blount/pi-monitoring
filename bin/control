@@ -7,8 +7,9 @@
                                          no pin touched
     control override <load> on --for 8h
     control override <load> off --until "YYYY-MM-DD HH:MM"
-    control override <load> level --mode "Off to save battery" --for 2h
+    control override <load> level --mode "Day only" --bound at-least --for 2h
     control override clear <load>
+    control override clear --all
     control shedding on
     control shedding off
     control shedding status
@@ -170,6 +171,10 @@ def _build_machine(node, relays=None):
         switches=_read_switches,
         # And it takes expired forces out of that same file, not the default.
         prune=lambda now: override.prune_expired(now, path=_switches_path()),
+        drop=lambda seen: override.clear_if_unchanged(
+            seen, path=_switches_path()),
+        restore_shedding=lambda: override.set_shedding(
+            True, path=_switches_path()),
         published_path=os.environ.get(PUBLISHED_VAR),
         high_water_path=os.environ.get(HIGH_WATER_VAR),
         boot=os.environ.get(BOOT_VAR))
@@ -468,9 +473,13 @@ def _expiry_text(expires, now, zone):
 
 def cmd_override(args, override_parser):
     if args.load == "clear":
+        if args.all:
+            override.clear_all(path=_switches_path())
+            sys.stdout.write("every override cleared\n")
+            return 0
         name = args.state
         if not name:
-            override_parser.error("override clear needs a load name")
+            override_parser.error("override clear needs a load name, or --all")
         override.clear(name, path=_switches_path())
         sys.stdout.write("%s: override cleared\n" % name)
         return 0
@@ -485,8 +494,8 @@ def cmd_override(args, override_parser):
         override_parser.error(
             "override level needs --mode, the words for the level to hold, "
             "such as \"Off to save battery\"")
-    if state != "level" and args.mode:
-        override_parser.error("--mode goes with 'level' only")
+    if state != "level" and (args.mode or args.bound):
+        override_parser.error("--mode and --bound go with 'level' only")
 
     if args.for_ and args.until:
         override_parser.error(
@@ -532,14 +541,17 @@ def cmd_override(args, override_parser):
                 "\"YYYY-MM-DD HH:MM\", found %r" % args.until)
 
     try:
+        longest = _longest_override(args.node)
+        override.check_longest(expires, time.time(), longest)
         if state == "level":
             held = _ladder_levels(args.node)
             level, words = _pick_level(name, args.mode, held)
+            bound = (args.bound or "exactly").replace("-", "_")
             override.hold_level(
                 name, level, expires, path=_switches_path(),
                 levels={row: {step for step, _ in steps}
-                        for row, steps in held.items()})
-            state = "held at %s" % words
+                        for row, steps in held.items()}, bound=bound)
+            state = "%s %s" % (_BOUND_WORDS[bound], words)
         else:
             override.force(name, state, expires, path=_switches_path(),
                            known=_load_names(args.node))
@@ -553,9 +565,23 @@ def cmd_override(args, override_parser):
     # operator reading two different answers has no way to tell which one
     # the loop will act on.
     sys.stdout.write("%s: %s %s\n" % (
-        name, state if state.startswith("held") else "forced " + state,
+        name, state if " at " in state or state.startswith("limited")
+        else "forced " + state,
         _expiry_text(expires, time.time(), zone)))
     return 0
+
+
+#: How a held level binds, in the words this command prints.
+_BOUND_WORDS = {"exactly": "held at", "at_least": "kept at least at",
+                "at_most": "limited to"}
+
+
+def _longest_override(path):
+    """The longest an override may last on this node, in seconds, or None
+    when the node file sets no guard."""
+    node = config.load(path, known_drivers=driver_registry.names())
+    guarding = spec.load_guard(node)
+    return None if guarding is None else guarding["max_duration"]
 
 
 def _ladder_levels(path):
@@ -578,7 +604,9 @@ def _force_text(entry, tiers):
     if tiers is None:
         return "held at a level (the node file cannot be read here)"
     words = levels.held_words(entry.get("level"), tiers)
-    return "held at %s" % (words or "a level this load does not have")
+    return "%s %s" % (_BOUND_WORDS.get(entry.get("bound", "exactly"),
+                                       "held at"),
+                      words or "a level this load does not have")
 
 
 def _pick_level(name, words, held):
@@ -727,6 +755,14 @@ def build_parser():
         "--mode", metavar="WORDS",
         help="with 'level': the words for the level to hold, as the page "
              "shows them")
+    override_p.add_argument(
+        "--bound", choices=("exactly", "at-least", "at-most"),
+        help="with 'level': hold exactly that level, keep the load at least "
+             "that level (the battery can only give it more), or limit it to "
+             "at most that level (the battery can only shed it further)")
+    override_p.add_argument(
+        "--all", action="store_true",
+        help="with 'clear': remove every override")
     override_p.add_argument(
         "--for", dest="for_", metavar="DURATION",
         help="how long the force lasts, such as 8h")
