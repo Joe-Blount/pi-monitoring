@@ -638,7 +638,100 @@ def test_override_clear_without_a_load_name_is_refused(tmp_path):
     assert result.returncode != 0
 
 
-def test_override_rejects_a_state_other_than_on_or_off(tmp_path):
+def test_override_level_holds_the_load_at_the_level_the_words_name(tmp_path):
+    result = run_switches(tmp_path, "override", "cameras", "level",
+                          "--mode", "off to SAVE battery", "--for", "2h")
+    assert result.returncode == 0, result.stderr
+    assert "cameras: held at Off to save battery" in result.stdout
+    entry = json.loads(switches_path(tmp_path).read_text())["loads"][
+        "cameras"]
+    assert entry["force"] == "level" and entry["level"] == 2
+
+
+def test_status_reports_a_held_level_in_words(tmp_path):
+    run_switches(tmp_path, "override", "cameras", "level",
+                 "--mode", "Off to save battery", "--for", "2h")
+    result = run_switches(tmp_path, "shedding", "status")
+    assert result.returncode == 0, result.stderr
+    assert "override: cameras held at Off to save battery, until" in (
+        result.stdout)
+
+
+def test_override_level_takes_the_start_of_the_words_when_it_names_one_level(
+        tmp_path):
+    result = run_switches(tmp_path, "override", "cameras", "level",
+                          "--mode", "day only", "--for", "2h")
+    assert result.returncode == 0, result.stderr
+    assert "held at Day only (on 05:00 to 22:00, off at night)" in (
+        result.stdout)
+
+
+def test_override_level_refuses_words_that_start_no_level(tmp_path):
+    for words in ("", "  ", "zzz"):
+        result = run_switches(tmp_path, "override", "cameras", "level",
+                              "--mode", words, "--for", "2h")
+        assert result.returncode != 0, words
+        assert "Off to save battery" in result.stderr
+    assert not switches_path(tmp_path).exists()
+
+
+def test_status_names_a_held_level_it_cannot_read_without_the_node_file(
+        tmp_path):
+    run_switches(tmp_path, "override", "cameras", "level",
+                 "--mode", "Off to save battery", "--for", "2h")
+    result = run_control(
+        tmp_path, "shedding", "status",
+        extra_env={"MONITORING_SWITCHES": str(switches_path(tmp_path)),
+                   "MONITORING_NODE": str(tmp_path / "missing.yaml")})
+    assert result.returncode == 0, result.stderr
+    assert "held at a level (the node file cannot be read here)" in (
+        result.stdout)
+
+
+def test_status_agrees_with_the_controller_about_a_level_it_would_not_hold(
+        tmp_path):
+    controlled_node(tmp_path)
+    switches_path(tmp_path).write_text(json.dumps({
+        "shedding_enabled": True,
+        "loads": {"cameras": {"force": "level", "level": 2.0,
+                              "expires_epoch": 4102444800.0}}}))
+    result = run_switches(tmp_path, "shedding", "status")
+    assert "held at a level this load does not have" in result.stdout
+
+
+def test_override_level_refused_words_list_the_levels_there_are(tmp_path):
+    result = run_switches(tmp_path, "override", "cameras", "level",
+                          "--mode", "Sideways", "--for", "2h")
+    assert result.returncode != 0
+    assert "Off to save battery" in result.stderr
+    assert "Day only" in result.stderr
+    assert not switches_path(tmp_path).exists()
+
+
+def test_override_level_needs_its_words_and_an_expiry(tmp_path):
+    no_words = run_switches(tmp_path, "override", "cameras", "level",
+                            "--for", "2h")
+    assert no_words.returncode != 0 and "--mode" in no_words.stderr
+    no_expiry = run_switches(tmp_path, "override", "cameras", "level",
+                             "--mode", "Off to save battery")
+    assert no_expiry.returncode != 0 and "expiry" in no_expiry.stderr
+    assert not switches_path(tmp_path).exists()
+
+
+def test_override_mode_goes_with_level_only(tmp_path):
+    result = run_switches(tmp_path, "override", "cameras", "on",
+                          "--mode", "Off to save battery", "--for", "2h")
+    assert result.returncode != 0
+
+
+def test_override_level_for_a_load_with_no_ladder_is_refused(tmp_path):
+    result = run_switches(tmp_path, "override", "nowhere", "level",
+                          "--mode", "Off to save battery", "--for", "2h")
+    assert result.returncode != 0
+    assert "no levels to hold" in result.stderr
+
+
+def test_override_rejects_a_state_other_than_on_off_or_level(tmp_path):
     result = run_switches(tmp_path, "override", "cameras", "sideways",
                           "--for", "1h")
     assert result.returncode != 0

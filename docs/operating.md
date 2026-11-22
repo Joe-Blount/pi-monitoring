@@ -60,8 +60,10 @@ http://<the node's tailnet address>:8088/
 
 The page shows each load, whether it is powered and why, any force in effect,
 and the readings the loads decide on. Each load has buttons to force it on or
-off for 5 minutes up to 12 hours, or until a local time. Every force ends on
-its own. The page also turns shedding on and off.
+off for 5 minutes up to 12 hours, or until a local time. A camera or recorder
+load also has a list of the levels it can be held at, each named by what the
+load does at that level, such as "Day only" or "Off to save battery". Every
+force and every hold ends on its own. The page also turns shedding on and off.
 
 The page changes the same file as the commands below, so the two always
 agree. It answers only the tailnet and the site network. If the page warns that
@@ -127,6 +129,29 @@ sudo control override cameras_far off --until "YYYY-MM-DD HH:MM"
 Always give an end time. An override with no end time is treated as already
 expired, so it does nothing at all: write one even if it is generous, rather
 than none.
+
+## Hold the cameras at a shed level
+
+A camera or recorder load sheds in levels, as the battery falls. Instead of
+forcing a load on or off, you can hold it at one level. The load then does
+what it would do if the battery had put it at that level, whatever the battery
+reads. Each level is named by what the load does at it. The override page lists
+the names for each load. On the command line, give the same words, or the
+start of them when the start names one level only, such as "day only":
+
+```
+sudo control override cameras_near level --mode "Off to save battery" --for 2h
+```
+
+The words are not case sensitive. If they match no level, or more than one,
+the command lists the ones the load has. The level that leaves the load on all the time is not
+listed, because forcing the load on does the same.
+
+A hold ends at its end time like any force, and `control override clear
+cameras_near` ends it sooner. The battery floor still wins over a hold. The
+published shed level keeps saying what the battery decided, and the reason
+reads "forced to" followed by the level's words. While the clock is
+untrusted, only a level that turns the load off is held, as for a force off.
 
 ## Stop the controller shedding anything, without stopping the controller
 

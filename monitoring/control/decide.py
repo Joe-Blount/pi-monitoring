@@ -55,10 +55,18 @@ means off.
 An override cannot be allowed to expire against a clock that may be wrong, so
 while the clock is untrusted a force-off is honoured and a force-on is not.
 Ignoring force-on costs nothing, because a load whose default is to run is
-already running.
+already running. A held level follows the same rule: while the clock is
+untrusted only a level that includes a step that never runs is held.
+
+An operator can also hold a sheddable load at one level of its ladder, which
+runs it as though that many steps had latched, whatever the battery reads.
+The floor still wins over it, as it does over every force.
 """
 
 import collections
+import math
+
+from monitoring.control import levels as level_words
 
 #: What a load is told to do, and why. The reason travels with the decision
 #: because it is published: somebody looking at a dark camera deserves to see
@@ -911,13 +919,67 @@ def _override(name, switches, now, clock_trusted):
     if force not in ("on", "off"):
         return None
     expires = entry.get("expires_epoch")
-    if not isinstance(expires, (int, float)) or isinstance(expires, bool):
+    if (not isinstance(expires, (int, float)) or isinstance(expires, bool)
+            or not math.isfinite(expires)):
         return None
     if not clock_trusted:
         return "off" if force == "off" else None
     if now.timestamp() >= float(expires):
         return None
     return force
+
+
+def _held_level(name, spec, switches, now, clock_trusted):
+    """The level an operator holds this ladder load at, or None.
+
+    A level is the number of steps latched, so holding one runs the load as
+    though the battery had latched that many steps, whatever it reads. It
+    ends at its expiry like any force, and an entry with no readable expiry
+    or a level this ladder does not have holds nothing.
+
+    While the clock is untrusted only a level that includes a step that
+    never runs is held. That is the same half of the rule a force off gets:
+    an expiry cannot be judged against a clock that may be wrong, and a
+    level whose hours need the clock could not be placed in any case.
+    """
+    entry = (switches.get("loads") or {}).get(name)
+    if not isinstance(entry, dict) or entry.get("force") != "level":
+        return None
+    level = entry.get("level")
+    tiers = spec["shed_ladder"]["tiers"]
+    if not level_words.valid(level, tiers):
+        return None
+    expires = entry.get("expires_epoch")
+    if (not isinstance(expires, (int, float)) or isinstance(expires, bool)
+            or not math.isfinite(expires)):
+        return None
+    if not clock_trusted:
+        if not any(tier["schedule"]["type"] == "never"
+                   for tier in tiers[:level]):
+            return None
+    elif now.timestamp() >= float(expires):
+        return None
+    return level
+
+
+def _level_decision(name, spec, readings, now, suns, clock_trusted, level,
+                    tier):
+    """What a load does while an operator holds it at a level.
+
+    The steps of the level are the ones latched, each asked whether it lets
+    the load run now. The floor is decided before this is reached and wins
+    over it. `tier` stays the level the battery has put the load at, so the
+    published shed level keeps saying what the battery decided and the page
+    can say what the load goes back to.
+    """
+    ladder = spec["shed_ladder"]
+    held = ladder["tiers"][:level]
+    runs = all(_permits(tier, now, suns, clock_trusted) is not False
+               for tier in held)
+    return Decision(
+        name, runs, tier, OVERRIDE,
+        "forced to %s by an operator" % level_words.describe(held),
+        _reading(readings, ladder["source"], ladder["stale_after"]))
 
 
 def _apply_override(decision, name, switches, now, clock_trusted):
@@ -1098,8 +1160,15 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
                 name, spec, readings, local_now, mono_now, suns,
                 clock_trusted, prior)
             if decision.reason_code != FLOOR:
-                decision, operator = _apply_switches(
-                    decision, name, switches, local_now, clock_trusted)
+                level = _held_level(name, spec, switches, local_now,
+                                    clock_trusted)
+                if level is not None:
+                    decision, operator = _level_decision(
+                        name, spec, readings, local_now, suns, clock_trusted,
+                        level, decision.tier), True
+                else:
+                    decision, operator = _apply_switches(
+                        decision, name, switches, local_now, clock_trusted)
         elif spec["type"] in FAN_TYPES:
             if spec["type"] == "vent_fan":
                 decision, load_state = vent_fan_decision(

@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import os
 import threading
 import time
 import urllib.parse
@@ -336,3 +337,95 @@ def test_a_client_the_page_does_not_answer_is_closed_before_it_is_read():
         assert server.verify_request(None, ("100.70.1.2", 5000))
     finally:
         server.server_close()
+
+
+# -- holding a load at a level ----------------------------------------------
+
+DAY_ONLY = "Day only (on 05:00 to 22:00, off at night)"
+
+
+def test_the_page_offers_each_level_by_its_words_and_never_by_number(served):
+    server, _ = served
+    _, text = request(server, "GET", "/")
+    assert "<option value=1>%s</option>" % DAY_ONLY in text
+    assert "<option value=2>Off to save battery</option>" in text
+    assert "Hold this level" in text
+    assert "Always on</option>" not in text
+
+
+def test_a_level_held_from_the_page_is_written_with_its_expiry(served):
+    server, paths = served
+    before = time.time()
+    status, _ = request(server, "POST", "/hold",
+                        {"load": "cameras", "level": "2", "for": "1h"})
+    assert status == 303
+    entry = switches(paths)["loads"]["cameras"]
+    assert entry["force"] == "level" and entry["level"] == 2
+    assert before + 3590 < entry["expires_epoch"] < time.time() + 3610
+
+
+def test_a_held_level_is_shown_in_words_and_can_be_cleared(served):
+    server, paths = served
+    request(server, "POST", "/hold",
+            {"load": "cameras", "level": "2", "for": "1h"})
+    _, text = request(server, "GET", "/")
+    assert "Held at <b>Off to save battery</b>" in text
+    status, _ = request(server, "POST", "/clear", {"load": "cameras"})
+    assert status == 303
+    assert switches(paths)["loads"] == {}
+
+
+def test_a_level_until_a_local_time_is_written(served):
+    server, paths = served
+    status, _ = request(server, "POST", "/hold",
+                        {"load": "cameras", "level": "1", "for": "until",
+                         "until": "2099-01-01T12:00"})
+    assert status == 303
+    assert switches(paths)["loads"]["cameras"]["level"] == 1
+
+
+@pytest.mark.parametrize("level", ["0", "3", "-1", "two", ""])
+def test_a_level_the_ladder_does_not_have_is_refused(served, level):
+    server, paths = served
+    status, _ = request(server, "POST", "/hold",
+                        {"load": "cameras", "level": level, "for": "1h"})
+    assert status == 400
+    assert not os.path.exists(paths.switches)
+
+
+def test_a_level_cannot_be_held_for_a_load_that_is_not_here(served):
+    server, _ = served
+    status, _ = request(server, "POST", "/hold",
+                        {"load": "nowhere", "level": "1", "for": "1h"})
+    assert status == 400
+
+
+def test_a_hold_for_a_duration_the_page_does_not_offer_is_refused(served):
+    server, _ = served
+    status, _ = request(server, "POST", "/hold",
+                        {"load": "cameras", "level": "1", "for": "99h"})
+    assert status == 400
+
+
+def test_a_hold_from_another_site_is_refused(served):
+    server, _ = served
+    status, _ = request(server, "POST", "/hold",
+                        {"load": "cameras", "level": "1", "for": "1h"},
+                        origin="http://evil.example")
+    assert status == 403
+
+
+def test_a_load_with_no_ladder_offers_no_levels(irrigated):
+    server, _ = irrigated
+    _, text = request(server, "GET", "/")
+    assert "Hold this level" not in text
+
+
+def test_a_held_load_shows_what_it_goes_back_to_beside_the_hold(served):
+    server, paths = served
+    publish(paths)
+    request(server, "POST", "/hold",
+            {"load": "cameras", "level": "2", "for": "1h"})
+    _, text = request(server, "GET", "/")
+    assert "Held at <b>Off to save battery</b>" in text
+    assert "Then: " in text

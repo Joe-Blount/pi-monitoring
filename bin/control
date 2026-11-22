@@ -7,6 +7,7 @@
                                          no pin touched
     control override <load> on --for 8h
     control override <load> off --until "YYYY-MM-DD HH:MM"
+    control override <load> level --mode "Off to save battery" --for 2h
     control override clear <load>
     control shedding on
     control shedding off
@@ -47,7 +48,7 @@ sys.path.insert(
 from monitoring import config, duration                    # noqa: E402
 from monitoring import drivers as driver_registry           # noqa: E402
 from monitoring.control import (                            # noqa: E402
-    decide, files, location, loop, override, relay, spec, sun)
+    decide, files, levels, location, loop, override, relay, spec, sun)
 
 DEFAULT_NODE = "/etc/monitoring/node.yaml"
 
@@ -476,10 +477,16 @@ def cmd_override(args, override_parser):
 
     name = args.load
     state = args.state
-    if state not in ("on", "off"):
+    if state not in ("on", "off", "level"):
         override_parser.error(
-            "override needs 'on' or 'off' after the load name (or "
+            "override needs 'on', 'off' or 'level' after the load name (or "
             "'clear <load>'), found %r" % (state,))
+    if state == "level" and not args.mode:
+        override_parser.error(
+            "override level needs --mode, the words for the level to hold, "
+            "such as \"Off to save battery\"")
+    if state != "level" and args.mode:
+        override_parser.error("--mode goes with 'level' only")
 
     if args.for_ and args.until:
         override_parser.error(
@@ -525,9 +532,17 @@ def cmd_override(args, override_parser):
                 "\"YYYY-MM-DD HH:MM\", found %r" % args.until)
 
     try:
-        known = _load_names(args.node)
-        override.force(name, state, expires, path=_switches_path(),
-                       known=known)
+        if state == "level":
+            held = _ladder_levels(args.node)
+            level, words = _pick_level(name, args.mode, held)
+            override.hold_level(
+                name, level, expires, path=_switches_path(),
+                levels={row: {step for step, _ in steps}
+                        for row, steps in held.items()})
+            state = "held at %s" % words
+        else:
+            override.force(name, state, expires, path=_switches_path(),
+                           known=_load_names(args.node))
     except (config.ConfigError, spec.SpecError,
             override.OverrideError) as exc:
         sys.stderr.write("%s\n" % exc)
@@ -537,9 +552,57 @@ def cmd_override(args, override_parser):
     # hour. Two formatters would be two chances to pick a zone, and an
     # operator reading two different answers has no way to tell which one
     # the loop will act on.
-    sys.stdout.write("%s: forced %s %s\n" % (
-        name, state, _expiry_text(expires, time.time(), zone)))
+    sys.stdout.write("%s: %s %s\n" % (
+        name, state if state.startswith("held") else "forced " + state,
+        _expiry_text(expires, time.time(), zone)))
     return 0
+
+
+def _ladder_levels(path):
+    """The levels each sheddable load can be held at, as (level, words), by
+    load name."""
+    node = config.load(path, known_drivers=driver_registry.names())
+    return {name: levels.choices(load["shed_ladder"])
+            for name, load in spec.load_control(node).items()
+            if load.get("shed_ladder")}
+
+
+def _force_text(entry, tiers):
+    """What a stored force says, in words: forced on, or held at a level.
+
+    `tiers` are the load's ladder steps, or None when the node file cannot
+    be read here, in which case the level cannot be named.
+    """
+    if entry["force"] != "level":
+        return "forced %s" % entry["force"]
+    if tiers is None:
+        return "held at a level (the node file cannot be read here)"
+    words = levels.held_words(entry.get("level"), tiers)
+    return "held at %s" % (words or "a level this load does not have")
+
+
+def _pick_level(name, words, held):
+    """The level whose words a person typed, from the load's own choices.
+
+    Read as the words the page shows, ignoring case. A refusal lists them.
+    """
+    if name not in held:
+        raise override.OverrideError(
+            "%r has no levels to hold; the loads that do are %s"
+            % (name, ", ".join(sorted(held)) or "none"))
+    wanted = " ".join(words.split()).lower()
+    for level, text in held[name]:
+        if text.lower() == wanted:
+            return level, text
+    # The start of the words is enough when it names one level only, so
+    # "day only" picks "Day only (on 05:00 to 22:00, off at night)".
+    starts = [(level, text) for level, text in held[name]
+              if wanted and text.lower().startswith(wanted)]
+    if len(starts) == 1:
+        return starts[0]
+    raise override.OverrideError(
+        "%r is not one of the levels for %s: %s" % (
+            words, name, "; ".join(text for _, text in held[name])))
 
 
 def _load_names(path):
@@ -596,16 +659,28 @@ def cmd_shedding(args):
     except location.LocationError:
         zone = None
 
+    # The node file may not be readable here, and the listing still has to
+    # work, so a held level then reads as a level this load does not have.
+    try:
+        node = config.load(os.environ.get("MONITORING_NODE", DEFAULT_NODE),
+                           known_drivers=driver_registry.names())
+        ladders = {name: load["shed_ladder"]["tiers"]
+                   for name, load in spec.load_control(node).items()
+                   if load.get("shed_ladder")}
+    except (config.ConfigError, spec.SpecError, OSError):
+        ladders = None
+
     now = time.time()
     any_override = False
     for name in sorted(switches["loads"]):
         entry = switches["loads"][name]
         if not isinstance(entry, dict) or entry.get("force") not in (
-                "on", "off"):
+                override.FORCES):
             continue
         any_override = True
-        sys.stdout.write("override: %s forced %s, %s\n" % (
-            name, entry["force"],
+        sys.stdout.write("override: %s %s, %s\n" % (
+            name, _force_text(
+                entry, None if ladders is None else ladders.get(name, [])),
             _expiry_text(entry.get("expires_epoch"), now, zone)))
     if not any_override:
         sys.stdout.write("override: none active\n")
@@ -640,13 +715,18 @@ def build_parser():
 
     override_p = subparsers.add_parser(
         "override",
-        help="force a load on or off until an expiry, or clear a force")
+        help="force a load on or off, or hold it at a level, until an "
+             "expiry, or clear a force")
     override_p.add_argument(
         "load", help="a load name, or 'clear' to remove a prior force")
     override_p.add_argument(
         "state", nargs="?",
-        help="'on' or 'off' after a load name; the load name itself after "
+        help="'on', 'off' or 'level' after a load name; the load name itself after "
              "'clear'")
+    override_p.add_argument(
+        "--mode", metavar="WORDS",
+        help="with 'level': the words for the level to hold, as the page "
+             "shows them")
     override_p.add_argument(
         "--for", dest="for_", metavar="DURATION",
         help="how long the force lasts, such as 8h")

@@ -24,6 +24,9 @@ from monitoring.control import files
 
 STATES = ("on", "off")
 
+#: Everything a stored force may say: on, off, or a held level.
+FORCES = STATES + ("level",)
+
 #: The forms a local time is read in: the one the command line documents, and
 #: the one a browser's date and time field sends.
 LOCAL_TIME_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M")
@@ -98,6 +101,33 @@ def force(name, state, expires_epoch, path=None, known=None):
     def change(switches):
         loads = dict(switches["loads"])
         loads[name] = {"force": state, "expires_epoch": float(expires_epoch)}
+        return dict(switches, loads=loads)
+    _change(path, change)
+
+
+def hold_level(name, level, expires_epoch, path=None, levels=None):
+    """Hold one sheddable load at a level of its ladder until a wall time.
+
+    `levels` maps each load an operator can hold at a level to the levels
+    its ladder has. A name or level outside it is refused, so a typo cannot
+    write a hold that no load ever reads.
+    """
+    if (isinstance(expires_epoch, bool)
+            or not isinstance(expires_epoch, (int, float))
+            or not math.isfinite(expires_epoch)):
+        raise OverrideError("a hold must carry a finite expiry")
+    if levels is not None:
+        if name not in levels:
+            raise OverrideError(
+                "%r has no levels to hold; the loads that do are %s"
+                % (name, ", ".join(sorted(levels)) or "none"))
+        if level not in levels[name]:
+            raise OverrideError("%r has no level %r" % (name, level))
+
+    def change(switches):
+        loads = dict(switches["loads"])
+        loads[name] = {"force": "level", "level": int(level),
+                       "expires_epoch": float(expires_epoch)}
         return dict(switches, loads=loads)
     _change(path, change)
 

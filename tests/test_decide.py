@@ -2912,3 +2912,131 @@ def test_the_shedding_switch_does_not_touch_this_load():
     off = {"shedding_enabled": False, "loads": {}}
     assert not heater(heat_world(temps=(60.0,) * 4), switches=off)[0].connected
     assert heater(switches=off)[0].connected
+
+
+# -- an operator holds a load at a level ------------------------------------
+
+def held(level, expires=None, loads=None, **extra):
+    entry = {"force": "level", "level": level,
+             "expires_epoch": LATER if expires is None else expires}
+    entry.update(extra)
+    return {"shedding_enabled": True, "loads": loads or {"cameras": entry}}
+
+
+def test_a_level_held_in_the_day_leaves_the_load_running_as_that_level_does():
+    decision, _ = run(80.0, now=at(12), switches=held(1))
+    assert decision.connected
+    assert decision.reason_code == decide.OVERRIDE
+    assert decision.reason == (
+        "forced to Day only (on 05:00 to 22:00, off at night) by an operator")
+
+
+def test_a_level_held_at_night_turns_the_load_off_whatever_the_battery_reads():
+    decision, _ = run(80.0, now=at(23), switches=held(1))
+    assert not decision.connected
+    assert decision.reason_code == decide.OVERRIDE
+
+
+def test_the_deepest_level_turns_the_load_off():
+    decision, _ = run(80.0, now=at(12), switches=held(3))
+    assert not decision.connected
+    assert decision.reason == "forced to Off to save battery by an operator"
+
+
+def test_a_held_level_keeps_the_level_the_battery_chose_as_the_published_one():
+    _, state = run(45.0, now=at(12))
+    decision, state = run(45.0, now=at(12), state=state, switches=held(3))
+    assert decision.tier == 1
+    assert state["cameras"]["latched"] == {"0": True, "1": False,
+                                           "2": False}
+
+
+def test_a_held_level_beats_the_shedding_switch():
+    switches = held(1)
+    switches["shedding_enabled"] = False
+    decision, _ = run(80.0, now=at(23), switches=switches)
+    assert not decision.connected
+    assert decision.reason_code == decide.OVERRIDE
+
+
+def test_the_floor_wins_over_a_held_level():
+    decision, _ = run(80.0, cell=3.0, now=at(12), switches=held(1))
+    assert not decision.connected
+    assert decision.reason_code == decide.FLOOR
+
+
+def test_a_hold_past_its_expiry_holds_nothing():
+    decision, _ = run(80.0, now=at(12), switches=held(3, expires=EARLIER))
+    assert decision.connected
+    assert decision.reason_code != decide.OVERRIDE
+
+
+@pytest.mark.parametrize("level", [0, 4, -1, 1.5, True, "1", None])
+def test_a_hold_at_a_level_the_ladder_does_not_have_holds_nothing(level):
+    decision, _ = run(80.0, now=at(12), switches=held(level))
+    assert decision.connected
+    assert decision.reason_code != decide.OVERRIDE
+
+
+def test_a_hold_with_no_readable_expiry_holds_nothing():
+    decision, _ = run(80.0, now=at(12),
+                      switches=held(3, expires="soon"))
+    assert decision.connected
+
+
+def test_an_untrusted_clock_holds_only_a_level_that_never_runs():
+    off, _ = run(80.0, now=at(12), switches=held(3), clock_trusted=False)
+    assert not off.connected
+    assert off.reason_code == decide.OVERRIDE
+    on, _ = run(80.0, now=at(23), switches=held(1), clock_trusted=False)
+    assert on.connected
+    assert on.reason_code != decide.OVERRIDE
+
+
+def test_a_held_level_gets_past_the_minimum_run_time():
+    first, state = run(80.0, now=at(12), spec=TIMED, mono=0.0)
+    assert first.connected
+    decision, _ = run(80.0, now=at(12), spec=TIMED, mono=10.0, state=state,
+                      switches=held(3))
+    assert not decision.connected
+
+
+def test_a_hold_on_another_load_does_not_touch_this_one():
+    decision, _ = run(80.0, now=at(12),
+                      switches=held(3, loads={"other": {
+                          "force": "level", "level": 3,
+                          "expires_epoch": LATER}}))
+    assert decision.connected
+
+
+def test_a_held_level_runs_only_while_every_step_of_it_permits():
+    ladder = dict(LADDER, tiers=[
+        {"below_pct": 50.0, "schedule": {"type": "clock",
+                                         "on_from": 6 * 60, "on_to": 20 * 60}},
+        {"below_pct": 25.0, "schedule": {"type": "clock",
+                                         "on_from": 5 * 60, "on_to": 22 * 60}},
+        {"below_pct": 10.0, "schedule": {"type": "never"}},
+    ])
+    nested = dict(SPEC, shed_ladder=ladder)
+    late, _ = run(80.0, now=at(21), switches=held(2), spec=nested)
+    assert not late.connected
+    inside, _ = run(80.0, now=at(19), switches=held(2), spec=nested)
+    assert inside.connected
+
+
+def test_a_level_that_never_runs_stays_held_past_its_expiry_on_an_untrusted_clock():
+    decision, _ = run(80.0, now=at(12), switches=held(3, expires=EARLIER),
+                      clock_trusted=False)
+    assert not decision.connected
+    assert decision.reason_code == decide.OVERRIDE
+
+
+@pytest.mark.parametrize("expires", [float("inf"), float("nan")])
+def test_a_hold_or_force_with_an_expiry_that_is_not_finite_holds_nothing(
+        expires):
+    level, _ = run(80.0, now=at(12), switches=held(3, expires=expires))
+    assert level.connected
+    forced_off = {"shedding_enabled": True, "loads": {"cameras": {
+        "force": "off", "expires_epoch": expires}}}
+    off, _ = run(80.0, now=at(12), switches=forced_off)
+    assert off.connected

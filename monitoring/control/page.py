@@ -1,4 +1,5 @@
-"""A small web page to force this node's loads on or off.
+"""A small web page to force this node's loads on or off, or to hold a
+sheddable load at one of its levels.
 
 The page is a second door to the switches file, not a second controller. It
 reads what the loop published and what the collectors cached, and it changes
@@ -28,7 +29,8 @@ import urllib.parse
 
 from monitoring import config, duration
 from monitoring import drivers as driver_registry
-from monitoring.control import files, location, modes, override, spec
+from monitoring.control import (files, levels, location, modes, override,
+                                spec)
 
 #: The durations the page offers. The page refuses any other, so what it can
 #: set stays as small as what it shows.
@@ -151,6 +153,9 @@ class View:
         self.rows = {}
         #: The load each relay belongs to, by relay name.
         self.row_load = {}
+        #: The levels an operator can hold each sheddable load at, by relay
+        #: name, as (level, words).
+        self.levels = {}
         #: Loads the node file declares but turns off, shown without buttons.
         self.disabled = []
         try:
@@ -162,6 +167,9 @@ class View:
                     self.row_load[output] = load
                     if load["type"] != "sequenced_ac":
                         self.rows[output] = "plain"
+                        if load.get("shed_ladder"):
+                            self.levels[output] = levels.choices(
+                                load["shed_ladder"])
                     elif output == load["name"]:
                         self.rows[output] = "run"
                     else:
@@ -194,6 +202,17 @@ class View:
             return record.get("loads") or {}, None
         return (record.get("loads") or {},
                 max(0.0, files.monotonic() - float(stamp)))
+
+    def hold_words(self, name, entry):
+        """What a stored force says, in the words a person reads."""
+        if entry.get("force") != "level":
+            return str(entry["force"])
+        load = self.row_load.get(name)
+        words = None
+        if load is not None and load.get("shed_ladder"):
+            words = levels.held_words(entry.get("level"),
+                                      load["shed_ladder"]["tiers"])
+        return words or "a level this load does not have"
 
     def stale_after(self):
         interval = 30.0
@@ -282,6 +301,15 @@ def render(view, message=None):
                 "value=%s>%s</button></form>"
                 % (esc(name, quote=True), choices(durations), state, label))
 
+    def hold_form(name, steps):
+        options = "".join("<option value=%d>%s</option>" % (level, esc(words))
+                          for level, words in steps)
+        return ("<form method=post action=/hold><input type=hidden "
+                "name=load value='%s'><select name=level>%s</select> "
+                "<select name=for>%s</select> <input type=datetime-local "
+                "name=until> <button>Hold this level</button></form>"
+                % (esc(name, quote=True), options, choices(DURATIONS)))
+
     now = time.time()
     for name in sorted(view.rows):
         kind = view.rows[name]
@@ -297,7 +325,7 @@ def render(view, message=None):
         expires = (entry.get("expires_epoch") if isinstance(entry, dict)
                    else None)
         forced = (isinstance(entry, dict)
-                  and entry.get("force") in override.STATES
+                  and entry.get("force") in override.FORCES
                   and not isinstance(expires, bool)
                   and isinstance(expires, (int, float)) and expires > now)
         lines = modes.describe(
@@ -317,7 +345,7 @@ def render(view, message=None):
                 % esc(name, quote=True))
         # Clear is offered for every stored force, past its expiry too. A
         # controller whose clock it does not trust can still hold one.
-        if isinstance(entry, dict) and entry.get("force") in override.STATES:
+        if isinstance(entry, dict) and entry.get("force") in override.FORCES:
             expires = entry.get("expires_epoch")
             if isinstance(expires, bool) or not isinstance(
                     expires, (int, float)):
@@ -328,9 +356,10 @@ def render(view, message=None):
                 when = "expired %s" % _local(expires, view.zone, now)
             parts.append(
                 "<form method=post action=/clear><input type=hidden name=load"
-                " value='%s'>Forced <b>%s</b> %s "
-                "<button>%s</button></form>"
-                % (esc(name, quote=True), esc(entry["force"]), esc(when),
+                " value='%s'>%s <b>%s</b> %s <button>%s</button></form>"
+                % (esc(name, quote=True),
+                   "Held at" if entry["force"] == "level" else "Forced",
+                   esc(view.hold_words(name, entry)), esc(when),
                    "Stop" if kind == "run" and entry["force"] == "on"
                    else "Clear"))
         if forced and not lines.beats_force:
@@ -347,6 +376,9 @@ def render(view, message=None):
         else:
             parts.append(force_form(name, DURATIONS, "on", "Force on"))
             parts.append(force_form(name, DURATIONS, "off", "Force off"))
+            steps = view.levels.get(name)
+            if steps:
+                parts.append(hold_form(name, steps))
         parts.append("</div>")
     for name in view.disabled:
         parts.append("<div class=load><b>%s</b>: not controlled"
@@ -462,7 +494,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise override.OverrideError("%r has no lockout" % name)
             override.clear_lockout(name, time.time(), path=path)
             return
-        if action != "/force":
+        if action not in ("/force", "/hold"):
             raise LookupError(action)
         offered = (RUN_DURATIONS if view.rows[name] == "run"
                    and field("state") == "on" else DURATIONS)
@@ -480,6 +512,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             raise override.OverrideError(
                 "choose one of %s, or until" % ", ".join(offered))
+        if action == "/hold":
+            try:
+                level = int(field("level"))
+            except ValueError:
+                raise override.OverrideError("choose a level to hold")
+            override.hold_level(
+                name, level, expires, path=path,
+                levels={row: {step for step, _ in steps}
+                        for row, steps in view.levels.items()})
+            return
         override.force(name, field("state"), expires, path=path,
                        known=set(view.rows))
 

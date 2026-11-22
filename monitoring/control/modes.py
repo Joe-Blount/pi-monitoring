@@ -12,7 +12,10 @@ what the loop last published, so they can never disagree with the loop.
 
 import math
 
-from monitoring.control import decide, irrigation
+from monitoring.control import decide, irrigation, levels
+
+schedule_mode = levels.schedule_mode
+_latched_mode = levels.describe
 
 #: The phase an irrigation load publishes, as a number, back to its name.
 PHASES = {code: name for name, code in irrigation.PHASE_CODES.items()}
@@ -46,86 +49,6 @@ def _entry(published, name):
     return entry if isinstance(entry, dict) else {}
 
 
-def _clock(minutes):
-    return "%02d:%02d" % divmod(int(minutes) % 1440, 60)
-
-
-def _covers(schedule, minute):
-    start, end = schedule["on_from"], schedule["on_to"]
-    if start < end:
-        return start <= minute < end
-    return minute >= start or minute < end
-
-
-def _edge(edge):
-    event, delta = edge
-    seconds = int(delta.total_seconds())
-    if seconds == 0:
-        return event
-    hours, rest = divmod(abs(seconds), 3600)
-    amount = "%d min" % (abs(seconds) // 60) if rest else "%d h" % hours
-    return "%s %s %s" % (amount, "before" if seconds < 0 else "after", event)
-
-
-def _window_kind(window):
-    return {("sunrise", "sunrise"): "dawn", ("sunset", "sunset"): "dusk",
-            ("sunrise", "sunset"): "daylight",
-            ("sunset", "sunrise"): "overnight"}[
-        (window["from"][0], window["to"][0])]
-
-
-def _solar_name(schedule):
-    kinds = {_window_kind(window) for window in schedule["on_windows"]}
-    return {frozenset(("dawn", "dusk")): "dawn and dusk only",
-            frozenset(("dawn",)): "mornings only",
-            frozenset(("dusk",)): "evenings only",
-            frozenset(("daylight",)): "daylight only",
-            frozenset(("overnight",)): "overnight only"}.get(
-        frozenset(kinds), "set solar hours only")
-
-
-def _clock_name(schedule):
-    noon, midnight = _covers(schedule, 720), _covers(schedule, 0)
-    if noon and not midnight:
-        return "day only"
-    if midnight and not noon:
-        return "night only"
-    return None
-
-
-def _hours(schedule):
-    if schedule["type"] == "clock":
-        return "on %s to %s" % (_clock(schedule["on_from"]),
-                                _clock(schedule["on_to"]))
-    return "on " + ", and ".join(
-        "from %s to %s" % (_edge(w["from"]), _edge(w["to"]))
-        for w in schedule["on_windows"])
-
-
-def schedule_mode(schedule):
-    """The mode line for one battery step's schedule."""
-    kind = schedule["type"]
-    if kind == "never":
-        return "Off to save battery"
-    if kind == "clock":
-        name = _clock_name(schedule)
-        if name == "day only":
-            return "Day only (%s, off at night)" % _hours(schedule)
-        if name == "night only":
-            return "Night only (%s, off by day)" % _hours(schedule)
-        return "Set hours only (%s)" % _hours(schedule)
-    return "%s (%s)" % (_solar_name(schedule).capitalize(), _hours(schedule))
-
-
-def _schedule_short(schedule):
-    kind = schedule["type"]
-    if kind == "never":
-        return "off"
-    if kind == "clock":
-        return _clock_name(schedule) or _hours(schedule)
-    return _solar_name(schedule).replace(" only", "")
-
-
 def _reading(readings, source, stale_after):
     """A reading the controller would still act on, else None."""
     if not isinstance(source, dict):
@@ -157,7 +80,7 @@ def _ladder(load, own, readings, shedding):
     tiers = ladder["tiers"]
     battery = _reading(readings, ladder["source"], ladder["stale_after"])
     steps = " ".join("Below %g%%: %s." % (tier["below_pct"],
-                                         _schedule_short(tier["schedule"]))
+                                         levels.short(tier["schedule"]))
                      for tier in tiers)
     plan = "Battery %s. %s" % ("no reading" if battery is None
                                 else "%.0f%%" % battery, steps)
@@ -177,29 +100,6 @@ def _ladder(load, own, readings, shedding):
     if code == decide.HELD_BY_TIMER:
         mode += ". Held %s for now" % ("on" if own.get("powered") else "off")
     return Mode(mode, plan, _why(own))
-
-
-def _latched_mode(latched):
-    """The mode while these steps are latched.
-
-    The load runs only while every latched step allows it, so the deepest
-    step is named and each shallower step whose hours can cut it further is
-    named after it.
-    """
-    if not latched:
-        return "Always on"
-    if any(tier["schedule"]["type"] == "never" for tier in latched):
-        return "Off to save battery"
-    deepest = latched[-1]["schedule"]
-    mode = schedule_mode(deepest)
-    seen = [deepest]
-    for tier in reversed(latched[:-1]):
-        schedule = tier["schedule"]
-        if schedule in seen:
-            continue
-        seen.append(schedule)
-        mode += ", and only while %s" % _hours(schedule).replace("on ", "", 1)
-    return mode
 
 
 def _state(own, what, forced):

@@ -6,6 +6,7 @@ this module, so the two cannot disagree about what a force looks like.
 
 import datetime
 import json
+import os
 import threading
 import zoneinfo
 
@@ -203,3 +204,39 @@ def test_expired_names_the_forces_past_their_expiry():
                           "c": {"force": "on"},
                           "d.clear_lockout": {"at": 1.0}}}
     assert sorted(override.expired(switches, 10.0)) == ["a", "c"]
+
+
+# -- holding a level ---------------------------------------------------------
+
+LEVELS = {"cameras": {1, 2}}
+
+
+def test_a_held_level_is_written_with_its_expiry(tmp_path):
+    path = str(tmp_path / "switches.json")
+    override.hold_level("cameras", 2, 5000.0, path=path, levels=LEVELS)
+    assert files.read_switches(path)["loads"]["cameras"] == {
+        "force": "level", "level": 2, "expires_epoch": 5000.0}
+
+
+@pytest.mark.parametrize("name, level", [
+    ("cameras", 0), ("cameras", 3), ("cameras", "1"), ("nowhere", 1)])
+def test_a_hold_that_no_ladder_could_read_is_refused(tmp_path, name, level):
+    path = str(tmp_path / "switches.json")
+    with pytest.raises(override.OverrideError):
+        override.hold_level(name, level, 5000.0, path=path, levels=LEVELS)
+    assert not os.path.exists(path)
+
+
+@pytest.mark.parametrize("expires", [None, float("inf"), float("nan"), True])
+def test_a_hold_with_no_finite_expiry_is_refused(tmp_path, expires):
+    with pytest.raises(override.OverrideError):
+        override.hold_level("cameras", 1, expires,
+                            path=str(tmp_path / "switches.json"),
+                            levels=LEVELS)
+
+
+def test_an_expired_hold_is_pruned_like_any_force(tmp_path):
+    path = str(tmp_path / "switches.json")
+    override.hold_level("cameras", 1, 100.0, path=path, levels=LEVELS)
+    override.prune_expired(200.0, path=path)
+    assert files.read_switches(path)["loads"] == {}
