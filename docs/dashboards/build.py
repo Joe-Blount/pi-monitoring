@@ -28,6 +28,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 QUERY = HERE.parent / "queries" / "blind1-daily-energy.flux"
 LOADS_QUERY = HERE.parent / "queries" / "blind1-loads.flux"
+ESTIMATES_QUERY = HERE.parent / "queries" / "blind1-estimates.flux"
 OUT = HERE / "blind1-energy.json"
 HEALTH_OUT = HERE / "pi-health.json"
 CHINS_OUT = HERE / "blind1-chins.json"
@@ -322,6 +323,128 @@ join(tables: {s: shunt, d: dark}, on: ["bin"])
 """
 
 
+LOAD_24H = """\
+// What the loads used over the last 24 hours, in kilowatt-hours, whatever the
+// dashboard's range. The charge controller's yield is what the panels made.
+// What the bank kept is what the shunt counted in less what it counted out,
+// so the loads used the yield less that net. The shunt's energy counter
+// rises in either direction, so each rise between two readings is filed by
+// the charging flag on the later reading, as in the daily energy query. A
+// step that spans a gap in the readings is kept whole, and a gap that spans
+// a change of direction files energy on the wrong side. So nothing is shown
+// unless both meters have readings with no step between two of them longer
+// than 15 minutes, and a first and a last reading within 15 minutes of the
+// ends of the window. A partial day of yield set against a whole day of the
+// bank's energy, or the reverse, would be a wrong figure.
+//
+// Self-heating packs draw their heaters from the charge current through the
+// shunt, so that energy is in the bank's net without being stored. It is not
+// in this figure, which is the loads alone plus the wiring loss between the
+// two meters.
+
+import "date"
+
+start = date.add(d: -24h, to: now())
+
+// The longest step, in seconds, that a meter may leave between two readings,
+// and how far from the ends of the window its first and last reading may lie.
+limit = 900.0
+
+// Whether one meter's readings in the window have no long step and reach both
+// ends of it. It reads the same 25 hours the sums below read and keeps the
+// steps that end inside the window, which are the steps the sums add up. So
+// the step that crosses the start of the window counts towards the longest
+// step.
+cover = (device, field) =>
+    from(bucket: "raw")
+        |> range(start: -25h)
+        |> filter(
+            fn: (r) =>
+                r._measurement == "blind1" and r.node == "downstairs" and r.device == device
+                    and
+                    r._field == field,
+        )
+        |> group()
+        |> sort(columns: ["_time"])
+        |> elapsed(unit: 1s)
+        |> filter(fn: (r) => r._time >= start)
+        |> reduce(
+            identity: {longest: 0, lo: int(v: now()), hi: 0},
+            fn: (r, accumulator) =>
+                ({
+                    longest: if r.elapsed > accumulator.longest then r.elapsed else accumulator.longest,
+                    lo: if int(v: r._time) < accumulator.lo then int(v: r._time) else accumulator.lo,
+                    hi: if int(v: r._time) > accumulator.hi then int(v: r._time) else accumulator.hi,
+                }),
+        )
+        |> map(
+            fn: (r) =>
+                ({
+                    key: 1,
+                    whole: float(v: r.longest) <= limit
+                        and
+                        float(v: r.lo - int(v: start)) / 1000000000.0 <= limit
+                        and
+                        float(v: int(v: now()) - r.hi) / 1000000000.0 <= limit,
+                }),
+        )
+
+shunt_whole = cover(device: "shunt", field: "cumulative_energy_wh")
+    |> rename(columns: {whole: "shunt_whole"})
+
+mppt_whole = cover(device: "mppt", field: "yield_total_kwh")
+    |> rename(columns: {whole: "mppt_whole"})
+
+bank = from(bucket: "raw")
+    |> range(start: -25h)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs" and r.device == "shunt"
+                and
+                (r._field == "cumulative_energy_wh" or r._field == "charging"),
+    )
+    |> group()
+    |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
+    |> filter(fn: (r) => exists r.cumulative_energy_wh and exists r.charging)
+    |> sort(columns: ["_time"])
+    |> difference(columns: ["cumulative_energy_wh"], nonNegative: true)
+    |> filter(fn: (r) => exists r.cumulative_energy_wh and r._time >= start)
+    |> map(
+        fn: (r) =>
+            ({
+                key: 1,
+                net_wh: if r.charging > 0.5 then r.cumulative_energy_wh else 0.0 - r.cumulative_energy_wh,
+            }),
+    )
+    |> group(columns: ["key"])
+    |> sum(column: "net_wh")
+
+solar = from(bucket: "raw")
+    |> range(start: -25h)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs" and r.device == "mppt"
+                and
+                r._field == "yield_total_kwh",
+    )
+    |> group()
+    |> sort(columns: ["_time"])
+    |> difference(nonNegative: true)
+    |> filter(fn: (r) => exists r._value and r._time >= start)
+    |> map(fn: (r) => ({key: 1, solar_wh: r._value * 1000.0}))
+    |> group(columns: ["key"])
+    |> sum(column: "solar_wh")
+
+used = join(tables: {b: bank, s: solar}, on: ["key"])
+
+covered = join(tables: {s: shunt_whole, m: mppt_whole}, on: ["key"])
+    |> filter(fn: (r) => r.shunt_whole and r.mppt_whole)
+
+join(tables: {u: used, c: covered}, on: ["key"])
+    |> map(fn: (r) => ({_value: (r.solar_wh - r.net_wh) / 1000.0}))
+"""
+
+
 def daily(query, tail):
     """The daily query, started from the dashboard's range, with `tail`.
 
@@ -478,6 +601,87 @@ Values from tests made by hand:
 """
 
 
+ESTIMATES_COLUMNS = [
+    ("kwh", "kWh"),
+    ("scenario", "Scenario"),
+]
+
+DAY_LENGTH = """\
+// Today's hours between sunrise and sunset, as the controller placed them
+// when it last worked out the day's estimates. Only the last half hour is
+// read, so the cell goes empty about half an hour after the controller starts
+// to withhold the estimate. It also needs the controller to have written its
+// document in the last ten minutes. The collector keeps republishing the
+// last document a stopped controller wrote, with a fresh stamp, and the age
+// it reports for that document is what shows the controller has stopped.
+
+control = from(bucket: "raw")
+    |> range(start: -30m)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs" and r.device == "control",
+    )
+
+fresh = control
+    |> filter(fn: (r) => r._field == "published_age_seconds")
+    |> last()
+    |> filter(fn: (r) => r._value <= 600.0)
+    |> group()
+    |> map(fn: (r) => ({key: 1, age: r._value}))
+    |> keep(columns: ["key"])
+    |> unique(column: "key")
+
+hours = control
+    |> filter(fn: (r) => r._field == "est_day_hours")
+    |> last()
+    |> group()
+    |> map(fn: (r) => ({key: 1, _value: r._value}))
+
+join(tables: {h: hours, f: fresh}, on: ["key"])
+    |> keep(columns: ["_value"])
+"""
+
+ESTIMATES_NOTE = """\
+The estimates answer one question: what would a day as long as today's use \
+if the cameras stood at each level all day? The controller works them out \
+from the figures in the load estimates table and the hours each level \
+allows. It works them out again when a figure changes or the day does. The \
+table goes empty about half an hour after the controller starts to \
+withhold them, and ten minutes after the controller stops writing its \
+document.
+
+**Normal** has nothing shed. Each row after it is a level of the shed \
+ladder, described in words. Every camera group is put at that level. Levels \
+are lined up by position, not by battery charge. A group with fewer levels \
+stays at its deepest.
+
+The base load runs all day. The cameras draw their night figure between \
+sunset and sunrise. The pump, the fans and the heaters are not counted. \
+Loads wired around their relay are part of the base load. A camera group \
+that the node file turns off, but that its wiring leaves running, counts at \
+every level.
+
+A group measured only by day, or only by night, uses that one figure for \
+the whole day. The estimate then reads low if only a day figure exists, and \
+high if only a night figure exists.
+
+Amp-hours become kilowatt-hours at 13.2 V, as in the load estimates table. \
+**Load, last 24 hours** is what the loads actually used: the charge \
+controller's yield less what the bank kept. It shows nothing unless the \
+shunt and the charge controller both have readings with no gap of more than \
+15 minutes between two of them, and a first and a last reading within 15 \
+minutes of the ends of the 24 hours.
+"""
+
+
+def estimates_table():
+    chart = status_table("Estimated energy for a day this long",
+                         ESTIMATES_QUERY.read_text(), "",
+                         ESTIMATES_COLUMNS)
+    chart["decimalPlaces"] = 2
+    return chart
+
+
 def loads_table():
     chart = status_table("Load estimates", LOADS_QUERY.read_text(), "load",
                          LOADS_COLUMNS)
@@ -528,6 +732,10 @@ def build():
         (0, 16, 7, 7, loads_table()),
         (7, 16, 5, 7, note("How loads are measured", LOADS_NOTE)),
         (0, 23, 12, 3, xy("Time the bank has read full", FULL_FOR, "min")),
+        (0, 26, 8, 5, estimates_table()),
+        (8, 26, 4, 3, single("Load, last 24 hours", LOAD_24H, " kWh", 2)),
+        (8, 29, 4, 2, single("Day length", DAY_LENGTH, " h", 1)),
+        (0, 31, 12, 4, note("How the day estimates are made", ESTIMATES_NOTE)),
     ]
     return dashboard(
         "blind-energy", "Blind energy",

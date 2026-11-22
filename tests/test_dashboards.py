@@ -185,3 +185,104 @@ def test_no_table_fixes_its_first_column(path):
     tables = [c for c in _charts(path) if c["kind"] == "Table"]
     for chart in tables:
         assert chart["tableOptions"]["fixFirstColumn"] is False, chart["name"]
+
+
+# -- the day estimates -------------------------------------------------------
+
+def _cell(name):
+    (chart,) = [c for c in _charts() if c["name"] == name]
+    return chart
+
+
+def test_the_estimate_cells_read_the_fields_the_estimate_publishes():
+    """A renamed estimate field would otherwise blank the cells with no
+    error."""
+    import datetime
+    import re
+    from monitoring.control import estimate
+    zone = datetime.timezone.utc
+    suns = [{"sunrise": datetime.datetime(2026, 11, 14 + d, 6, tzinfo=zone),
+             "sunset": datetime.datetime(2026, 11, 14 + d, 18, tzinfo=zone)}
+            for d in (-1, 0, 1)]
+    loads = {"cameras": {"type": "dc_branch", "shed_ladder": {"tiers": [
+        {"below_pct": 50, "schedule": {"type": "never"}}]}}}
+    results = {"base": {"amps": 1.0, "at": 1.0},
+               "cameras": {"day": {"amps": 1.0, "at": 1.0},
+                           "night": {"amps": 1.0, "at": 1.0}}}
+    published = set(estimate.day_estimate(
+        results, loads, datetime.datetime(2026, 11, 14, 12, tzinfo=zone),
+        suns, lambda steps: "text"))
+    table = _cell("Estimated energy for a day this long")
+    patterns = re.findall(r"r\._field =~ /([^/]+)/",
+                          table["queries"][0]["query"])
+    assert len(patterns) == 2
+    assert {f for f in published
+            if any(re.search(pattern, f) for pattern in patterns)} == {
+        "est_ah_normal", "est_ah_1", "est_text_1"}
+    assert 'step: "normal"' in table["queries"][0]["query"]
+    assert 'r._field == "est_day_hours"' in _cell(
+        "Day length")["queries"][0]["query"]
+    assert "est_day_hours" in published
+
+
+def test_the_estimate_table_names_each_scenario_in_words():
+    chart = _cell("Estimated energy for a day this long")
+    assert [f["displayName"] for f in chart["fieldOptions"]] == [
+        "kWh", "Scenario"]
+    text = chart["queries"][0]["query"]
+    assert "Normal: nothing shed, no irrigation" in text
+    assert "keep(columns: [\"kwh\", \"scenario\"])" in text
+
+
+def test_the_estimate_cells_show_nothing_once_the_controller_stops_publishing():
+    for name in ("Estimated energy for a day this long", "Day length"):
+        text = _cell(name)["queries"][0]["query"]
+        assert "range(start: -30m)" in text
+        assert "-2d" not in text
+
+
+
+def test_the_estimates_use_the_volts_the_load_estimates_table_does():
+    assert "volts = 13.2" in _cell(
+        "Estimated energy for a day this long")["queries"][0]["query"]
+    assert "r.amps * 13.2" in _cell("Load estimates")["queries"][0]["query"]
+
+
+def test_the_last_24_hours_cell_ignores_the_dashboards_time_range():
+    text = _cell("Load, last 24 hours")["queries"][0]["query"]
+    assert "v.timeRange" not in text
+    assert "-24h" in text
+    assert "yield_total_kwh" in text and "cumulative_energy_wh" in text
+
+
+def test_the_estimate_cells_need_a_controller_that_wrote_in_the_last_ten_minutes():
+    for name in ("Estimated energy for a day this long", "Day length"):
+        text = _cell(name)["queries"][0]["query"]
+        assert 'r._field == "published_age_seconds"' in text
+        assert "r._value <= 600.0" in text
+        assert 'join(tables: {' in text and "f: fresh" in text
+
+
+def test_the_last_24_hours_cell_needs_both_meters_to_cover_the_whole_window():
+    text = _cell("Load, last 24 hours")["queries"][0]["query"]
+    assert "limit = 900.0" in text
+    assert "elapsed(unit: 1s)" in text
+    assert 'cover(device: "shunt", field: "cumulative_energy_wh")' in text
+    assert 'cover(device: "mppt", field: "yield_total_kwh")' in text
+    assert "r.shunt_whole and r.mppt_whole" in text
+    assert "0.8" not in text
+    # The longest step, and both edges of the window.
+    assert "float(v: r.longest) <= limit" in text
+    assert "float(v: r.lo - int(v: start)) / 1000000000.0 <= limit" in text
+    assert "float(v: int(v: now()) - r.hi) / 1000000000.0 <= limit" in text
+
+
+def test_the_steps_the_24_hour_cell_checks_are_the_steps_it_adds_up():
+    text = _cell("Load, last 24 hours")["queries"][0]["query"]
+    cover = text[text.index("cover = (device, field)"):
+                 text.index("shunt_whole =")]
+    assert "range(start: -25h)" in cover
+    assert "filter(fn: (r) => r._time >= start)" in cover
+    sums = text[text.index("bank = from"):text.index("used = join")]
+    assert sums.count("range(start: -25h)") == 2
+    assert sums.count("r._time >= start") == 2

@@ -447,11 +447,58 @@ It shows:
   `resync` block does no check. The check is
   [monitoring/control/resync.py](../monitoring/control/resync.py).
 
+- **What a day would use at each shed level.** The cell "Estimated energy
+  for a day this long" gives kilowatt-hours for a day as long as today's.
+  The rows have names in words. The first is "Normal: nothing shed, no
+  irrigation". Then comes each level of the shed ladder, as the override page
+  describes it. The controller works the figures out from the load estimates
+  and the hours each level allows. It puts each camera group at the level.
+  A group with fewer levels stays at its deepest. The levels line up by
+  position, not by battery charge.
+
+  The base load runs all day. A camera branch draws its night figure between
+  sunset and sunrise. The pump, the fans and the heaters are not counted.
+  A load wired around its relay is part of the base load. A camera branch
+  that the node file turns off, but that its wiring leaves running, counts
+  at every level. A branch with only a day figure, or only a night figure,
+  uses that figure for the whole day. The estimate then reads low or high
+  until both are measured.
+
+  Amp-hours become kilowatt-hours at 13.2 V, as in the load estimates table.
+  The controller publishes nothing until the base load and every camera
+  branch have a measured figure. It also publishes nothing while the clock
+  is not trusted. The dashboard reads only the last half hour. So the table
+  and the cell "Day length" go empty about half an hour after the controller
+  starts to withhold the estimate.
+
+  The table and the cell are also empty when `published_age_seconds` is more
+  than ten minutes. The collector keeps republishing the last document of a
+  stopped controller with a fresh stamp. That age is what shows the stop. The
+  cell "Day length" gives the hours between sunrise and sunset that the
+  figures assume.
+
+  The cell "Load, last 24 hours" is what the loads actually used: the charge
+  controller's yield less what the bank kept. You can set it against the
+  rows. It shows nothing unless the shunt and the charge controller both
+  have readings with no gap of more than 15 minutes between two of them.
+  The check covers the same steps that the cell adds up, including the step
+  that crosses the start of the 24 hours. Each meter also needs a first and
+  a last reading within 15 minutes of the ends of the 24 hours.
+
+  A gap that spans a change of direction files energy on the wrong side.
+  A partial day of yield set against a whole day of bank energy gives a wrong
+  figure.
+
+  The query for the table is
+  [docs/queries/blind1-estimates.flux](queries/blind1-estimates.flux), and the
+  estimate is
+  [monitoring/control/estimate.py](../monitoring/control/estimate.py).
+
 The supply and state of charge graphs follow the dashboard's time range. The
 daily cells start at the midnight on or before the range's start and run
 through today. The
-night draw is always the last 24 hours, and the load estimates the last 7
-days. Pick 24 hours for the supply graph
+night draw and the load over the last 24 hours always cover those 24 hours,
+and the load estimates the last 7 days. Pick 24 hours for the supply graph
 and 7 days for the daily ones. A range reaching back past the bucket's oldest
 data makes the first day a part day.
 
@@ -770,6 +817,10 @@ the point with no `load` tag:
 | `resync_full_seconds` | How long the bank has read full, in seconds. `0.0` when it does not. |
 | `resync_due` | `1.0` while the bank has read full for the hold and the shunt still reads under its limit. |
 | `resync_due_at` | The epoch seconds at which a reset last became due, stamped once the clock is trusted, counted back to the pass the reset became due on. Absent until a reset has been due since the controller started. |
+| `est_ah_normal` | The amp-hours a day as long as today's would use with nothing shed and no irrigation. Only on a node with a load meter, only with a trusted clock, and only once the base load and every camera branch have a measured figure. |
+| `est_ah_1`, `est_ah_2`, and so on | The same day with every camera group at the first, second, and later level of its shed ladder. |
+| `est_text_1`, `est_text_2`, and so on | What each of those levels does, in words, as the override page says it. |
+| `est_day_hours` | The hours between sunrise and sunset that the estimates assume. |
 | `published_age_seconds` | How long ago the controller wrote what the collector just read, measured by the collector. A loop that has wedged shows here as an age that keeps growing while every other field holds still. |
 
 When the controller has published nothing, or what it published is from a

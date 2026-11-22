@@ -1157,3 +1157,184 @@ def test_a_reset_due_on_an_untrusted_clock_is_published_without_a_moment(
         machine.once()
     assert published["fields"]["resync_due"] == 1.0
     assert "resync_due_at" not in published["fields"]
+
+
+# -- the day estimate --------------------------------------------------------
+
+KEPT = {"cameras": {"day": {"amps": 4.0, "at": 1.0e9},
+                    "night": {"amps": 6.0, "at": 1.0e9}},
+        "base": {"amps": 2.0, "at": 1.0e9}}
+
+
+def estimating(tmp_path, kept=KEPT, **kwargs):
+    (tmp_path / "loads.json").write_text(json.dumps(kept))
+    return build(tmp_path, meter=metered(tmp_path), **kwargs)
+
+
+def estimate_fields(published):
+    return {k: v for k, v in published["fields"].items()
+            if k.startswith("est_")}
+
+
+def test_a_day_estimate_is_published_from_the_figures_on_the_card(tmp_path):
+    machine, _, published, _ = estimating(tmp_path)
+    machine.once()
+    fields = estimate_fields(published)
+    assert fields["est_ah_2"] == pytest.approx(48.0)
+    assert fields["est_ah_normal"] > fields["est_ah_1"] > fields["est_ah_2"]
+    assert fields["est_text_2"] == "Off to save battery"
+    assert fields["est_text_1"].startswith("Day only")
+    assert 0.0 < fields["est_day_hours"] < 24.0
+
+
+def test_no_estimate_is_published_on_a_clock_that_cannot_be_trusted(tmp_path):
+    machine, _, published, _ = estimating(tmp_path, trusted=False)
+    machine.once()
+    assert estimate_fields(published) == {}
+
+
+def test_no_estimate_is_published_before_the_figures_are_measured(tmp_path):
+    machine, _, published, _ = estimating(
+        tmp_path, kept={"base": {"amps": 2.0, "at": 1.0e9}})
+    machine.once()
+    assert estimate_fields(published) == {}
+
+
+def test_a_node_with_no_meter_publishes_no_estimate(tmp_path):
+    machine, _, published, _ = build(tmp_path)
+    machine.once()
+    assert estimate_fields(published) == {}
+
+
+def test_a_day_estimate_is_worked_out_again_only_when_something_changes(
+        tmp_path, monkeypatch):
+    calls = []
+    real = loop.estimate.day_estimate
+
+    def counted(*args, **kwargs):
+        calls.append(args[3][1]["sunrise"].date())
+        return real(*args, **kwargs)
+    monkeypatch.setattr(loop.estimate, "day_estimate", counted)
+    machine, _, published, state = estimating(tmp_path)
+    for mono in (0.0, 10.0, 20.0):
+        state["mono"] = mono
+        machine.once()
+    assert len(calls) == 1
+
+    machine._meter.results["base"]["amps"] = 3.0
+    machine.once()
+    assert len(calls) == 2
+    assert published["fields"]["est_ah_2"] == pytest.approx(72.0)
+
+    state["now"] += datetime.timedelta(days=1)
+    machine.once()
+    assert len(calls) == 3
+
+
+def test_a_failing_estimate_is_reported_once_and_never_stops_control(
+        tmp_path, monkeypatch, capsys):
+    def broken(*_args, **_kwargs):
+        raise ValueError("no estimate")
+    monkeypatch.setattr(loop.estimate, "day_estimate", broken)
+    machine, pin, published, state = estimating(tmp_path)
+    driven = len(pin.levels)
+    for mono in (0.0, 10.0, 20.0):
+        state["mono"] = mono
+        machine.once()
+    assert capsys.readouterr().err.count("day estimate: no estimate") == 1
+    assert estimate_fields(published) == {}
+    assert len(pin.levels) == driven + 3
+
+
+def test_a_dry_run_works_out_no_estimate(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(loop.estimate, "day_estimate",
+                        lambda *a, **k: calls.append(1) or {})
+    machine, _, _, _ = estimating(tmp_path)
+    machine.once(persist=False)
+    assert calls == []
+
+
+def test_a_branch_wired_around_its_relay_does_not_block_the_estimate(
+        tmp_path):
+    (tmp_path / "loads.json").write_text(json.dumps(KEPT))
+    meter_block = dict(metered(tmp_path), wired_around=["nvr"])
+    machine, _, published, _ = build(
+        tmp_path, meter=meter_block,
+        loads={"cameras": CAMERAS, "nvr": dict(CAMERAS, control_pin=24)})
+    machine.once()
+    assert estimate_fields(published)["est_ah_2"] == pytest.approx(48.0)
+
+
+def test_a_branch_the_node_file_turns_off_is_counted_as_running_all_day(
+        tmp_path):
+    kept = dict(KEPT, far={"day": {"amps": 1.0, "at": 1.0e9},
+                           "night": {"amps": 1.0, "at": 1.0e9}})
+    machine, _, published, _ = estimating(
+        tmp_path, kept=kept,
+        loads={"cameras": CAMERAS,
+               "far": dict(CAMERAS, control_pin=24, enabled=False)})
+    machine.once()
+    assert estimate_fields(published)["est_ah_2"] == pytest.approx(48.0 + 24)
+
+
+def test_a_turned_off_branch_with_no_figure_blocks_the_estimate(tmp_path):
+    machine, _, published, _ = estimating(
+        tmp_path,
+        loads={"cameras": CAMERAS,
+               "far": dict(CAMERAS, control_pin=24, enabled=False)})
+    machine.once()
+    assert estimate_fields(published) == {}
+
+
+def test_the_estimate_appears_once_the_clock_is_trusted_on_the_same_day(
+        tmp_path):
+    machine, _, published, state = estimating(tmp_path, trusted=False)
+    machine.once()
+    assert estimate_fields(published) == {}
+    machine._trust = lambda high_water=None: clock.Trust(True, "settled")
+    state["mono"] = 10.0
+    machine.once()
+    assert "est_ah_normal" in estimate_fields(published)
+
+
+def test_a_failure_after_a_good_estimate_withdraws_the_fields(
+        tmp_path, monkeypatch, capsys):
+    machine, _, published, state = estimating(tmp_path)
+    machine.once()
+    assert "est_ah_normal" in estimate_fields(published)
+
+    def broken(*_args, **_kwargs):
+        raise ValueError("gone wrong")
+    monkeypatch.setattr(loop.estimate, "day_estimate", broken)
+    machine._meter.results["base"]["amps"] = 3.0
+    state["mono"] = 10.0
+    machine.once()
+    assert estimate_fields(published) == {}
+    assert "day estimate: gone wrong" in capsys.readouterr().err
+
+
+def test_a_failing_estimate_is_tried_again_and_reported_only_once(
+        tmp_path, monkeypatch, capsys):
+    attempts = []
+
+    def broken(*_args, **_kwargs):
+        attempts.append(1)
+        raise ValueError("still wrong")
+    monkeypatch.setattr(loop.estimate, "day_estimate", broken)
+    machine, _, _, state = estimating(tmp_path)
+    for mono in (0.0, 10.0, 20.0):
+        state["mono"] = mono
+        machine.once()
+    assert len(attempts) == 3
+    assert capsys.readouterr().err.count("day estimate: still wrong") == 1
+
+
+def test_a_fan_the_node_file_turns_off_does_not_block_the_estimate(tmp_path):
+    machine, _, published, _ = estimating(
+        tmp_path,
+        loads={"cameras": CAMERAS,
+               "fan": {"type": "cpu_fan", "enabled": False,
+                       "control_pin": 24, "polarity": "energize_to_shed"}})
+    machine.once()
+    assert estimate_fields(published)["est_ah_2"] == pytest.approx(48.0)

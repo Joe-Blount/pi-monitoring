@@ -29,11 +29,12 @@ degradation nobody would notice from the data, so it refuses instead.
 """
 
 import datetime
+import json
 import os
 import sys
 
-from . import (clock, decide, files, meter, override, relay, resync, spec,
-               sun)
+from . import (clock, decide, estimate, files, levels, meter, override, relay,
+               resync, spec, sun)
 
 
 class LoopError(RuntimeError):
@@ -116,6 +117,12 @@ class Loop:
         self._resync = None if resyncing is None else resync.Resync(resyncing)
         self._resync_failing = False
         self._resync_fields = {}
+        # What a day as long as today's would use at each shed level, from
+        # the meter's figures. Worked out again when the day or the figures
+        # change, and on every pass after a failure.
+        self._estimate_fields = {}
+        self._estimate_key = None
+        self._estimate_failing = False
         self.started = self._monotonic()
         self.passes = 0
         #: The level this process has driven on each pin. Not the stored
@@ -204,6 +211,8 @@ class Loop:
         self.passes += 1
         if persist and self._resync is not None:
             self._watch_resync(readings, mono_now, local_now, verdict)
+        if persist and self._meter is not None:
+            self._watch_estimate(local_now, suns)
         if persist:
             files.write_state(self.state, self._state_path, boot=self._boot)
             self._save_persisted()
@@ -253,6 +262,42 @@ class Loop:
             if not self._resync_failing:
                 sys.stderr.write("shunt reset check: %s\n" % exc)
             self._resync_failing = True
+
+    def _watch_estimate(self, local_now, suns):
+        """Work out a day's amp-hours at each shed level when the day or the
+        meter's figures have changed. A failure is reported and otherwise
+        ignored: controlling is the job.
+
+        Nothing is published without a trusted clock: it is what places the
+        sun, so there are no sun events without one.
+        """
+        try:
+            key = (str(local_now.date()) if suns else None,
+                   json.dumps(self._meter.results, sort_keys=True))
+            if key == self._estimate_key:
+                return
+            self._estimate_key = key
+            self._estimate_fields = {}
+            self._estimate_fields = estimate.day_estimate(
+                self._meter.results, self.specs, local_now, suns,
+                levels.describe, self._meter.spec["wired_around"],
+                self._undriven_branches())
+            self._estimate_failing = False
+        except Exception as exc:
+            self._estimate_key = None
+            self._estimate_fields = {}
+            if not self._estimate_failing:
+                sys.stderr.write("day estimate: %s\n" % exc)
+            self._estimate_failing = True
+
+    def _undriven_branches(self):
+        """The branches the node file turns off that the wiring leaves
+        running: the meter's list of loads nothing drives, kept to the
+        direct-current branches, which are the ones the estimate counts."""
+        declared = self.node.control.get("loads") or {}
+        return [name for name in self._meter.spec["running_undriven"]
+                if isinstance(declared.get(name), dict)
+                and declared[name].get("type") == "dc_branch"]
 
     def _prune_expired(self, switches, now_epoch):
         """Take forces past their expiry out of the switches file.
@@ -459,6 +504,7 @@ class Loop:
         document = {"fields": fields, "loads": loads,
                     "monotonic": float(mono_now), "boot_id": self._boot}
         fields.update(self._resync_fields)
+        fields.update(self._estimate_fields)
         if self._meter is not None:
             fields.update(self._meter.base_fields())
             # Apart from the loads, so a load the node file disables still
