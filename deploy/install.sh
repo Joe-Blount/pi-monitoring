@@ -797,3 +797,4 @@ echo
 echo "Installed $SITE/$NODE."
 echo "Watch it with:  journalctl -u telegraf -f"
 echo "Test by hand:   /opt/monitoring/bin/collect --node /etc/monitoring/node.yaml --poll"
+echo "                 (a hand run carries out a pending request to lower the shunt's count)"

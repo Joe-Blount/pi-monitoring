@@ -130,6 +130,7 @@ class Loop:
         # monotonic clock, and as (percent, epoch) for publishing.
         self._clamp_mono = None
         self._clamp_asked = None
+        self._clamp_failing = False
         # What a day as long as today's would use at each shed level, from
         # the meter's figures. Worked out again when the day or the figures
         # change, and on every pass after a failure.
@@ -399,9 +400,12 @@ class Loop:
         The controller touches no device. It leaves a request file with the
         whole percent at or under the ceiling, and the collector, which owns
         the shunt, carries it out under rules of its own: only ever a lower
-        count, once in twenty hours, on a request under an hour old. One
-        request is waiting at a time, and a new one is not left until the
-        retry time has passed. Returns the fields to publish.
+        count, at most once in twenty hours, on a request under ten minutes
+        old. One request is waiting at a time, a request is withdrawn when
+        the shunt no longer reads above the ceiling, and another is not left
+        until the retry time has passed. A request that cannot be left is
+        reported once and does not touch the reset check. Returns the fields
+        to publish.
         """
         clamp = self._resync.spec.get("clamp")
         if clamp is None:
@@ -411,24 +415,41 @@ class Loop:
             fields["resync_clamp_percent"] = float(self._clamp_asked[0])
             fields["resync_clamp_requested_at"] = float(self._clamp_asked[1])
         ceiling = self._resync.ceiling
-        if (not self._resync.over or ceiling is None or not verdict.trusted
-                or os.path.exists(clamp["request_file"])):
+        waiting = os.path.exists(clamp["request_file"])
+        if not self._resync.over or ceiling is None:
+            if waiting:
+                self._remove_request(clamp["request_file"])
             return fields
-        if (self._clamp_mono is not None
-                and mono_now - self._clamp_mono < clamp["retry"]):
+        if (waiting or not verdict.trusted
+                or (self._clamp_mono is not None
+                    and mono_now - self._clamp_mono < clamp["retry"])):
             return fields
         percent = int(math.floor(ceiling))
         if not 1 <= percent <= 99:
             return fields
         now = local_now.timestamp()
-        files.write_json(clamp["request_file"], {
-            "percent": percent, "requested_at": now, "reason": "ceiling"},
-            mode=0o644)
+        try:
+            files.write_json(clamp["request_file"], {
+                "percent": percent, "requested_at": now,
+                "reason": "ceiling"}, mode=0o644)
+        except OSError as exc:
+            if not self._clamp_failing:
+                sys.stderr.write("shunt count request: %s\n" % exc)
+            self._clamp_failing = True
+            return fields
+        self._clamp_failing = False
         self._clamp_mono = mono_now
         self._clamp_asked = (percent, now)
         fields["resync_clamp_percent"] = float(percent)
         fields["resync_clamp_requested_at"] = float(now)
         return fields
+
+    @staticmethod
+    def _remove_request(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
     def _watch_estimate(self, local_now, suns):
         """Work out a day's amp-hours at each shed level when the day or the

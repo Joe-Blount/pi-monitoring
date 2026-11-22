@@ -300,7 +300,9 @@ imports a Bluetooth stack.
 | `wavlink_repair` | the Wavlink repair's attempts | a file | Reads the repair's own record and publishes when the last attempt was, how it ended, when the unit was last restored, and how many attempts fell in the last day. A missing record publishes `ok=0`, because it means no repair check has run. |
 | `control` | the load controller itself | none | Not a device. The control loop is its own service and writes a small document; this reads it so what it decided, and what the load meter last measured, reaches the database through the same path as everything else. A missing document, or one from before this boot, fails loudly here. A loop that stops after writing one shows as a `published_age_seconds` that keeps growing, which is worth an alert, because once the process is gone every load sits at its fail-safe and nothing is managing the battery. |
 
-Every driver is read-only. Several of these battery modules accept
+Every driver is read-only, with one exception: the shunt driver can lower the
+shunt's own state of charge count when the load controller asks, under the
+rules in its docstring. Several of these battery modules accept
 unauthenticated commands that switch their charge and discharge paths, and
 this project sends none of them.
 
@@ -440,7 +442,9 @@ published is an independent implementation of a wire format, written from
 observed behaviour and confirmed against hardware. Protocols are methods of
 operation, and a description of one is not a copy of anyone's software.
 
-Every driver is read-only. Several of these battery modules accept
+Every driver is read-only, with one exception: the shunt driver can lower the
+shunt's own state of charge count when the load controller asks, under the
+rules in its docstring. Several of these battery modules accept
 unauthenticated commands that can switch their charge and discharge paths, and
 this project sends none of them. Switching is done with relays on circuits the
 owner wired, never by asking a battery to disconnect itself.

@@ -57,7 +57,7 @@ and loses capacity at the matching rate.
 Current is published signed, positive into the battery, which is what the
 charge controller and the battery management systems here already do.
 
-The twenty-five commands that write a value are deliberately absent. They
+The other twenty-four commands that write a value are deliberately absent. They
 include the factory reset, the accumulated-data clear and the zero-current
 calibration, and sending one by mistake destroys the counter history this
 device exists to keep.
@@ -66,10 +66,12 @@ One write is allowed, and only that one: the battery state of charge, command
 ``E6``, sent as ``F9``, the bus address, the command and a 32-bit big-endian
 percent. It lowers the shunt's count to a figure the bank can hold, when the
 load controller leaves a request file and the shunt reads above the request.
-The write is never made on the driver's own initiative, never raises the
-count, never goes below 1 percent, is made at most once in twenty hours, and
-is refused if the request is older than an hour. Every other write command is
-still unencodable: ``soc_write_frame`` builds this one frame and nothing else.
+The write is never made on the driver's own initiative. It never raises the
+count, never writes 100 or 0, lowers it by at most 40 points, is made at most
+once in twenty hours, and is refused if the request is more than ten minutes
+old or the shunt's reading cannot be cross-checked. Every other write command
+is unencodable: the transport builds this one frame from a percent and
+nothing else.
 """
 
 import json
@@ -241,9 +243,14 @@ SOC_COMMAND = 0xE6
 #: here: this driver only ever lowers the count.
 MIN_WRITE_PCT, MAX_WRITE_PCT = 1, 99
 
-#: How long a request stays good, and the least time between two writes.
-REQUEST_MAX_AGE = 3600.0
+#: How long a request stays good, the least time between two writes, and the
+#: most a write may lower the count by. A request is acted on at a poll, so
+#: ten minutes is several polls. The drop limit is a last check on a ceiling
+#: drawn from a pack that misreports: a count too far from the shunt's own is
+#: corrected over several days, not in one write.
+REQUEST_MAX_AGE = 600.0
 MIN_WRITE_GAP = 20 * 3600.0
+MAX_DROP_PCT = 40
 
 
 def soc_write_frame(address, percent):
@@ -470,44 +477,78 @@ class QinlanDriver(Driver):
         """Carry out the controller's request to lower the count, if it
         meets every rule, and report what was done.
 
-        A request that is refused is removed with its reason kept, so a
-        refused one is not retried every poll. A write that fails to reach
-        the device is left in place to try again, until it is too old.
+        Nothing here may cost the reading: any failure to keep the record is
+        reported and the poll goes on. An attempt is recorded, durably,
+        before the frame is sent, and a write is not sent when that record
+        cannot be kept, so a failure after the send cannot reopen the
+        twenty hours.
         """
-        record = _read_json(self.record_file)
-        request = _read_json(self.request_file)
+        try:
+            return self._serve(live)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write("state of charge request: %s\n" % exc)
+            return {}
+
+    def _serve(self, live):
+        record, damaged = _read_record(self.record_file)
         now = self._clock()
-        if request is not None:
-            reason = self._refusal(request, live, record, now)
-            if reason is None:
-                frame = soc_write_frame(self.device_address,
-                                        request["percent"])
-                try:
-                    confirmed = self._write(frame)
-                except DriverError as exc:
-                    sys.stderr.write("state of charge write failed: %s\n"
-                                     % exc)
-                    confirmed = None
-                if confirmed is not None:
-                    record = dict(record or {}, last_write_at=now,
-                                  last_write_percent=request["percent"],
-                                  last_write_was=live.get(
-                                      "state_of_charge_pct"),
-                                  last_write_confirmed=confirmed)
-                    _write_json(self.record_file, record)
-                    _remove(self.request_file)
-            else:
-                record = dict(record or {}, last_refusal=reason,
+        if os.path.exists(self.request_file):
+            request = _read_json(self.request_file)
+            reason = ("the request file is not readable" if request is None
+                      else "the record of the last write cannot be read"
+                      if damaged else self._refusal(request, live, record,
+                                                    now))
+            if reason is not None:
+                record = dict(record, last_refusal=reason,
                               last_refusal_at=now)
-                _write_json(self.record_file, record)
+                self._keep(record)
                 _remove(self.request_file)
+            else:
+                record = self._write_attempt(request, live, record, now)
+        return self._published(record)
+
+    def _write_attempt(self, request, live, record, now):
+        percent = request["percent"]
+        attempt = dict(record, last_write_at=now, last_write_percent=percent,
+                       last_write_was=live.get("state_of_charge_pct"),
+                       last_write_confirmed=None)
+        try:
+            self._keep(attempt)
+        except OSError as exc:
+            sys.stderr.write("state of charge write not sent, because its "
+                             "record cannot be kept: %s\n" % exc)
+            return record
+        try:
+            attempt["last_write_confirmed"] = bool(self._write(percent))
+        except DriverError as exc:
+            # Raised only when the frame was never sent, so the attempt is
+            # taken back and the request stays for a later poll.
+            sys.stderr.write("state of charge write failed: %s\n" % exc)
+            self._keep(dict(record))
+            return record
+        self._keep(attempt)
+        _remove(self.request_file)
+        return attempt
+
+    def _keep(self, record):
+        _write_json(self.record_file, record)
+
+    @staticmethod
+    def _published(record):
         fields = {}
-        record = record or {}
-        if isinstance(record.get("last_write_at"), (int, float)):
-            fields["soc_write_at"] = float(record["last_write_at"])
-            fields["soc_write_percent"] = float(
-                record.get("last_write_percent", 0))
-        if isinstance(record.get("last_refusal"), str):
+        wrote = record.get("last_write_at")
+        if isinstance(wrote, (int, float)) and not isinstance(wrote, bool):
+            fields["soc_write_at"] = float(wrote)
+            percent = record.get("last_write_percent")
+            if isinstance(percent, (int, float)) and not isinstance(
+                    percent, bool):
+                fields["soc_write_percent"] = float(percent)
+        refused = record.get("last_refusal_at")
+        if (isinstance(record.get("last_refusal"), str)
+                and isinstance(refused, (int, float))
+                and not isinstance(refused, bool)
+                and (not isinstance(wrote, (int, float))
+                     or refused > wrote)):
             fields["soc_write_refused"] = record["last_refusal"]
         return fields
 
@@ -521,24 +562,34 @@ class QinlanDriver(Driver):
         asked = request.get("requested_at")
         if (isinstance(asked, bool) or not isinstance(asked, (int, float))
                 or not 0 <= now - asked <= REQUEST_MAX_AGE):
-            return "the request is missing its time or is more than an hour old"
+            return "the request is missing its time or is too old"
         current = live.get("state_of_charge_pct")
-        if current is None or percent >= current:
-            return ("the shunt reads %s percent, and a write only lowers the "
-                    "count" % ("no value" if current is None
-                               else "%g" % current))
-        last = (record or {}).get("last_write_at")
-        if (isinstance(last, (int, float)) and not isinstance(last, bool)
-                and now - last < MIN_WRITE_GAP):
-            return "the count was written less than twenty hours ago"
+        implied = live.get("implied_state_of_charge_pct")
+        if (live.get("commands_unanswered") != 0 or current is None
+                or implied is None):
+            return ("the shunt's reading cannot be cross-checked, so it is "
+                    "not trusted to say what a write lowers")
+        if percent >= min(current, implied):
+            return ("the shunt reads %g percent, and a write only lowers "
+                    "the count" % min(current, implied))
+        if max(current, implied) - percent > MAX_DROP_PCT:
+            return ("a write lowers the count by at most %d points"
+                    % MAX_DROP_PCT)
+        last = record.get("last_write_at")
+        if last is not None:
+            if (isinstance(last, bool) or not isinstance(last, (int, float))
+                    or not last == last):
+                return "the record of the last write cannot be read"
+            if now - last < MIN_WRITE_GAP:
+                return "the count was written less than twenty hours ago"
         return None
 
-    def _write(self, frame):
+    def _write(self, percent):
         transport = self.transport or _BleakTransport(
             self.address, self.device_address, self.timeout, self.settle,
             self.params.get("client_factory"))
         try:
-            return transport.write(frame)
+            return transport.write(percent)
         finally:
             if transport is not self.transport:
                 transport.close()
@@ -577,6 +628,18 @@ def _read_json(path):
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def _read_record(path):
+    """The record of what was done, and whether it is damaged.
+
+    A missing file is no history. A file that exists and cannot be read as an
+    object is damaged, and a damaged record cannot vouch for the twenty
+    hours."""
+    if not os.path.exists(path):
+        return {}, False
+    record = _read_json(path)
+    return ({}, True) if record is None else (record, False)
 
 
 def _write_json(path, value):
@@ -621,6 +684,7 @@ class _BleakTransport:
         #: evidence of it after the fact.
         self.peak_buffer = 0
         self.overflowed = 0
+        self._sent = False
 
     def exchange(self, commands):
         """Run the exchange on a thread this call is willing to abandon.
@@ -634,17 +698,26 @@ class _BleakTransport:
             self.address, self.timeout,
             lambda: asyncio.run(self._guarded(commands)))
 
-    def write(self, frame):
-        """Send one write frame and say whether the device echoed it.
+    def write(self, percent):
+        """Lower the shunt's count to `percent` and say whether the device
+        echoed the frame.
 
-        Returns True when the echo came back as sent. Anything else that
-        went wrong is a DriverError, so the caller can tell a write that
-        may not have reached the device from one that did.
+        The frame is built here, from a percent, so nothing but a state of
+        charge write can reach the wire. A DriverError means the frame was
+        never sent. Once it has been sent this returns, True for an echo and
+        False for none, whatever goes wrong afterwards.
         """
         import asyncio
-        return run_abandonable(
-            self.address, self.timeout,
-            lambda: asyncio.run(self._write_guarded(frame)))
+        frame = soc_write_frame(self.device_address, percent)
+        self._sent = False
+        try:
+            return run_abandonable(
+                self.address, self.timeout,
+                lambda: asyncio.run(self._write_guarded(frame)))
+        except DriverError:
+            if self._sent:
+                return False
+            raise
 
     async def _write_guarded(self, frame):
         import asyncio
@@ -660,6 +733,7 @@ class _BleakTransport:
         import asyncio
         buffer = bytearray()
         arrived = asyncio.Event()
+        echoed = False
 
         def on_notify(_sender, data):
             buffer.extend(bytes(data))
@@ -669,21 +743,29 @@ class _BleakTransport:
             async with connected(self._client()) as client:
                 await client.start_notify(IO_UUID, on_notify)
                 await client.write_gatt_char(IO_UUID, frame, response=True)
-                gaps = 0
-                while bytes(frame) not in bytes(buffer) and gaps < REPLY_GAPS:
-                    arrived.clear()
-                    try:
-                        await asyncio.wait_for(arrived.wait(),
-                                               timeout=self.settle)
-                        gaps = 0
-                    except asyncio.TimeoutError:
-                        gaps += 1
-                await client.stop_notify(IO_UUID)
+                self._sent = True
+                try:
+                    gaps = 0
+                    while (bytes(frame) not in bytes(buffer)
+                           and gaps < REPLY_GAPS):
+                        arrived.clear()
+                        try:
+                            await asyncio.wait_for(arrived.wait(),
+                                                   timeout=self.settle)
+                            gaps = 0
+                        except asyncio.TimeoutError:
+                            gaps += 1
+                    echoed = bytes(frame) in bytes(buffer)
+                    await client.stop_notify(IO_UUID)
+                except Exception:
+                    pass
         except DriverError:
-            raise
+            if not self._sent:
+                raise
         except Exception as exc:
-            raise DriverError("cannot write to %s: %s" % (self.address, exc))
-        return bytes(frame) in bytes(buffer)
+            if not self._sent:
+                raise DriverError("cannot write to %s: %s" % (self.address, exc))
+        return echoed
 
     async def _guarded(self, commands):
         """Run the exchange under one hard deadline.

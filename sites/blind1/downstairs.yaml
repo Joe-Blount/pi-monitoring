@@ -229,8 +229,9 @@ control:
   # bank that is full says so in three places: the shunt reads a high
   # voltage, its current has fallen to a tail, and the pack's BMS reports
   # 100%. All three, held for hold, with the shunt reading under
-  # shunt_soc_below, publish resync_due. This only reports: nothing is
-  # written to the shunt. Heater current from the self-heating packs counts
+  # shunt_soc_below, publish resync_due. The reset to 100% is not
+  # written: it stays a button in the shunt's app. The clamp below is the one
+  # write. Heater current from the self-heating packs counts
   # as charge in the shunt but not in the pack's own figure, so the pack is
   # the one to trust at the top. volts_above is a first guess to settle from
   # a full charge on the generator. The battery block's packs also give a
@@ -255,7 +256,7 @@ control:
     # request for the shunt's collector to lower the count to the ceiling.
     # Only a lower count is ever asked for. The collector carries it out at
     # most once in twenty hours. The request file is the shunt device's
-    # soc_request_file. Remove this block to go back to reporting only.
+    # soc_request_file. Remove this block to report only.
     clamp:
       request_file: /run/monitoring/shunt-soc-request.json
       retry: 1h

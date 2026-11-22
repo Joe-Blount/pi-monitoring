@@ -29,18 +29,18 @@ class Transport(fx.FakeTransport):
         self.echoed = echoed
         self.fail = fail
 
-    def write(self, frame):
-        self.written.append(bytes(frame))
+    def write(self, percent):
+        self.written.append(percent)
         if self.fail:
             raise DriverError("link lost")
         return self.echoed
 
 
-def driver(tmp_path, transport, now=NOW):
+def driver(tmp_path, transport, now=NOW, record=None):
     return qinglan.QinlanDriver("shunt", {
         "address": "C8:47:80:52:16:A9", "transport": transport,
         "soc_request_file": str(tmp_path / "request.json"),
-        "soc_record_file": str(tmp_path / "record.json"),
+        "soc_record_file": str(record or tmp_path / "record.json"),
         "clock": lambda: now}, {})
 
 
@@ -72,7 +72,7 @@ def test_a_bad_bus_address_cannot_be_encoded(address):
         qinglan.soc_write_frame(address, 75)
 
 
-def test_a_read_request_still_refuses_every_write_command():
+def test_a_read_request_refuses_every_write_command():
     for command in (qinglan.SOC_COMMAND, qinglan.WRITE_PREFIX, 0xD4, 0xE7):
         with pytest.raises(DriverError):
             qinglan.request(command, 1)
@@ -84,7 +84,7 @@ def test_a_request_below_the_reading_is_written_and_recorded(tmp_path):
     transport = Transport(fx.real_messages())
     ask(tmp_path, 70)
     out = driver(tmp_path, transport).read()
-    assert transport.written == [qinglan.soc_write_frame(ADDRESS, 70)]
+    assert transport.written == [70]
     assert not (tmp_path / "request.json").exists()
     assert record(tmp_path)["last_write_percent"] == 70
     assert record(tmp_path)["last_write_confirmed"] is True
@@ -99,13 +99,13 @@ def test_a_write_the_shunt_did_not_echo_is_recorded_unconfirmed(tmp_path):
     assert not (tmp_path / "request.json").exists()
 
 
-def test_a_write_that_failed_to_send_is_left_to_try_again(tmp_path):
+def test_a_write_never_sent_leaves_the_request_and_no_attempt(tmp_path):
     transport = Transport(fx.real_messages(), fail=True)
     ask(tmp_path, 70)
     out = driver(tmp_path, transport).read()
     assert (tmp_path / "request.json").exists()
     assert "soc_write_at" not in out
-    assert not (tmp_path / "record.json").exists()
+    assert "last_write_at" not in record(tmp_path)
 
 
 @pytest.mark.parametrize("request_body, reason", [
@@ -115,9 +115,10 @@ def test_a_write_that_failed_to_send_is_left_to_try_again(tmp_path):
     ({"percent": 0, "requested_at": NOW - 60}, "whole percent"),
     ({"percent": 70.5, "requested_at": NOW - 60}, "whole percent"),
     ({"percent": True, "requested_at": NOW - 60}, "whole percent"),
-    ({"percent": 70, "requested_at": NOW - 7200}, "an hour old"),
-    ({"percent": 70, "requested_at": NOW + 600}, "an hour old"),
+    ({"percent": 70, "requested_at": NOW - 700}, "too old"),
+    ({"percent": 70, "requested_at": NOW + 600}, "too old"),
     ({"percent": 70}, "missing its time"),
+    ({"percent": 30, "requested_at": NOW - 60}, "at most 40 points"),
 ])
 def test_a_request_that_breaks_a_rule_is_refused_with_its_reason(
         tmp_path, request_body, reason):
@@ -130,24 +131,87 @@ def test_a_request_that_breaks_a_rule_is_refused_with_its_reason(
     assert reason in out["soc_write_refused"]
 
 
+def test_a_reading_that_cannot_be_cross_checked_is_not_trusted_to_lower(
+        tmp_path):
+    messages = {qinglan.LIVE: fx.frame(fx.REAL_LIVE_SERIES[0])}
+    transport = Transport(messages)
+    ask(tmp_path, 70)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert "cross-checked" in out["soc_write_refused"]
+
+
 def test_a_second_write_inside_twenty_hours_is_refused(tmp_path):
     transport = Transport(fx.real_messages())
     ask(tmp_path, 70)
     driver(tmp_path, transport).read()
     ask(tmp_path, 60, at=NOW + 3600 - 60)
     driver(tmp_path, transport, now=NOW + 3600).read()
-    assert len(transport.written) == 1
+    assert transport.written == [70]
     assert "twenty hours" in record(tmp_path)["last_refusal"]
     ask(tmp_path, 60, at=NOW + 21 * 3600 - 60)
     driver(tmp_path, transport, now=NOW + 21 * 3600).read()
-    assert len(transport.written) == 2
+    assert transport.written == [70, 60]
 
 
-def test_a_request_file_that_is_not_an_object_is_ignored(tmp_path):
+@pytest.mark.parametrize("damage", [
+    "{not json", '{"last_write_at": "yesterday"}', '{"last_write_at": NaN}',
+    '[1]'])
+def test_a_damaged_record_cannot_vouch_for_the_twenty_hours(tmp_path, damage):
+    transport = Transport(fx.real_messages())
+    (tmp_path / "record.json").write_text(damage)
+    ask(tmp_path, 70)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert "cannot be read" in out.get("soc_write_refused", "cannot be read")
+    assert not (tmp_path / "request.json").exists()
+
+
+def test_a_missing_record_is_no_history(tmp_path):
+    transport = Transport(fx.real_messages())
+    ask(tmp_path, 70)
+    driver(tmp_path, transport).read()
+    assert transport.written == [70]
+
+
+def test_a_request_file_that_is_not_an_object_is_removed_and_refused(tmp_path):
     transport = Transport(fx.real_messages())
     (tmp_path / "request.json").write_text("[1, 2]")
-    driver(tmp_path, transport).read()
+    out = driver(tmp_path, transport).read()
     assert transport.written == []
+    assert not (tmp_path / "request.json").exists()
+    assert "not readable" in out["soc_write_refused"]
+
+
+def test_a_record_that_cannot_be_kept_means_no_write_and_no_lost_reading(
+        tmp_path, capsys):
+    (tmp_path / "blocker").write_text("a file, not a directory")
+    transport = Transport(fx.real_messages())
+    ask(tmp_path, 70)
+    out = driver(tmp_path, transport,
+                 record=tmp_path / "blocker" / "record.json").read()
+    assert transport.written == []
+    assert out["shunt_volts"] > 0
+    assert "state of charge" in capsys.readouterr().err
+
+
+def test_a_refusal_that_cannot_be_kept_does_not_lose_the_reading(tmp_path):
+    (tmp_path / "blocker").write_text("a file, not a directory")
+    transport = Transport(fx.real_messages())
+    ask(tmp_path, 99)
+    out = driver(tmp_path, transport,
+                 record=tmp_path / "blocker" / "record.json").read()
+    assert out["shunt_volts"] > 0
+
+
+def test_a_refusal_is_not_published_after_a_later_write(tmp_path):
+    transport = Transport(fx.real_messages())
+    ask(tmp_path, 99)
+    driver(tmp_path, transport).read()
+    ask(tmp_path, 70, at=NOW + 100 - 60)
+    out = driver(tmp_path, transport, now=NOW + 100).read()
+    assert "soc_write_refused" not in out
+    assert out["soc_write_percent"] == 70.0
 
 
 def test_no_request_means_no_write_and_the_last_write_is_still_published(
@@ -177,18 +241,69 @@ def test_one_file_without_the_other_is_refused(tmp_path):
 
 # -- on the wire ---------------------------------------------------------------
 
+def echoing(percent=70):
+    return radio(replies={
+        **radio().replies,
+        qinglan.WRITE_PREFIX: qinglan.soc_write_frame(ADDRESS, percent)})
+
+
 def test_the_real_transport_writes_the_frame_and_reads_the_echo():
-    frame = qinglan.soc_write_frame(ADDRESS, 70)
-    client = radio(replies={qinglan.WRITE_PREFIX: frame})
-    assert transport_using(client).write(frame) is True
-    assert client.writes == [frame]
+    client = echoing(70)
+    assert transport_using(client).write(70) is True
+    assert client.writes == [qinglan.soc_write_frame(ADDRESS, 70)]
 
 
 def test_a_frame_the_shunt_does_not_echo_is_reported_unconfirmed():
-    frame = qinglan.soc_write_frame(ADDRESS, 70)
     client = radio(replies={})
-    assert transport_using(client, settle=0.01).write(frame) is False
-    assert client.writes == [frame]
+    assert transport_using(client, settle=0.01).write(70) is False
+    assert client.writes == [qinglan.soc_write_frame(ADDRESS, 70)]
+
+
+@pytest.mark.parametrize("percent", [100, 0, -5, 70.0, "70", None, True])
+def test_the_real_transport_puts_nothing_but_a_state_of_charge_on_the_wire(
+        percent):
+    client = echoing()
+    with pytest.raises(DriverError):
+        transport_using(client).write(percent)
+    assert client.writes == []
+
+
+class LateFailure(fx.FakeClient):
+    """A radio whose link fails after the write has gone out."""
+
+    async def stop_notify(self, _uuid):
+        raise RuntimeError("link dropped")
+
+
+def test_a_failure_after_the_frame_was_sent_is_not_a_failure_to_send():
+    client = LateFailure("C8:47:80:52:16:A9", 1.0, replies=echoing(70).replies)
+    assert transport_using(client).write(70) is True
+
+
+def test_a_failure_before_the_frame_is_sent_is_raised():
+    class Down(fx.FakeClient):
+        async def start_notify(self, _uuid, callback):
+            raise RuntimeError("no link")
+    client = Down("C8:47:80:52:16:A9", 1.0)
+    with pytest.raises(DriverError):
+        transport_using(client).write(70)
+    assert client.writes == []
+
+
+def test_a_request_is_served_end_to_end_through_the_real_transport(tmp_path):
+    client = echoing(70)
+    ask(tmp_path, 70)
+    out = qinglan.QinlanDriver("shunt", {
+        "address": "C8:47:80:52:16:A9",
+        "soc_request_file": str(tmp_path / "request.json"),
+        "soc_record_file": str(tmp_path / "record.json"),
+        "client_factory": client, "settle": 0.01, "timeout": 5,
+        "clock": lambda: NOW}, {}).read()
+    assert client.writes[-1] == qinglan.soc_write_frame(ADDRESS, 70)
+    assert all(w[0] != qinglan.WRITE_PREFIX for w in client.writes[:-1])
+    assert record(tmp_path)["last_write_confirmed"] is True
+    assert out["soc_write_percent"] == 70.0
+    assert not (tmp_path / "request.json").exists()
 
 
 def test_a_read_never_sends_the_write_prefix():

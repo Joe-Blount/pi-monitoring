@@ -1710,7 +1710,7 @@ def test_a_shunt_over_the_ceiling_for_the_hold_leaves_a_request(tmp_path):
         "requested_at"]
 
 
-def test_one_request_waits_and_a_new_one_waits_for_the_retry(tmp_path):
+def test_one_request_waits_and_another_waits_for_the_retry(tmp_path):
     machine, _, state, request = clamping(tmp_path, retry="1h")
     feed(machine, state, 0, 400)
     assert request.exists()
@@ -1766,4 +1766,36 @@ def test_a_request_that_cannot_be_written_does_not_stop_control(
     (tmp_path / "missing").write_text("a file, not a directory")
     feed(machine, state, 0, 500)
     assert published["loads"]["cameras"]["powered"] in (0.0, 1.0)
-    assert "shunt reset check" in capsys.readouterr().err
+    assert "shunt count request" in capsys.readouterr().err
+
+
+def test_a_request_is_withdrawn_when_the_shunt_no_longer_reads_above_the_ceiling(
+        tmp_path):
+    machine, _, state, request = clamping(tmp_path)
+    feed(machine, state, 0, 400)
+    assert request.exists()
+    feed(machine, state, 400, 500, shunt_soc=60.0)
+    assert not request.exists()
+
+
+def test_a_request_that_cannot_be_left_does_not_blank_the_reset_check(
+        tmp_path, capsys):
+    request = tmp_path / "gone" / "request.json"
+    block = dict(resyncing(), clamp={"request_file": str(request)})
+    packs = {"packs": [
+        {"name": "chins", "capacity_ah": 320, "monitored": True},
+        {"name": "other", "capacity_ah": 200, "monitored": False}]}
+    machine, _, published, state = build(tmp_path, resync=block,
+                                         battery=packs)
+    (tmp_path / "gone").write_text("a file, not a directory")
+    feed(machine, state, 0, 500)
+    assert published["fields"]["resync_over_ceiling"] == 1.0
+    assert capsys.readouterr().err.count("shunt count request") == 1
+
+
+def test_a_request_that_is_waiting_is_not_left_again(tmp_path):
+    machine, _, state, request = clamping(tmp_path, retry="1m")
+    feed(machine, state, 0, 400)
+    request.write_text("waiting")
+    feed(machine, state, 400, 1000)
+    assert request.read_text() == "waiting"

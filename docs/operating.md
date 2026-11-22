@@ -499,8 +499,9 @@ It shows:
   readings no older than `stale_after`. After it has read full for `hold`, a
   reset is due whenever the shunt still reads under `shunt_soc_below`. The
   cell "Time the bank has read full" graphs that time in minutes. The check
-  only reports. It writes nothing to the shunt, so a reset is made by hand in
-  the shunt's app until the check has been watched through real charges. Pick
+  only reports a reset. It does not write 100 to the shunt, so that reset is
+  made by hand in the shunt's app until the check has been watched through real
+  charges. Pick
   `volts_above` from the voltage the bank holds at the end of a full charge.
   The check also publishes a ceiling for the shunt. The bank cannot hold more
   than the monitored pack's own charge plus every other pack full. The
@@ -525,15 +526,24 @@ It shows:
   `soc_record_file` is where the collector keeps what it did. The write is
   the one write the driver can make: the battery state of charge, command
   `E6`. The driver refuses a request that does not lower the count it just
-  read, one for a percent outside 1 to 99, one over an hour old, and any
+  read, one for a percent outside 1 to 99, one more than ten minutes old, one
+  that lowers the count by more than 40 points, one made when the shunt's reading cannot be cross-checked, and any
   request less than twenty hours after the last write. A refused request is
-  removed and the reason published. A write that cannot reach the shunt is
-  tried again on later polls until the request is an hour old. The
+  removed and the reason published. A write that never reaches the shunt is
+  tried again on later polls until the request is ten minutes old. A write
+  that was sent counts as made, even if the echo was lost. The driver keeps
+  its record before it sends, and sends nothing if the record cannot be kept.
+  A damaged record cannot vouch for the twenty hours, so requests are refused
+  until it is repaired. The controller withdraws a request when the shunt no
+  longer reads above the ceiling. The
   controller does not leave a second request until `retry` (one hour by
-  default) has passed. Take the `clamp` block out to go back to reporting
-  only. Nothing here sets the count to 100. That stays a button in the
+  default) has passed. Take the `clamp` block out to report only. Nothing here sets the count to 100. That stays a button in the
   shunt's app. The shunt's own field `soc_write_at` is the time of the last
-  write, and `resync_clamp_requested_at` is the time of the last request.
+  write, `soc_write_percent` its percent, and `soc_write_refused` the reason for
+  the last refusal, published only while it is newer than the last write. The
+  shunt's display shows one point under a written percent, as the vendor's
+  application does. `resync_clamp_requested_at` is the time of the last
+  request.
   The check keeps nothing across a restart of the controller, so the bank
   has to read full for the whole `hold` again afterward. A node file with no
   `resync` block does no check. The check is

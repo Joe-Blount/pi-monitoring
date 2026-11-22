@@ -264,7 +264,7 @@ WRITE_COMMANDS = (tuple(range(0xD1, 0xDF)) + (0xE0, 0xE1, 0xE2, 0xE3)
                   + (0xE6, 0xE7, 0xE8, 0xE9) + (0xEB, 0xEC, 0xED))
 
 
-def test_no_write_command_appears_anywhere_in_the_driver():
+def test_the_read_tables_hold_no_write_command():
     known = set(qinglan.FRAME_LENGTH) | set(qinglan.READ_COMMANDS)
     assert not known & set(WRITE_COMMANDS)
 
