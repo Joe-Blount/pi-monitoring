@@ -489,6 +489,12 @@ It shows:
   A partial day of yield set against a whole day of bank energy gives a wrong
   figure.
 
+  The cell also shows nothing when the bank took in more charge than the
+  charge controller made, within 50 Wh. Another charger ran in that case, such
+  as a generator, and the sum would read low or negative. A shorter run that
+  stays under the yield is not caught. The cell then reads low by that
+  charger's energy.
+
   The query for the table is
   [docs/queries/blind1-estimates.flux](queries/blind1-estimates.flux), and the
   estimate is

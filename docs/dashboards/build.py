@@ -413,11 +413,15 @@ bank = from(bucket: "raw")
         fn: (r) =>
             ({
                 key: 1,
+                into_wh: if r.charging > 0.5 then r.cumulative_energy_wh else 0.0,
                 net_wh: if r.charging > 0.5 then r.cumulative_energy_wh else 0.0 - r.cumulative_energy_wh,
             }),
     )
     |> group(columns: ["key"])
-    |> sum(column: "net_wh")
+    |> reduce(
+        identity: {into_wh: 0.0, net_wh: 0.0},
+        fn: (r, accumulator) => ({into_wh: accumulator.into_wh + r.into_wh, net_wh: accumulator.net_wh + r.net_wh}),
+    )
 
 solar = from(bucket: "raw")
     |> range(start: -25h)
@@ -440,7 +444,12 @@ used = join(tables: {b: bank, s: solar}, on: ["key"])
 covered = join(tables: {s: shunt_whole, m: mppt_whole}, on: ["key"])
     |> filter(fn: (r) => r.shunt_whole and r.mppt_whole)
 
+// The bank can take no more charge than the charge controller made, bar the
+// meters' rounding, which the 50 Wh covers. More means another charger ran,
+// such as a generator, and the sum would read low or negative, so nothing is
+// shown. A shorter run that stays under the yield is not caught.
 join(tables: {u: used, c: covered}, on: ["key"])
+    |> filter(fn: (r) => r.into_wh <= r.solar_wh + 50.0)
     |> map(fn: (r) => ({_value: (r.solar_wh - r.net_wh) / 1000.0}))
 """
 
@@ -670,7 +679,10 @@ Amp-hours become kilowatt-hours at 13.2 V, as in the load estimates table. \
 controller's yield less what the bank kept. It shows nothing unless the \
 shunt and the charge controller both have readings with no gap of more than \
 15 minutes between two of them, and a first and a last reading within 15 \
-minutes of the ends of the 24 hours.
+minutes of the ends of the 24 hours. It also shows nothing when the bank \
+took in more charge than the charge controller made, which means another \
+charger ran, such as a generator. A shorter run is not caught, and the cell \
+then reads low by that charger's energy.
 """
 
 
