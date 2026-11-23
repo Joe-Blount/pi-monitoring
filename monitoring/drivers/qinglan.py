@@ -493,12 +493,22 @@ class QinlanDriver(Driver):
     def _serve(self, live):
         # One decision at a time across processes, so a hand poll that
         # overlaps the collector cannot authorize a second write.
-        lock = open(self.record_file + ".lock", "a")
+        directory = os.path.dirname(self.record_file) or "."
+        os.makedirs(directory, exist_ok=True)
+        # Read-only, so a lock file made by another user can still be
+        # locked. flock works on any open descriptor.
+        fd = os.open(self.record_file + ".lock", os.O_RDONLY | os.O_CREAT,
+                     0o644)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # Another process is deciding or sending. It serves the
+                # request, so this poll just reports the reading.
+                return {}
             return self._serve_locked(live)
         finally:
-            lock.close()
+            os.close(fd)
 
     def _serve_locked(self, live):
         record, damaged = _read_record(self.record_file)

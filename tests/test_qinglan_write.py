@@ -1,6 +1,7 @@
 """The one write the shunt driver can make: lower the state of charge."""
 
 import json
+import os
 
 import pytest
 
@@ -186,24 +187,84 @@ def test_a_request_file_that_is_not_an_object_is_removed_and_refused(tmp_path):
     assert "not readable" in out["soc_write_refused"]
 
 
+def _cannot_keep(monkeypatch):
+    def fail(path, value):
+        raise OSError("disk full")
+    monkeypatch.setattr(qinglan, "_write_json", fail)
+
+
 def test_a_record_that_cannot_be_kept_means_no_write_and_no_lost_reading(
-        tmp_path, capsys):
-    (tmp_path / "blocker").write_text("a file, not a directory")
+        tmp_path, capsys, monkeypatch):
+    _cannot_keep(monkeypatch)
     transport = Transport(fx.real_messages())
     ask(tmp_path, 70)
-    out = driver(tmp_path, transport,
-                 record=tmp_path / "blocker" / "record.json").read()
+    out = driver(tmp_path, transport).read()
     assert transport.written == []
     assert out["shunt_volts"] > 0
-    assert "state of charge" in capsys.readouterr().err
+    assert "cannot be kept" in capsys.readouterr().err
 
 
-def test_a_refusal_that_cannot_be_kept_does_not_lose_the_reading(tmp_path):
-    (tmp_path / "blocker").write_text("a file, not a directory")
+def test_a_refusal_that_cannot_be_kept_does_not_lose_the_reading(
+        tmp_path, monkeypatch):
+    _cannot_keep(monkeypatch)
     transport = Transport(fx.real_messages())
     ask(tmp_path, 99)
-    out = driver(tmp_path, transport,
-                 record=tmp_path / "blocker" / "record.json").read()
+    out = driver(tmp_path, transport).read()
+    assert out["shunt_volts"] > 0
+
+
+def test_a_missing_record_directory_is_made_and_the_write_goes_ahead(tmp_path):
+    transport = Transport(fx.real_messages())
+    ask(tmp_path, 70)
+    driver(tmp_path, transport,
+           record=tmp_path / "new" / "record.json").read()
+    assert transport.written == [70]
+
+
+def test_a_decision_in_progress_elsewhere_blocks_a_second_write(tmp_path):
+    import fcntl
+    transport = Transport(fx.real_messages())
+    ask(tmp_path, 70)
+    held = os.open(str(tmp_path / "record.json.lock"),
+                   os.O_RDONLY | os.O_CREAT, 0o644)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    try:
+        out = driver(tmp_path, transport).read()
+        assert transport.written == []
+        assert out["shunt_volts"] > 0
+        assert (tmp_path / "request.json").exists()
+    finally:
+        os.close(held)
+    driver(tmp_path, transport).read()
+    assert transport.written == [70]
+
+
+def test_the_lock_is_released_after_a_failed_decision(tmp_path, monkeypatch):
+    import fcntl
+    _cannot_keep(monkeypatch)
+    ask(tmp_path, 70)
+    driver(tmp_path, Transport(fx.real_messages())).read()
+    probe = os.open(str(tmp_path / "record.json.lock"), os.O_RDONLY)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(probe)
+
+
+def test_a_directory_sync_failure_sends_nothing(tmp_path, monkeypatch):
+    transport = Transport(fx.real_messages())
+    ask(tmp_path, 70)
+    real = os.fsync
+    calls = []
+
+    def fsync(fd):
+        calls.append(fd)
+        if len(calls) == 2:
+            raise OSError("io error")
+        return real(fd)
+    monkeypatch.setattr(os, "fsync", fsync)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
     assert out["shunt_volts"] > 0
 
 
