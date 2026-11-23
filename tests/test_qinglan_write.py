@@ -156,7 +156,7 @@ def test_a_second_write_inside_twenty_hours_is_refused(tmp_path):
 
 @pytest.mark.parametrize("damage", [
     "{not json", '{"last_write_at": "yesterday"}', '{"last_write_at": NaN}',
-    '[1]'])
+    '[1]', '{"last_write_at": null, "last_write_percent": 70}'])
 def test_a_damaged_record_cannot_vouch_for_the_twenty_hours(tmp_path, damage):
     transport = Transport(fx.real_messages())
     (tmp_path / "record.json").write_text(damage)

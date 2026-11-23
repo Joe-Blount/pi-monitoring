@@ -74,6 +74,7 @@ is unencodable: the transport builds this one frame from a percent and
 nothing else.
 """
 
+import fcntl
 import json
 import os
 import sys
@@ -490,6 +491,16 @@ class QinlanDriver(Driver):
             return {}
 
     def _serve(self, live):
+        # One decision at a time across processes, so a hand poll that
+        # overlaps the collector cannot authorize a second write.
+        lock = open(self.record_file + ".lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return self._serve_locked(live)
+        finally:
+            lock.close()
+
+    def _serve_locked(self, live):
         record, damaged = _read_record(self.record_file)
         now = self._clock()
         if os.path.exists(self.request_file):
@@ -651,7 +662,10 @@ def _read_record(path):
     if not os.path.exists(path):
         return {}, False
     record = _read_json(path)
-    return ({}, True) if record is None else (record, False)
+    if record is None or ("last_write_at" in record
+                          and _number(record["last_write_at"]) is None):
+        return {}, True
+    return record, False
 
 
 def _write_json(path, value):
@@ -664,6 +678,13 @@ def _write_json(path, value):
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temporary, path)
+    # The rename itself must survive a power loss, or an older record
+    # comes back and reopens the twenty hours.
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _remove(path):
