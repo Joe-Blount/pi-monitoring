@@ -1,0 +1,99 @@
+# Garage bench: the box that goes to the garage, built and tested at home.
+#
+# Raspberry Pi Zero 2 W. Not deployed anywhere: the garage Pi runs garage.yaml,
+# and this file exists so the sensor, the relay board and the fan can be wired
+# and watched on a desk before they are carried to the land.
+#
+# It reads the box sensor and the Pi's own chip temperature, and it drives the
+# fan, which is the one load a Pi on a desk can exercise for real. The heat
+# tape channel is left undeclared here on purpose: the heater's rules need the
+# inverter's panel voltage, which a desk does not have, and an undeclared pin
+# can be driven by gpio-probe, which refuses any pin a node file names. So the
+# tape's relay is tested as hardware, channel by channel, and its rules are
+# tested in the garage file by the checks that parse it.
+#
+# Same pins as the garage, so the same plug moves across:
+#
+#   physical 1, 5, 6   sensor plug: 3V3, data on GPIO 3, ground
+#   physical 11        IN1, GPIO 17, the CPU fan
+#   physical 12        IN2, GPIO 18, the heat tape (not declared here)
+#   physical 13        IN3, GPIO 27, spare (not declared here)
+#   physical 15        IN4, GPIO 22, spare (not declared here)
+#   physical 17        relay board input VCC, 3V3
+#
+# The relay board's JD-VCC takes 5 V from the supply with its jumper removed,
+# and the board's ground goes to the supply's ground.
+#
+# Run it by hand, with nothing on the relay contacts:
+#
+#   sudo /opt/monitoring/bin/collect --node sites/garage/bench.yaml --poll
+#   sudo /opt/monitoring/bin/control run --node sites/garage/bench.yaml
+#
+# Boot test: with the loads disconnected, no relay LED may light through a boot
+# or through the controller being killed with kill -9. See docs/bringup.md.
+#
+# Nothing here is written to a database unless telegraf is installed, and the
+# bench measurement name keeps any such data apart from the garage's.
+
+site: garage
+node: bench
+measurement: garage_bench
+tags:
+  node: bench
+
+devices:
+
+  # The box sensor, on the kernel driver. Needs this in
+  # /boot/firmware/config.txt, and a reboot:
+  #
+  #     dtoverlay=dht11,gpiopin=3
+  #
+  # The overlay is called dht11 whatever sensor is attached. A DHT22 uses the
+  # same line.
+  - name: box
+    driver: dht
+    mode: poll
+    interval: 30s
+    tags: {location: box}
+    params: {model: DHT22, pin: 3, retries: 3}
+
+  - name: host
+    driver: host
+    mode: poll
+    interval: 30s
+    tags: {location: pi}
+
+  # The controller, read as though it were a device, so what it decided can be
+  # seen next to the readings.
+  - name: control
+    driver: control
+    mode: poll
+    interval: 30s
+    params: {path: /run/monitoring/control.json}
+    tags: {location: control}
+
+control:
+  enabled: true
+  loop_interval: 10s
+
+  # The board energizes a coil when its input is pulled to ground, wired so an
+  # undriven pin leaves every coil off: the JD-VCC jumper removed, the coils on
+  # 5 V from the supply, and the input side's VCC on the Pi's 3.3 V.
+  relay_trigger: low
+
+  loads:
+
+    # The fan, on channel 1. The bounds are low so that a Pi on a desk crosses
+    # them and the relay clicks, which is the point of the bench. The garage
+    # file carries the working bounds.
+    cpu_fan:
+      type: cpu_fan
+      enabled: true
+      control_pin: 17                 # physical 11
+      polarity: energize_to_connect
+      source: {device: host, field: cpu_temp_f}
+      stale_after: 2m
+      run_above_f: 115
+      stop_below_f: 100
+      min_run: 1m
+      min_off: 1m

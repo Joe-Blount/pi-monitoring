@@ -351,7 +351,7 @@ def test_each_node_of_a_site_is_tagged_distinctly(site):
 #: Counts include the example site, which documents every option and so
 #: declares one of most things.
 EXPECTED_LOADS = {"battery_heating": 2, "vent_fan": 1,
-                  "dc_branch": 4, "sequenced_ac": 2, "cpu_fan": 4}
+                  "dc_branch": 4, "sequenced_ac": 2, "cpu_fan": 5}
 
 
 def loads_of_type(kind):
@@ -1047,3 +1047,17 @@ def test_every_downstairs_relay_pin_rests_the_same_way_at_boot():
 def test_the_downstairs_spare_channels_are_held():
     node = load(REPO / "sites" / "blind1" / "downstairs.yaml")
     assert node.control["spare_pins"] == [17, 10]
+
+
+def test_the_garage_bench_file_drives_only_the_fan_on_the_garage_pin():
+    """The bench shares the garage's pin plan, and leaves the heat tape and
+    the spare channels undeclared so a probe can drive them."""
+    node = load(REPO / "sites" / "garage" / "bench.yaml")
+    loads = control_spec.load_control(node)
+    assert sorted(loads) == ["cpu_fan"]
+    assert loads["cpu_fan"]["control_pin"] == 17
+    assert node.control["relay_trigger"] == "low"
+    assert "spare_pins" not in node.control
+    assert node.find("box").params["pin"] == 3
+    garage = load(REPO / "sites" / "garage" / "garage.yaml")
+    assert node.measurement != garage.measurement

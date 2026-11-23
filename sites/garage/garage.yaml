@@ -187,8 +187,10 @@ control:
   # first four channels of the same layout the other nodes use for eight: the
   # same pin carries the same channel everywhere. Channel 1 is GPIO 17
   # (physical 11), channel 2 is GPIO 18 (12), channel 3 is GPIO 27 (13) and
-  # channel 4 is GPIO 22 (15). The board's ground is physical 14 and its input
-  # VCC is 3V3 on 17. Physical 16 and 18 are not wired.
+  # channel 4 is GPIO 22 (15). The board's input VCC is 3V3 on physical 17.
+  # The board's own ground goes to the power supply with the coil supply, not
+  # to the Pi: with the jumper removed the inputs return through the Pi's
+  # pins, so physical 14, 16 and 18 are not wired.
   #
   # Channels 3 and 4 have no load yet. They are wired so a load added later
   # needs no visit, and held here so nothing else can take either pin.
