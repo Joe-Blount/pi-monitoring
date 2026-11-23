@@ -312,6 +312,8 @@ def _pin_sources():
             upstairs["control"]["loads"]["cpu_fan"]["control_pin"],
         ("blind1 / upstairs", "vent fan"):
             upstairs["control"]["loads"]["vent_fan"]["control_pin"],
+        ("garage", "cpu fan"):
+            garage["control"]["loads"]["cpu_fan"]["control_pin"],
         ("garage", "battery heating"):
             garage["control"]["loads"]["battery_heating"]["control_pin"],
     }

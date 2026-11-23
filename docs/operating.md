@@ -837,12 +837,13 @@ seconds on one run, so a check waits for that before it judges.
 | blind1 / downstairs | cpu fan | 24 | 18 | off (normally open) |
 | blind1 / upstairs | cpu fan | 24 | 18 | off (normally open) |
 | blind1 / upstairs | vent fan | 26 | 37 | off (normally open) |
-| garage | battery heating | 24 | not recorded | off (normally open) |
+| garage | cpu fan | 17 | 11 | off (normally open) |
+| garage | battery heating | 18 | 12 | off (normally open) |
 
-Of these, the two camera groups, the recorder, the two CPU fans, the vent fan
+Of these, the two camera groups, the recorder, the CPU fans, the vent fan
 and battery heating are load types the controller drives. Irrigation is declared
-and deliberately held back, disabled in the node file. Battery heating is
-disabled in the node file too, because its relay is not wired.
+and deliberately held back, disabled in the node file. The garage's fan and battery heating are
+disabled in the node file too, because their relays are not wired.
 
 ## Battery heating
 

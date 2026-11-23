@@ -351,7 +351,7 @@ def test_each_node_of_a_site_is_tagged_distinctly(site):
 #: Counts include the example site, which documents every option and so
 #: declares one of most things.
 EXPECTED_LOADS = {"battery_heating": 2, "vent_fan": 1,
-                  "dc_branch": 4, "sequenced_ac": 2, "cpu_fan": 3}
+                  "dc_branch": 4, "sequenced_ac": 2, "cpu_fan": 4}
 
 
 def loads_of_type(kind):
@@ -784,11 +784,38 @@ def garage_heating(**control):
 
 
 def test_the_garage_control_block_is_accepted_as_it_stands_and_drives_nothing():
-    """Nothing forced. The relay is not wired, so the load is off and no relay
-    trigger is needed yet."""
+    """Nothing forced. The relays are not wired, so every load is off."""
     node = load(REPO / "sites" / "garage" / "garage.yaml")
     assert control_spec.load_control(node) == {}
-    assert "relay_trigger" not in node.control
+    assert node.control["relay_trigger"] == "low"
+
+
+def test_the_garage_relay_channels_sit_on_the_first_four_pins_of_the_block():
+    """Channel 1 to 4 are GPIO 17, 18, 27 and 22, the same pins the eight
+    channel nodes use for their first four. The two without a load are held."""
+    node = load(REPO / "sites" / "garage" / "garage.yaml")
+    loads = node.control["loads"]
+    assert loads["cpu_fan"]["control_pin"] == 17
+    assert loads["battery_heating"]["control_pin"] == 18
+    assert node.control["spare_pins"] == [27, 22]
+
+
+def test_the_garage_box_sensor_shares_the_other_nodes_pin_and_is_off():
+    node = load(REPO / "sites" / "garage" / "garage.yaml")
+    box = node.find("box")
+    assert box.driver == "dht"
+    assert box.enabled is False
+    assert box.params["pin"] == 3
+    assert box.params["model"] == "DHT22"
+
+
+def test_the_garage_fan_and_heater_parse_once_enabled_with_their_devices():
+    node = garage_heating()
+    node.control["loads"]["cpu_fan"]["enabled"] = True
+    for device in node.devices:
+        device.enabled = True
+    loads = control_spec.load_control(node)
+    assert sorted(loads) == ["battery_heating", "cpu_fan"]
 
 
 def test_the_garage_heating_block_parses_once_enabled_with_its_devices():
@@ -798,7 +825,7 @@ def test_the_garage_heating_block_parses_once_enabled_with_its_devices():
         device.enabled = True
     heater = control_spec.load_control(node)["battery_heating"]
 
-    assert heater["control_pin"] == 24
+    assert heater["control_pin"] == 18
     assert heater["polarity"] == "energize_to_connect"
     assert heater["on_stale_data"] == "fallback"
     assert sorted((s["device"], s["field"]) for s in heater["sources"]) == [
@@ -823,6 +850,7 @@ def test_the_garage_heating_block_parses_once_enabled_with_its_devices():
 
 def test_the_garage_heating_block_is_refused_without_a_relay_trigger():
     node = garage_heating()
+    del node.control["relay_trigger"]
     for device in node.devices:
         device.enabled = True
     with pytest.raises(control_spec.SpecError, match="relay_trigger"):
