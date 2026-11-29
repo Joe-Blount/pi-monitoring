@@ -73,6 +73,17 @@ devices:
     tags: {location: battery}
     params:
       address: "A5:C2:37:4C:80:F7"    # chins320, read off the pack itself
+
+      # What the cells really hold, in amp-hours: about 240, measured as the
+      # amp-hours the pack counted from its low cutoff to its first full
+      # charge, against the 320 it is rated for. The pack restarts its count
+      # at the rating when it declares itself full, so its percent reads high
+      # through the discharge that follows, and the ladder and the guard would
+      # act late. With this set, the percent is worked out from the pack's
+      # amp-hours and this figure, and the pack's own is kept as
+      # bms_state_of_charge_pct. Take this out when the pack's rated capacity
+      # has been set to match.
+      capacity_ah: 240
       # A total budget for the whole exchange: scanning, connecting,
       # every command and the disconnect, not only the connect step. A
       # real read of this device takes about nine seconds, and the

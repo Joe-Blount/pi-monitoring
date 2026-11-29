@@ -262,6 +262,34 @@ def parse(messages):
     return out
 
 
+def corrected_charge(fields, capacity_ah):
+    """The pack's state of charge from its amp-hours and a capacity worked out
+    from use, replacing the pack's own percent.
+
+    The pack counts amp-hours from its last anchor: zero at its low cutoff,
+    and its rated capacity when it declares itself full. If the cells hold
+    less than the rated figure, a count that restarts at the rating at full
+    is too high by the difference for the whole discharge that follows, and
+    reads 100% while the cells are still short of full. So the rating less
+    the real capacity is taken off, and the rest is a fraction of the real
+    capacity.
+
+    Counting up from a low cutoff has no such offset, so this reads low until
+    the next full charge. That is the safe direction for a charge figure that
+    decides what to switch off.
+
+    Returns None when the amp-hours or the rating are missing, so that a
+    figure the pack gave up is never replaced by one made from guesses.
+    """
+    remaining = fields.get("remaining_capacity_ah")
+    design = fields.get("design_capacity_ah")
+    if remaining is None or design is None:
+        return None, None
+    offset = max(0.0, design - capacity_ah)
+    held = min(capacity_ah, max(0.0, remaining - offset))
+    return round(100.0 * held / capacity_ah), offset
+
+
 def hardware_name(body):
     """Register 0x05, an identification string."""
     return bytes(body).decode("ascii", "replace").strip("\x00 ")
@@ -288,6 +316,20 @@ class JbdDriver(Driver):
         self.settle = _seconds(self.params.get("settle", 2.0),
                                "device %r settle" % name)
         self.transport = self.params.get("transport")
+        # What the cells really hold, in amp-hours, when it is less than the
+        # pack's rating. With it set, state_of_charge_pct is worked out from
+        # the pack's amp-hours and this, and the pack's own percent is kept as
+        # bms_state_of_charge_pct. Unset, the pack's percent is published
+        # as it is.
+        self.capacity_ah = self.params.get("capacity_ah")
+        if self.capacity_ah is not None:
+            if (isinstance(self.capacity_ah, bool)
+                    or not isinstance(self.capacity_ah, (int, float))
+                    or not 1.0 <= self.capacity_ah <= 2000.0):
+                raise DriverError(
+                    "device %r capacity_ah must be a number of amp-hours "
+                    "from 1 to 2000, found %r" % (name, self.capacity_ah))
+            self.capacity_ah = float(self.capacity_ah)
 
     def _exchange(self, registers):
         transport = self.transport or _BleakTransport(
@@ -299,7 +341,16 @@ class JbdDriver(Driver):
                 transport.close()
 
     def read(self):
-        return parse(self._exchange(READ_REGISTERS))
+        out = parse(self._exchange(READ_REGISTERS))
+        if self.capacity_ah is None:
+            return out
+        if "state_of_charge_pct" in out:
+            out["bms_state_of_charge_pct"] = out.pop("state_of_charge_pct")
+        percent, offset = corrected_charge(out, self.capacity_ah)
+        if percent is not None:
+            out["state_of_charge_pct"] = float(percent)
+            out["capacity_offset_ah"] = round(offset, 2)
+        return out
 
     def check(self):
         messages = self._exchange((HARDWARE,))

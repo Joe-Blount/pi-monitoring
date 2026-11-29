@@ -328,3 +328,62 @@ def test_the_balancing_bitfield_is_published():
     body = bytearray(jbd.payload(fx.basic_frame()))
     body[12:14] = (0x0005).to_bytes(2, "big")      # cells 1 and 3
     assert jbd.parse({jbd.BASIC: bytes(body)})["balancing_flags"] == 5.0
+
+
+# --- a capacity worked out from use ------------------------------------------
+
+def read_with(capacity, remaining, design=320.0, soc=100, **params):
+    frames = [fx.basic_frame(remaining=remaining, design=design, soc=soc),
+              fx.cells_frame(fx.REAL_CELL_MILLIVOLTS), fx.hardware_frame()]
+    drv, _ = driver(frames, capacity_ah=capacity, **params)
+    return drv.read()
+
+
+def test_without_a_capacity_the_packs_own_percent_is_published():
+    drv, _ = driver(whole_pack())
+    out = drv.read()
+    assert out["state_of_charge_pct"] == 53.0
+    assert "bms_state_of_charge_pct" not in out
+    assert "capacity_offset_ah" not in out
+
+
+def test_a_pack_that_has_just_declared_itself_full_reads_full():
+    out = read_with(240, remaining=320.0)
+    assert out["state_of_charge_pct"] == 100.0
+    assert out["bms_state_of_charge_pct"] == 100.0
+    assert out["capacity_offset_ah"] == 80.0
+
+
+def test_the_rating_left_over_at_full_is_taken_off_as_it_discharges():
+    out = read_with(240, remaining=200.0, soc=62)
+    assert out["state_of_charge_pct"] == 50.0
+    assert out["bms_state_of_charge_pct"] == 62.0
+
+
+def test_a_pack_that_reads_the_offset_or_less_reads_empty():
+    assert read_with(240, remaining=80.0, soc=25)["state_of_charge_pct"] == 0.0
+    assert read_with(240, remaining=10.0, soc=3)["state_of_charge_pct"] == 0.0
+
+
+def test_the_figure_never_passes_one_hundred():
+    assert read_with(240, remaining=330.0)["state_of_charge_pct"] == 100.0
+
+
+def test_a_capacity_at_or_above_the_rating_takes_nothing_off():
+    out = read_with(320, remaining=160.0, soc=50)
+    assert out["state_of_charge_pct"] == 50.0
+    assert out["capacity_offset_ah"] == 0.0
+
+
+def test_a_pack_that_gave_up_its_rating_publishes_no_charge_at_all():
+    drv, _ = driver([fx.basic_frame(design=0.0), fx.cells_frame(
+        fx.REAL_CELL_MILLIVOLTS), fx.hardware_frame()], capacity_ah=240)
+    out = drv.read()
+    assert "state_of_charge_pct" not in out
+    assert out["bms_state_of_charge_pct"] == 53.0
+
+
+@pytest.mark.parametrize("capacity", [0, -5, 0.5, 5000, True, "240", [240]])
+def test_a_capacity_that_makes_no_sense_is_refused(capacity):
+    with pytest.raises(DriverError):
+        jbd.JbdDriver("bms", {"address": "A", "capacity_ah": capacity}, {})
