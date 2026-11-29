@@ -399,16 +399,31 @@ def test_a_capacity_and_the_rating_it_was_worked_out_at_come_together(params):
         jbd.JbdDriver("bms", dict(params, address="A"), {})
 
 
-def test_a_pack_whose_rating_has_changed_reads_no_higher_than_its_own_percent():
+def test_a_pack_whose_rating_was_changed_but_kept_its_count_reads_true():
     out = read_with(240, remaining=104.0, design=240.0, soc=43)
     assert out["state_of_charge_pct"] == 10.0
-    assert out["bms_state_of_charge_pct"] == 43.0
+    assert out["capacity_offset_ah"] == 80.0
     assert out["capacity_rating_changed"] == 1.0
 
 
-def test_a_pack_whose_rating_has_changed_never_reads_above_its_own_percent():
-    out = read_with(240, remaining=240.0, design=240.0, soc=20)
-    assert out["state_of_charge_pct"] == 20.0
+def test_a_pack_that_rescaled_its_count_to_a_larger_rating_never_reads_high():
+    # True charge 24 Ah of 240, which is 10%, and the count scaled to 130.
+    out = read_with(240, remaining=130.0, design=400.0, soc=32)
+    assert out["state_of_charge_pct"] <= 10.0
+    assert out["capacity_rating_changed"] == 1.0
+
+
+def test_a_pack_that_restarted_its_count_at_a_larger_rating_reads_true():
+    # Declared full at 400 and discharged 216 Ah: 24 Ah of 240 remain.
+    out = read_with(240, remaining=184.0, design=400.0, soc=46)
+    assert out["state_of_charge_pct"] == 10.0
+    assert out["capacity_offset_ah"] == 160.0
+
+
+def test_a_pack_that_restarted_its_count_at_a_smaller_rating_never_reads_high():
+    # Declared full at 240 and discharged 216 Ah: 24 Ah of 240 remain.
+    out = read_with(240, remaining=24.0, design=240.0, soc=10)
+    assert out["state_of_charge_pct"] == 0.0
     assert out["capacity_rating_changed"] == 1.0
 
 
@@ -417,9 +432,11 @@ def test_a_pack_at_the_rated_capacity_says_its_rating_is_unchanged():
     assert out["capacity_rating_changed"] == 0.0
 
 
-def test_the_offset_comes_from_the_rating_in_the_node_file():
-    out = read_with(240, remaining=200.0, design=320.4, soc=62)
+def test_the_larger_of_the_node_files_rating_and_the_packs_is_taken_off():
+    out = read_with(240, remaining=200.0, design=319.8, soc=62)
     assert out["capacity_offset_ah"] == 80.0
+    out = read_with(240, remaining=200.0, design=320.4, soc=62)
+    assert out["capacity_offset_ah"] == 80.4
     assert out["capacity_rating_changed"] == 0.0
 
 

@@ -262,7 +262,7 @@ def parse(messages):
     return out
 
 
-def corrected_charge(fields, capacity_ah, rated_ah, own_percent=None):
+def corrected_charge(fields, capacity_ah, rated_ah):
     """The pack's state of charge from its amp-hours and a capacity worked out
     from use, replacing the pack's own percent.
 
@@ -275,10 +275,12 @@ def corrected_charge(fields, capacity_ah, rated_ah, own_percent=None):
     capacity.
 
     `rated_ah` is the rating the pack carried when the capacity was worked
-    out. If the pack now reports another rating, it has been reconfigured, and
-    what it did with its count is not known. The figure is then the lower of
-    this one and the pack's own percent, so it can read low but not high,
-    until the node file is brought up to date.
+    out. The larger of that and the rating the pack reports now is the one
+    taken off. If the rating has been changed, what the pack did with its
+    count is not known: it may have kept it, rescaled it, or restarted it at
+    the new rating at its next full charge. The larger rating is a safe
+    offset for each, so the figure can read low but not high until the node
+    file is brought up to date.
 
     Counting up from a low cutoff has no such offset, so this reads low until
     the next full charge. That is the safe direction for a charge figure that
@@ -292,13 +294,10 @@ def corrected_charge(fields, capacity_ah, rated_ah, own_percent=None):
     design = fields.get("design_capacity_ah")
     if remaining is None or design is None:
         return None, None, None
-    offset = max(0.0, rated_ah - capacity_ah)
+    offset = max(0.0, max(rated_ah, design) - capacity_ah)
     held = min(capacity_ah, max(0.0, remaining - offset))
-    percent = round(100.0 * held / capacity_ah)
-    changed = abs(design - rated_ah) > 0.5
-    if changed and own_percent is not None:
-        percent = min(percent, own_percent)
-    return percent, offset, changed
+    return (round(100.0 * held / capacity_ah), offset,
+            abs(design - rated_ah) > 0.5)
 
 
 def hardware_name(body):
@@ -365,7 +364,7 @@ class JbdDriver(Driver):
         if own is not None:
             out["bms_state_of_charge_pct"] = own
         percent, offset, changed = corrected_charge(
-            out, self.capacity_ah, self.rated_ah, own)
+            out, self.capacity_ah, self.rated_ah)
         if percent is not None:
             out["state_of_charge_pct"] = float(percent)
             out["capacity_offset_ah"] = round(offset, 2)

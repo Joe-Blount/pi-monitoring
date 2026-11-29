@@ -1510,3 +1510,27 @@ def test_a_clamp_and_a_sync_must_share_one_request_file():
     parsed = spec.load_resync(ceiling_node(clamp={"request_file": "/a"},
                                            sync={"request_file": "/a"}))
     assert parsed["sync"]["request_file"] == "/a"
+
+
+def test_a_cell_spread_source_and_its_limit_parse_together():
+    sources = dict(RESYNC["sources"], cell_spread={"device": "bms",
+                                                  "field": "cell_spread_volts"})
+    parsed = spec.load_resync(resync_node(sources=sources, spread_below=0.03))
+    assert parsed["cell_spread"] == {"device": "bms",
+                                     "field": "cell_spread_volts"}
+    assert parsed["spread_below"] == 0.03
+    assert "cell_spread" not in spec.load_resync(resync_node())
+
+
+@pytest.mark.parametrize("sources, limit", [
+    (True, None), (None, 0.03), (True, 0), (True, 2), (True, "wide")])
+def test_a_cell_spread_without_its_limit_or_with_a_bad_one_is_refused(
+        sources, limit):
+    named = dict(RESYNC["sources"])
+    if sources:
+        named["cell_spread"] = {"device": "bms", "field": "cell_spread_volts"}
+    changes = {"sources": named}
+    if limit is not None:
+        changes["spread_below"] = limit
+    with pytest.raises(spec.SpecError):
+        spec.load_resync(resync_node(**changes))

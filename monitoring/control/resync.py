@@ -2,7 +2,10 @@
 
 The shunt counts amp-hours and drifts. A bank that is full says so in three
 places at once: the shunt reads a high voltage, its current has fallen to
-nothing or a small tail, and the monitored pack's charge reads 100%. When all three
+nothing or a small tail, and the monitored pack's charge reads 100%. With a
+cell spread source and limit configured, the pack's cells must also be
+balanced to within the limit, because a pack with a high cell and low cells
+declares itself full while the low cells are not. When all three
 hold together, and hold for a while, the shunt's count is the figure that is
 wrong if it reads lower.
 
@@ -106,13 +109,19 @@ class Resync:
         shunt_soc = _number(readings, spec["shunt_soc"], age)
         pack_soc = _number(readings, spec["pack_soc"], age)
 
+        spread = None
+        if "cell_spread" in spec:
+            spread = _number(readings, spec["cell_spread"], age)
         previous, self._last = self._last, mono
-        self._fresh = None not in (volts, amps, shunt_soc, pack_soc)
+        self._fresh = None not in (volts, amps, shunt_soc, pack_soc) and (
+            "cell_spread" not in spec or spread is not None)
         self._watch_ceiling(mono, previous, shunt_soc, pack_soc)
         full = (self._fresh
                 and volts > spec["volts_above"]
                 and abs(amps) <= spec["amps_within"]
-                and pack_soc >= spec["pack_soc_at_least"])
+                and pack_soc >= spec["pack_soc_at_least"]
+                and ("cell_spread" not in spec
+                     or spread <= spec["spread_below"]))
         if not full:
             self._since = None
             self._due = False

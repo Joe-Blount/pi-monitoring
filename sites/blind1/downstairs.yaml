@@ -83,9 +83,10 @@ devices:
       # amp-hours and this figure, and the pack's own is kept as
       # bms_state_of_charge_pct. rated_ah is the rating the pack carries now.
       # If the pack reports another rating, what it did with its count is not
-      # known, so the figure is held to no more than the pack's own percent
-      # and capacity_rating_changed is 1. After changing the rating in the
-      # pack, wait for its next full charge, then take both of these out.
+      # known, so the larger of the two ratings is taken off, the figure can
+      # read low but not high, and capacity_rating_changed is 1. After
+      # changing the rating in the pack, wait for its next full charge, then
+      # take both of these out.
       capacity_ah: 240
       rated_ah: 320
       # A total budget for the whole exchange: scanning, connecting,
@@ -261,7 +262,13 @@ control:
       shunt_volts: {device: shunt, field: shunt_volts}
       shunt_amps: {device: shunt, field: shunt_amps}
       pack_soc: {device: bms, field: state_of_charge_pct}
+      cell_spread: {device: bms, field: cell_spread_volts}
     volts_above: 14.3
+    # The pack's own full declaration can come while its cells are far from
+    # balanced: a high cell reaches its limit and cuts the charge while the
+    # low cells are short. The cells have to agree to within this many volts
+    # as well, so a reset to 100% follows a charge that filled the pack.
+    spread_below: 0.03
     amps_within: 1.0
     pack_soc_at_least: 100
     shunt_soc_below: 99

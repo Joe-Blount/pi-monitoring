@@ -495,13 +495,17 @@ It shows:
   its state of charge needs setting to 100% when the bank is full. The
   controller decides when, from readings it already has. The bank reads full
   when the shunt's voltage is above `volts_above`, its current is within
-  `amps_within` of zero, and the pack's BMS is at `pack_soc_at_least`, all on
-  readings no older than `stale_after`. After it has read full for `hold`, a
-  reset is due whenever the shunt still reads under `shunt_soc_below`. The
-  cell "Time the bank has read full" graphs that time in minutes. The check
-  only reports a reset. It does not write 100 to the shunt, so that reset is
-  made by hand in the shunt's app until the check has been watched through real
-  charges. Pick
+  `amps_within` of zero, and the pack's charge is at `pack_soc_at_least`, all
+  on readings no older than `stale_after`. With a `cell_spread` source and a
+  `spread_below` limit, the pack's cell voltage spread must also be at or under
+  the limit. A pack declares itself full when its highest cell reaches its
+  limit and cuts the charge, which can happen while the lowest cells are
+  short, so the spread keeps an unbalanced pack from counting as full. After
+  it has read full for `hold`, a reset is due whenever the shunt still reads
+  under `shunt_soc_below`. The cell "Time the bank has read full" graphs that
+  time in minutes. With a `sync` block the controller asks for the reset to be
+  made, as described below. Without one the check only reports it, and the
+  reset is made by hand in the shunt's app. Pick
   `volts_above` from the voltage the bank holds at the end of a full charge.
   The check also publishes a ceiling for the shunt. The bank cannot hold more
   than the monitored pack's own charge plus every other pack full. The
@@ -938,7 +942,7 @@ the point with no `load` tag:
 | `resync_readings_fresh` | `1.0` when all four readings the shunt reset check needs are fresh. `0.0` means the check cannot see the bank, which reads the same in the full and due fields as a bank that is not full. Only on a node with a `resync` block. |
 | `resync_full_seconds` | How long the bank has read full, in seconds. `0.0` when it does not. |
 | `resync_due` | `1.0` while the bank has read full for the hold and the shunt still reads under its limit. |
-| `state_of_charge_pct`, `bms_state_of_charge_pct`, `capacity_offset_ah` (the pack) | With `capacity_ah` and `rated_ah` set on the pack's device, `state_of_charge_pct` is worked out from the pack's remaining amp-hours less the excess of `rated_ah` over `capacity_ah`, as a fraction of `capacity_ah`, held from 0 to 100. The pack's own percent is `bms_state_of_charge_pct`, and the amount taken off is `capacity_offset_ah`. Absent when the pack gave up its amp-hours or its rating. `capacity_rating_changed` is 1 when the pack reports a rating other than `rated_ah`, and the figure is then held to no more than the pack's own percent, because what the pack did with its count is not known. The figure reads low after the pack counts up from its low cutoff, until the next full charge. |
+| `state_of_charge_pct`, `bms_state_of_charge_pct`, `capacity_offset_ah` (the pack) | With `capacity_ah` and `rated_ah` set on the pack's device, `state_of_charge_pct` is worked out from the pack's remaining amp-hours less the excess of `rated_ah`, or of the pack's reported rating if that is larger, over `capacity_ah`, as a fraction of `capacity_ah`, held from 0 to 100. The pack's own percent is `bms_state_of_charge_pct`, and the amount taken off is `capacity_offset_ah`. Absent when the pack gave up its amp-hours or its rating. `capacity_rating_changed` is 1 when the pack reports a rating other than `rated_ah`, and the larger of the two ratings is then taken off, because what the pack did with its count is not known. The figure can read low but not high until the node file is corrected. The figure reads low after the pack counts up from its low cutoff, until the next full charge. |
 | `resync_ceiling_pct` | The most the bank can hold, in percent, from the monitored pack's charge and the capacity of the other packs. Absent without a fresh pack and shunt reading, or when the battery block does not name exactly one monitored pack and a capacity for every pack. |
 | `resync_clamp_percent`, `resync_clamp_requested_at` | The percent in the last request to change the shunt's count, 100 for a sync, and when it was left. Absent without a `sync` or `clamp` block, or before the first request since the controller started. |
 | `resync_over_ceiling` | `1.0` while the shunt has read above the ceiling by more than the margin for the whole hold. Absent when the ceiling is absent, so read it with `resync_ceiling_pct`. |

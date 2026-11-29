@@ -134,10 +134,14 @@ METER_KEYS = {"shunt", "charge", "wired_around", "state_file"}
 #: The keys of a control block's resync. See monitoring/control/resync.py.
 RESYNC_KEYS = {"sources", "volts_above", "amps_within", "pack_soc_at_least",
                "shunt_soc_below", "hold", "stale_after", "ceiling_margin_pct",
-               "clamp", "sync"}
+               "clamp", "sync", "spread_below"}
 CLAMP_KEYS = {"request_file", "retry"}
 SYNC_KEYS = CLAMP_KEYS
 RESYNC_SOURCES = ("shunt_soc", "shunt_volts", "shunt_amps", "pack_soc")
+#: A source that may also be named, with `spread_below`: the monitored pack's
+#: cell voltage spread, so that a pack with unbalanced cells is not taken for
+#: full. See monitoring/control/resync.py.
+RESYNC_OPTIONAL_SOURCES = ("cell_spread",)
 
 #: The keys of a control block's guard. See monitoring/control/guard.py.
 GUARD_KEYS = {"sources", "stale_after", "limit_below_pct", "block_below_pct",
@@ -1068,11 +1072,24 @@ def load_resync(node):
     _required(where, raw, "sources", "volts_above", "amps_within",
               "pack_soc_at_least", "shunt_soc_below", "hold", "stale_after")
     named = raw["sources"]
-    _only(where + " sources", named, set(RESYNC_SOURCES))
+    _only(where + " sources", named,
+          set(RESYNC_SOURCES) | set(RESYNC_OPTIONAL_SOURCES))
     _required(where + " sources", named, *RESYNC_SOURCES)
     devices = {device.name for device in node.devices if device.enabled}
     out = {key: _source("%s sources %s" % (where, key), named[key], devices)
            for key in RESYNC_SOURCES}
+    if ("cell_spread" in named) != ("spread_below" in raw):
+        _fail(where, "cell_spread and spread_below come together: a spread "
+                     "source with no limit, or a limit with no source, "
+                     "would check nothing")
+    if "cell_spread" in named:
+        out["cell_spread"] = _source(where + " sources cell_spread",
+                                     named["cell_spread"], devices)
+        out["spread_below"] = _number(where, raw["spread_below"],
+                                      "spread_below")
+        if not 0 < out["spread_below"] <= 1:
+            _fail(where, "spread_below must be above 0 and at most 1 volt, "
+                         "found %r" % (raw["spread_below"],))
     out["volts_above"] = _number(where, raw["volts_above"], "volts_above")
     out["amps_within"] = _number(where, raw["amps_within"], "amps_within")
     if out["amps_within"] < 0:
