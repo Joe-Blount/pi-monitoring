@@ -259,6 +259,7 @@ MIN_WRITE_GAP = 20 * 3600.0
 MAX_DROP_PCT = 40
 MAX_RAISE_PCT = 40
 MIN_SYNC_VOLTS = 13.6
+MAX_SYNC_AMPS = 5.0
 
 
 def soc_write_frame(address, percent):
@@ -561,6 +562,11 @@ class QinlanDriver(Driver):
             sys.stderr.write("state of charge write not sent, because its "
                              "record cannot be kept: %s\n" % exc)
             return record
+        if _read_json(self.request_file) != request:
+            # Withdrawn or replaced while the record was kept. The controller
+            # no longer asks, so nothing is sent.
+            self._keep(dict(record))
+            return record
         try:
             attempt["last_write_confirmed"] = bool(self._write(percent))
         except DriverError as exc:
@@ -619,6 +625,10 @@ class QinlanDriver(Driver):
             if volts is None or volts < MIN_SYNC_VOLTS:
                 return ("the shunt reads under %g volts, which is not a "
                         "charging voltage" % MIN_SYNC_VOLTS)
+            amps = live.get("shunt_amps")
+            if amps is None or abs(amps) > MAX_SYNC_AMPS:
+                return ("the shunt reads more than %g amps either way, which "
+                        "is not a full bank" % MAX_SYNC_AMPS)
             if high >= percent:
                 return ("the shunt reads %g percent, and a sync only raises "
                         "the count" % high)
@@ -726,6 +736,13 @@ def _read_record(path):
     if record is None or any(
             key in record and _number(record[key]) is None
             for key in ("last_write_at", "last_lower_at", "last_sync_at")):
+        return {}, True
+    kind = record.get("last_write_kind")
+    if kind is not None and (
+            kind not in ("lower", "sync")
+            or record.get("last_%s_at" % kind) != record.get("last_write_at")):
+        # A record that names a kind must hold that kind's time, equal to
+        # the last write's. Anything else cannot vouch for the twenty hours.
         return {}, True
     return record, False
 

@@ -587,3 +587,68 @@ def test_a_lowering_write_is_refused_within_its_own_gap_after_a_sync(
     out = driver(tmp_path, transport).read()
     assert transport.written == []
     assert "twenty hours" in out["soc_write_refused"]
+
+
+def full_bank_amps(amps, **kwargs):
+    messages = full_bank(**kwargs)
+    messages[qinglan.LIVE] = fx.live_frame(
+        volts=14.5, amps=abs(amps), charging=1 if amps > 0 else 0,
+        state_of_charge=92, remaining_ah=478.4)
+    return messages
+
+
+@pytest.mark.parametrize("amps", [-20.0, 20.0])
+def test_a_sync_is_refused_while_the_shunt_carries_a_large_current(
+        tmp_path, amps):
+    transport = Transport(full_bank_amps(amps))
+    ask_sync(tmp_path)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert "not a full bank" in out["soc_write_refused"]
+
+
+def test_a_request_withdrawn_while_the_record_is_kept_sends_nothing(tmp_path):
+    transport = Transport(full_bank())
+    ask_sync(tmp_path)
+    drv = driver(tmp_path, transport)
+    keep = drv._keep
+
+    def keep_then_withdraw(record):
+        keep(record)
+        (tmp_path / "request.json").unlink(missing_ok=True)
+    drv._keep = keep_then_withdraw
+    drv.read()
+    assert transport.written == []
+    assert "last_write_at" not in record(tmp_path)
+
+
+def test_a_request_replaced_while_the_record_is_kept_sends_nothing(tmp_path):
+    transport = Transport(full_bank())
+    ask_sync(tmp_path)
+    drv = driver(tmp_path, transport)
+    keep = drv._keep
+
+    def keep_then_replace(rec):
+        keep(rec)
+        ask_sync(tmp_path, at=NOW - 30)
+    drv._keep = keep_then_replace
+    drv.read()
+    assert transport.written == []
+
+
+@pytest.mark.parametrize("damage", [
+    {"last_write_at": NOW - 60, "last_write_kind": "sync"},
+    {"last_write_at": NOW - 60, "last_write_kind": "sync",
+     "last_sync_at": NOW - 30 * 3600},
+    {"last_write_at": NOW - 60, "last_write_kind": "lower"},
+    {"last_write_at": NOW - 60, "last_write_kind": "other",
+     "last_other_at": NOW - 60},
+])
+def test_a_record_that_names_a_kind_without_its_time_cannot_vouch(
+        tmp_path, damage):
+    transport = Transport(full_bank())
+    (tmp_path / "record.json").write_text(json.dumps(damage))
+    ask_sync(tmp_path)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert out["soc_write_refused"].endswith("cannot be read")

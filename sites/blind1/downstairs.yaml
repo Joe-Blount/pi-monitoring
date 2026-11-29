@@ -104,10 +104,11 @@ devices:
       # connection at a time, so holding it locks the phone application out.
       timeout: 25s
       settle: 2s
-      # The one write this driver can make: lowering the shunt's count when
-      # the load controller leaves a request (see resync clamp below). The
-      # driver lowers the count only, once in twenty hours, on a request
-      # under ten minutes old, and keeps what it did in the record file.
+      # The one write this driver can make: setting the shunt's count when
+      # the load controller leaves a request (see resync sync below). A sync
+      # sets it to 100% and a lowering request, from a clamp, sets it lower.
+      # Each kind is made at most once in twenty hours, on a request under ten
+      # minutes old, and the driver keeps what it did in the record file.
       soc_request_file: /run/monitoring/shunt-soc-request.json
       soc_record_file: /var/lib/monitoring/shunt-soc-write.json
       # Current is published signed, positive into the battery, the same
