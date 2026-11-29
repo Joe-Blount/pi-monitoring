@@ -651,8 +651,10 @@ did, and the charge controller is needed to tell what the loads used.
 | `bank_net_wh` | `bank_in_wh` less `bank_out_wh`. Heater energy is in it but is not stored, so on a cold day it reads high. |
 | `ah_net` | The change in the shunt's remaining capacity. A cross-check on the sign of `bank_net_wh`. It flattens while the shunt is clamped at full or empty. |
 | `solar_wh` | The charge controller's production, from its lifetime yield. |
-| `load_wh` | Everything the loads used: `solar_wh` less `bank_net_wh`. Includes the wiring loss between the controller and the shunt. Leaves out heater energy. |
-| `direct_solar_wh` | Solar the loads used without it crossing the shunt: `solar_wh` less `bank_in_wh`. |
+| `load_wh` | Everything the loads used: `solar_wh` less `bank_net_wh`. Includes the wiring loss between the controller and the shunt. Leaves out heater energy. Blank on a generator day: the generator charges the bank through the shunt and not through the controller, so its energy would count as load. |
+| `direct_solar_wh` | Solar the loads used without it crossing the shunt: `solar_wh` less `bank_in_wh`, held at zero. |
+| `other_charge_wh` | `bank_in_wh` less `solar_wh`, held at zero. At least what came into the bank from something other than the controller, which is the generator on a day it ran. It is a floor, because charge the loads took directly from the generator is in no meter. A day with more than 500 Wh of it is a generator day. Only a watt-hour meter on the generator's output gives the generator's figure itself. |
+| `est_load_wh` | `load_wh` on an ordinary day. On a generator day, the mean `load_wh` of the ordinary days in the table, as an estimate. `NaN` when the table has no ordinary day. |
 | `night_load_wh` | Energy out of the bank while the controller produced nothing. A stretch with no shunt readings is left out, since it could hold daylight. |
 | `night_hours` | How long the controller produced nothing. An overcast day is not night. |
 | `night_avg_w` | `night_load_wh` over the time its readings cover: the load's average draw in the dark. A gap leaves out its energy and its time together, so it does not pull the average down. |

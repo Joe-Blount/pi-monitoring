@@ -293,3 +293,24 @@ def test_the_last_24_hours_cell_shows_nothing_when_another_charger_ran():
     assert 'into_wh: if r.charging > 0.5 then r.cumulative_energy_wh else 0.0' in text
     assert "into_wh: accumulator.into_wh + r.into_wh" in text
     assert "r.into_wh <= r.solar_wh + 50.0" in text
+
+
+def test_the_daily_query_keeps_exactly_the_tables_columns():
+    sys.path.insert(0, str(BUILD.parent))
+    try:
+        import build
+    finally:
+        sys.path.remove(str(BUILD.parent))
+    text = build.QUERY.read_text()
+    start = text.rindex("|> keep(")
+    kept = text[start:text.index("\n    )", start)]
+    for column in build.TABLE_COLUMNS:
+        assert '"%s"' % column in kept
+    assert kept.count('"') // 2 == len(build.TABLE_COLUMNS)
+
+
+def test_a_generator_day_leaves_its_measured_load_blank():
+    text = (REPO / "docs" / "queries" / "blind1-daily-energy.flux").read_text()
+    assert "generator_wh = 500.0" in text
+    assert 'drop(columns: ["load_wh"])' in text
+    assert "est_load_wh" in text

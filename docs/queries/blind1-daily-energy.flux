@@ -11,14 +11,32 @@
 //   bank_net_wh       bank_in_wh less bank_out_wh
 //   ah_net            change in the shunt's remaining capacity
 //   solar_wh          the controller's production, from its lifetime yield
-//   load_wh           solar_wh less bank_net_wh: everything the loads used
-//   direct_solar_wh   solar_wh less bank_in_wh: solar the loads used directly
+//   load_wh           solar_wh less bank_net_wh: everything the loads used.
+//                     Blank on a generator day, see below
+//   direct_solar_wh   solar_wh less bank_in_wh: solar the loads used directly,
+//                     held at zero
+//   other_charge_wh   bank_in_wh less solar_wh, held at zero: at least what
+//                     came into the bank from something other than the
+//                     controller, which is the generator on a day it ran
+//   est_load_wh       load_wh on an ordinary day. On a generator day, the mean
+//                     load_wh of the ordinary days in the window, as an
+//                     estimate. NaN when there are none
 //   night_load_wh     bank_out_wh while the controller produced nothing
 //   night_hours       how long the controller produced nothing
 //   night_avg_w       night_load_wh over the time its readings cover
 //   solar_wh_check    the controller's output power, integrated
 //   shunt_coverage_pct  shunt readings received, of one a poll interval
 //                       in the day so far
+//
+// A generator day is a day with more than generator_wh of other_charge_wh.
+// The generator's energy reaches the bank through the shunt and never through
+// the controller, and no meter sees what the generator gave the loads
+// directly, so on those days the load cannot be told from the charge: the
+// subtraction below puts the generator's energy into the loads' figure
+// (load_wh would go negative) and the direct solar figure would go negative
+// too. load_wh is left blank there. other_charge_wh is a floor on the
+// generator's contribution, because charge the loads took directly is not in
+// it. Only a meter on the generator's output would give the figure itself.
 //
 // The shunt's cumulative_energy_wh counts energy in either direction, so it
 // only ever rises. Each rise between two readings is filed by the shunt's
@@ -52,6 +70,7 @@
 // a better figure. A controller outage across midnight puts its yield in
 // solar_wh on the later day.
 
+import "array"
 import "date"
 import "timezone"
 
@@ -69,6 +88,10 @@ poll = 60s
 start = date.truncate(t: lookback, unit: 1d)
 lead = date.sub(d: 1h, from: start)
 bin = 5m
+
+// More than this much charge beyond the controller's production marks a day
+// the generator ran. A day's two meters differ by less than this on their own.
+generator_wh = 500.0
 
 node = (device) => from(bucket: "raw")
     |> range(start: lead)
@@ -190,7 +213,7 @@ night_load = night_steps |> stat(name: "night_load_wh", col: "wh_out")
 // is out of the time the average is taken over too.
 night_covered = night_steps |> stat(name: "night_covered_s", col: "secs")
 
-union(
+days = union(
     tables: [
         bank_in,
         bank_out,
@@ -206,14 +229,55 @@ union(
     |> group()
     |> pivot(rowKey: ["day"], columnKey: ["_field"], valueColumn: "_value")
     |> map(
-        fn: (r) =>
-            ({r with
+        fn: (r) => {
+            surplus = r.bank_in_wh - r.solar_wh
+
+            return {r with
                 bank_net_wh: r.bank_in_wh - r.bank_out_wh,
                 load_wh: r.solar_wh - (r.bank_in_wh - r.bank_out_wh),
-                direct_solar_wh: r.solar_wh - r.bank_in_wh,
+                direct_solar_wh: if surplus < 0.0 then 0.0 - surplus else 0.0,
+                other_charge_wh: if surplus > 0.0 then surplus else 0.0,
+                generator_day: surplus > generator_wh,
                 night_avg_w: r.night_load_wh * 3600.0 / r.night_covered_s,
+            }
+        },
+    )
+
+// The mean load of the days the generator did not run, summed in one pass so
+// that a window with none still gives a row to read. A sentinel row is added
+// for that, and counts for nothing.
+typical = union(
+    tables: [
+        days
+            |> filter(fn: (r) => not r.generator_day)
+            |> map(fn: (r) => ({_value: r.load_wh, ok: 1.0}))
+            |> group(),
+        array.from(rows: [{_value: 0.0, ok: 0.0}]),
+    ],
+)
+    |> reduce(
+        identity: {sum: 0.0, n: 0.0},
+        fn: (r, accumulator) =>
+            ({
+                sum: accumulator.sum + r._value * r.ok,
+                n: accumulator.n + r.ok,
             }),
     )
+    |> findRecord(fn: (key) => true, idx: 0)
+
+ordinary = days
+    |> filter(fn: (r) => not r.generator_day)
+    |> map(fn: (r) => ({r with est_load_wh: r.load_wh}))
+
+generator = days
+    |> filter(fn: (r) => r.generator_day)
+    |> drop(columns: ["load_wh"])
+    |> map(fn: (r) => ({r with est_load_wh: typical.sum / typical.n}))
+
+union(
+    tables: [ordinary, generator],
+)
+    |> group()
     |> keep(
         columns: [
             "day",
@@ -224,6 +288,8 @@ union(
             "solar_wh",
             "load_wh",
             "direct_solar_wh",
+            "other_charge_wh",
+            "est_load_wh",
             "night_load_wh",
             "night_hours",
             "night_avg_w",

@@ -540,9 +540,16 @@ def single(name, text, suffix, decimals=0, colors=None):
 
 TABLE_COLUMNS = [
     "day", "bank_in_wh", "bank_out_wh", "bank_net_wh", "ah_net", "solar_wh",
-    "load_wh", "direct_solar_wh", "night_load_wh", "night_hours",
-    "night_avg_w", "solar_wh_check", "shunt_coverage_pct",
+    "load_wh", "direct_solar_wh", "other_charge_wh", "est_load_wh",
+    "night_load_wh", "night_hours", "night_avg_w", "solar_wh_check",
+    "shunt_coverage_pct",
 ]
+
+#: Names that say more than the field does. The others show as they are.
+TABLE_NAMES = {
+    "other_charge_wh": "other charge, at least (generator)",
+    "est_load_wh": "load, estimated on generator days",
+}
 
 
 def table(name, text):
@@ -561,7 +568,9 @@ def table(name, text):
             "fixFirstColumn": False,
             "sortBy": "day",
         },
-        "fieldOptions": [{"fieldName": c, "displayName": c, "visible": True}
+        "fieldOptions": [{"fieldName": c,
+                          "displayName": TABLE_NAMES.get(c, c),
+                          "visible": True}
                          for c in TABLE_COLUMNS],
     }
 
