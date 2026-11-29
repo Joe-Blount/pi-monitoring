@@ -134,8 +134,9 @@ METER_KEYS = {"shunt", "charge", "wired_around", "state_file"}
 #: The keys of a control block's resync. See monitoring/control/resync.py.
 RESYNC_KEYS = {"sources", "volts_above", "amps_within", "pack_soc_at_least",
                "shunt_soc_below", "hold", "stale_after", "ceiling_margin_pct",
-               "clamp"}
+               "clamp", "sync"}
 CLAMP_KEYS = {"request_file", "retry"}
+SYNC_KEYS = CLAMP_KEYS
 RESYNC_SOURCES = ("shunt_soc", "shunt_volts", "shunt_amps", "pack_soc")
 
 #: The keys of a control block's guard. See monitoring/control/guard.py.
@@ -1101,6 +1102,12 @@ def load_resync(node):
                      % (raw.get("ceiling_margin_pct"),))
     out["ceiling"] = _ceiling(node.battery, margin)
     out["clamp"] = _clamp(where, raw.get("clamp"), out["ceiling"])
+    out["sync"] = _sync(where, raw.get("sync"))
+    if (out["clamp"] and out["sync"]
+            and out["clamp"]["request_file"] != out["sync"]["request_file"]):
+        _fail(where, "clamp and sync must name the same request_file: the "
+                     "shunt's collector reads one file, and one request is "
+                     "waiting at a time")
     return out
 
 
@@ -1123,6 +1130,26 @@ def _clamp(where, raw, ceiling):
         _fail(where, "needs a battery block with a monitored pack and the "
                      "capacity of every pack, since the request is the "
                      "ceiling those give")
+    return {"request_file": path,
+            "retry": _duration(where, raw.get("retry", "1h"), "retry",
+                               allow_zero=False)}
+
+
+def _sync(where, raw):
+    """The sync block, or None when the node file has none.
+
+    A sync asks the shunt's collector to set the shunt's count to 100% once
+    the bank has read full for the whole hold.
+    """
+    if raw is None:
+        return None
+    where += " sync"
+    _only(where, raw, SYNC_KEYS)
+    _required(where, raw, "request_file")
+    path = raw["request_file"]
+    if not isinstance(path, str) or not path.startswith("/"):
+        _fail(where, "request_file must be an absolute path, found %r"
+                     % (path,))
     return {"request_file": path,
             "retry": _duration(where, raw.get("retry", "1h"), "retry",
                                allow_zero=False)}

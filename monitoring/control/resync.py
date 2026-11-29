@@ -73,6 +73,12 @@ class Resync:
         return self._over
 
     @property
+    def due(self):
+        """Whether the bank has read full for the whole hold and the shunt
+        reads under its limit."""
+        return self._due
+
+    @property
     def ceiling(self):
         """The ceiling on the shunt's percent, or None when it cannot be
         worked out."""

@@ -64,14 +64,15 @@ device exists to keep.
 
 One write is allowed, and only that one: the battery state of charge, command
 ``E6``, sent as ``F9``, the bus address, the command and a 32-bit big-endian
-percent. It lowers the shunt's count to a figure the bank can hold, when the
-load controller leaves a request file and the shunt reads above the request.
-The write is never made on the driver's own initiative. It never raises the
-count, never writes 100 or 0, lowers it by at most 40 points, is made at most
-once in twenty hours, and is refused if the request is more than ten minutes
-old or the shunt's reading cannot be cross-checked. Every other write command
-is unencodable: the transport builds this one frame from a percent and
-nothing else.
+percent. It is made in two ways, when the load controller leaves a request
+file. A lowering request sets the count to a figure the bank can hold, and only
+lowers it, by at most 40 points. A sync request sets the count to 100, and only
+raises it, by at most 40 points, while the shunt reads a charging voltage.
+The write is never made on the driver's own initiative. It never writes 0, is
+made at most once in twenty hours for each kind, and is refused if the request
+is more than ten minutes old or the shunt's reading cannot be cross-checked.
+Every other write command is unencodable: the transport builds this one frame
+from a percent and nothing else.
 """
 
 import fcntl
@@ -240,32 +241,40 @@ WRITE_PREFIX = 0xF9
 SOC_COMMAND = 0xE6
 
 #: The lowest and highest percent a state-of-charge write may carry. A write
-#: of 100 is the vendor application's "synchronize" button and is not sent
-#: here: this driver only ever lowers the count.
+#: of 100 is the vendor application's "synchronize" button. It is built only
+#: for a request that asks for a sync, and every other write lowers the count
+#: to a whole percent from 1 to 99.
 MIN_WRITE_PCT, MAX_WRITE_PCT = 1, 99
+SYNC_PCT = 100
 
-#: How long a request stays good, the least time between two writes, and the
-#: most a write may lower the count by. A request is acted on at a poll, so
-#: ten minutes is several polls. The drop limit is a last check on a ceiling
-#: drawn from a pack that misreports: a count too far from the shunt's own is
-#: refused, and corrected by hand.
+#: How long a request stays good, the least time between two writes of the
+#: same kind, and the most a write may move the count by. A request is acted
+#: on at a poll, so ten minutes is several polls. The limits are a last check
+#: on a request drawn from a pack that misreports: a count too far from the
+#: shunt's own is refused, and corrected by hand. A sync also needs the shunt
+#: to read a charging voltage, which is a check on the request and not a
+#: judgment of its own: the controller decides that the bank is full.
 REQUEST_MAX_AGE = 600.0
 MIN_WRITE_GAP = 20 * 3600.0
 MAX_DROP_PCT = 40
+MAX_RAISE_PCT = 40
+MIN_SYNC_VOLTS = 13.6
 
 
 def soc_write_frame(address, percent):
     """The one write this driver can encode: a battery state of charge.
 
     Nothing else can be built. A percent that is not a whole number from
-    MIN_WRITE_PCT to MAX_WRITE_PCT, or a bus address outside the device's
-    range, is refused here, whatever the caller passes.
+    MIN_WRITE_PCT to MAX_WRITE_PCT, or SYNC_PCT, or a bus address outside the
+    device's range, is refused here, whatever the caller passes.
     """
     if (isinstance(percent, bool) or not isinstance(percent, int)
-            or not MIN_WRITE_PCT <= percent <= MAX_WRITE_PCT):
+            or not (MIN_WRITE_PCT <= percent <= MAX_WRITE_PCT
+                    or percent == SYNC_PCT)):
         raise DriverError(
             "a state of charge write carries a whole number from %d to %d, "
-            "found %r" % (MIN_WRITE_PCT, MAX_WRITE_PCT, percent))
+            "or %d, found %r" % (MIN_WRITE_PCT, MAX_WRITE_PCT, SYNC_PCT,
+                                 percent))
     if (isinstance(address, bool) or not isinstance(address, int)
             or not MIN_ADDRESS <= address <= MAX_ADDRESS):
         raise DriverError(
@@ -447,7 +456,7 @@ class QinlanDriver(Driver):
         # Injected by the tests. Production builds one from bleak on demand,
         # so importing this module needs no Bluetooth stack.
         self.transport = self.params.get("transport")
-        # Where the load controller leaves a request to lower the count, and
+        # Where the load controller leaves a request to change the count, and
         # where this driver keeps what it did about one. Both absent means no
         # write is ever made.
         self.request_file = self.params.get("soc_request_file")
@@ -475,7 +484,7 @@ class QinlanDriver(Driver):
         return out
 
     def _serve_soc_request(self, live):
-        """Carry out the controller's request to lower the count, if it
+        """Carry out the controller's request to change the count, if it
         meets every rule, and report what was done.
 
         Nothing here may cost the reading: any failure to keep the record is
@@ -534,9 +543,11 @@ class QinlanDriver(Driver):
 
     def _write_attempt(self, request, live, record, now):
         percent = request["percent"]
+        kind = _kind(request)
         attempt = dict(record, last_write_at=now, last_write_percent=percent,
                        last_write_was=live.get("state_of_charge_pct"),
-                       last_write_confirmed=None)
+                       last_write_confirmed=None, last_write_kind=kind)
+        attempt["last_%s_at" % kind] = now
         try:
             self._keep(attempt)
         except OSError as exc:
@@ -576,8 +587,12 @@ class QinlanDriver(Driver):
 
     def _refusal(self, request, live, record, now):
         """Why a request must not be carried out, or None."""
+        kind = _kind(request)
         percent = request.get("percent")
-        if (isinstance(percent, bool) or not isinstance(percent, int)
+        if kind == "sync":
+            if percent != SYNC_PCT or isinstance(percent, bool):
+                return "a sync request names %d percent" % SYNC_PCT
+        elif (isinstance(percent, bool) or not isinstance(percent, int)
                 or not MIN_WRITE_PCT <= percent <= MAX_WRITE_PCT):
             return "the request does not name a whole percent from %d to %d" % (
                 MIN_WRITE_PCT, MAX_WRITE_PCT)
@@ -589,14 +604,27 @@ class QinlanDriver(Driver):
         if (live.get("commands_unanswered") != 0 or current is None
                 or implied is None):
             return ("the shunt's reading cannot be cross-checked, so it is "
-                    "not trusted to say what a write lowers")
-        if percent >= min(current, implied):
-            return ("the shunt reads %g percent, and a write only lowers "
-                    "the count" % min(current, implied))
-        if max(current, implied) - percent > MAX_DROP_PCT:
-            return ("a write lowers the count by at most %d points"
-                    % MAX_DROP_PCT)
-        last = record.get("last_write_at")
+                    "not trusted to say what a write changes")
+        low, high = min(current, implied), max(current, implied)
+        if kind == "sync":
+            volts = live.get("shunt_volts")
+            if volts is None or volts < MIN_SYNC_VOLTS:
+                return ("the shunt reads under %g volts, which is not a "
+                        "charging voltage" % MIN_SYNC_VOLTS)
+            if high >= percent:
+                return ("the shunt reads %g percent, and a sync only raises "
+                        "the count" % high)
+            if percent - low > MAX_RAISE_PCT:
+                return ("a sync raises the count by at most %d points"
+                        % MAX_RAISE_PCT)
+        else:
+            if percent >= low:
+                return ("the shunt reads %g percent, and a write only lowers "
+                        "the count" % low)
+            if high - percent > MAX_DROP_PCT:
+                return ("a write lowers the count by at most %d points"
+                        % MAX_DROP_PCT)
+        last = _last_write(record, kind)
         if last is not None:
             last = _number(last)
             if last is None:
@@ -663,6 +691,21 @@ def _number(value):
     return number if number == number and abs(number) != float("inf") else None
 
 
+def _kind(request):
+    """What a request is for: a sync to full, or a lowering write."""
+    return "sync" if request.get("reason") == "sync" else "lower"
+
+
+def _last_write(record, kind):
+    """When a write of this kind was last made, as the record holds it. A
+    record from before kinds were kept has only last_write_at, and every
+    write then was a lowering one."""
+    last = record.get("last_%s_at" % kind)
+    if last is None and kind == "lower" and "last_write_kind" not in record:
+        return record.get("last_write_at")
+    return last
+
+
 def _read_record(path):
     """The record of what was done, and whether it is damaged.
 
@@ -672,8 +715,9 @@ def _read_record(path):
     if not os.path.exists(path):
         return {}, False
     record = _read_json(path)
-    if record is None or ("last_write_at" in record
-                          and _number(record["last_write_at"]) is None):
+    if record is None or any(
+            key in record and _number(record[key]) is None
+            for key in ("last_write_at", "last_lower_at", "last_sync_at")):
         return {}, True
     return record, False
 
@@ -742,7 +786,7 @@ class _BleakTransport:
             lambda: asyncio.run(self._guarded(commands)))
 
     def write(self, percent):
-        """Lower the shunt's count to `percent` and say whether the device
+        """Set the shunt's count to `percent` and say whether the device
         echoed the frame.
 
         The frame is built here, from a percent, so nothing but a state of

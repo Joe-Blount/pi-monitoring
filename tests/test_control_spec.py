@@ -1479,3 +1479,34 @@ def test_a_clamp_with_wrong_settings_is_refused(clamp):
 def test_a_clamp_needs_a_ceiling_to_ask_for():
     with pytest.raises(spec.SpecError):
         spec.load_resync(resync_node(clamp={"request_file": "/x"}))
+
+
+def test_a_sync_takes_a_request_file_and_a_default_retry():
+    parsed = spec.load_resync(resync_node(
+        sync={"request_file": "/run/x/request.json"}))
+    assert parsed["sync"] == {"request_file": "/run/x/request.json",
+                              "retry": 3600.0}
+    assert spec.load_resync(resync_node())["sync"] is None
+
+
+@pytest.mark.parametrize("sync", [
+    {}, {"request_file": "relative.json"}, {"request_file": 5},
+    {"request_file": "/x", "retry": 0}, {"request_file": "/x", "other": 1},
+    "yes"])
+def test_a_sync_with_wrong_settings_is_refused(sync):
+    with pytest.raises(spec.SpecError):
+        spec.load_resync(resync_node(sync=sync))
+
+
+def test_a_sync_needs_no_ceiling():
+    parsed = spec.load_resync(resync_node(sync={"request_file": "/x"}))
+    assert parsed["ceiling"] is None
+
+
+def test_a_clamp_and_a_sync_must_share_one_request_file():
+    with pytest.raises(spec.SpecError, match="same request_file"):
+        spec.load_resync(ceiling_node(clamp={"request_file": "/a"},
+                                      sync={"request_file": "/b"}))
+    parsed = spec.load_resync(ceiling_node(clamp={"request_file": "/a"},
+                                           sync={"request_file": "/a"}))
+    assert parsed["sync"]["request_file"] == "/a"

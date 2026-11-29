@@ -130,6 +130,7 @@ class Loop:
         # monotonic clock, and as (percent, epoch) for publishing.
         self._clamp_mono = None
         self._clamp_asked = None
+        self._clamp_reason = None
         self._clamp_failing = False
         # What a day as long as today's would use at each shed level, from
         # the meter's figures. Worked out again when the day or the figures
@@ -394,44 +395,64 @@ class Loop:
             self._resync_failing = True
 
     def _clamp(self, local_now, mono_now, verdict):
-        """Ask the shunt's collector to lower the count to the ceiling, when
-        the shunt has read above it for the whole hold.
+        """Ask the shunt's collector to change the shunt's count, when the
+        bank's readings say it is wrong, and withdraw the request when they
+        stop saying so.
 
-        The controller touches no device. It leaves a request file with the
-        whole percent at or under the ceiling, and the collector, which owns
-        the shunt, carries it out under rules of its own: only ever a lower
-        count, at most once in twenty hours, on a request under ten minutes
-        old. One request is waiting at a time, a request is withdrawn when
-        the shunt no longer reads above the ceiling, and another is not left
-        until the retry time has passed. A request that cannot be left is
-        reported once and does not touch the reset check. Returns the fields
-        to publish.
+        The controller touches no device. It leaves a request file, and the
+        collector, which owns the shunt, carries it out under rules of its
+        own: at most one write of each kind in twenty hours, on a request
+        under ten minutes old. Two things can be asked for. A sync sets the
+        count to 100% once the bank has read full for the whole hold and the
+        shunt reads lower. A clamp lowers the count to the whole percent
+        under the ceiling when the shunt has read above it for the whole
+        hold. A sync wins when both hold. One request is waiting at a time,
+        a request is withdrawn when its reason has gone, and another is not
+        left until the retry time has passed. A request that cannot be left
+        is reported once and does not touch the reset check. Returns the
+        fields to publish.
         """
+        sync = self._resync.spec.get("sync")
         clamp = self._resync.spec.get("clamp")
-        if clamp is None:
+        block = sync or clamp
+        if block is None:
             return {}
         fields = {}
         if self._clamp_asked is not None:
             fields["resync_clamp_percent"] = float(self._clamp_asked[0])
             fields["resync_clamp_requested_at"] = float(self._clamp_asked[1])
         ceiling = self._resync.ceiling
-        waiting = os.path.exists(clamp["request_file"])
-        if not self._resync.over or ceiling is None:
+        wanted = None
+        if sync is not None and self._resync.due:
+            wanted = ("sync", 100, sync)
+        elif (clamp is not None and self._resync.over
+                and ceiling is not None):
+            wanted = ("ceiling", int(math.floor(ceiling)), clamp)
+        waiting = os.path.exists(block["request_file"])
+        if wanted is None:
             if waiting:
-                self._remove_request(clamp["request_file"])
+                self._remove_request(block["request_file"])
             return fields
+        reason, percent, ask = wanted
+        if waiting and self._clamp_reason != reason:
+            # A request for something else, or one left before a restart,
+            # does not stand in for this one.
+            self._remove_request(block["request_file"])
+            waiting = False
+        # The retry time is kept per reason: a sync is not held back by the
+        # time since a clamp request.
         if (waiting or not verdict.trusted
                 or (self._clamp_mono is not None
-                    and mono_now - self._clamp_mono < clamp["retry"])):
+                    and self._clamp_reason == reason
+                    and mono_now - self._clamp_mono < ask["retry"])):
             return fields
-        percent = int(math.floor(ceiling))
-        if not 1 <= percent <= 99:
+        if reason != "sync" and not 1 <= percent <= 99:
             return fields
         now = local_now.timestamp()
         try:
-            files.write_json(clamp["request_file"], {
+            files.write_json(block["request_file"], {
                 "percent": percent, "requested_at": now,
-                "reason": "ceiling"}, mode=0o644)
+                "reason": reason}, mode=0o644)
         except OSError as exc:
             if not self._clamp_failing:
                 sys.stderr.write("shunt count request: %s\n" % exc)
@@ -440,6 +461,7 @@ class Loop:
         self._clamp_failing = False
         self._clamp_mono = mono_now
         self._clamp_asked = (percent, now)
+        self._clamp_reason = reason
         fields["resync_clamp_percent"] = float(percent)
         fields["resync_clamp_requested_at"] = float(now)
         return fields

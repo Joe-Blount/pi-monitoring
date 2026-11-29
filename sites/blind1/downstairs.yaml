@@ -229,9 +229,8 @@ control:
   # bank that is full says so in three places: the shunt reads a high
   # voltage, its current has fallen to a tail, and the pack's BMS reports
   # 100%. All three, held for hold, with the shunt reading under
-  # shunt_soc_below, publish resync_due. The reset to 100% is not
-  # written: it stays a button in the shunt's app. The clamp below is the one
-  # write. Heater current from the self-heating packs counts
+  # shunt_soc_below, publish resync_due, and the sync below asks for the
+  # reset. Heater current from the self-heating packs counts
   # as charge in the shunt but not in the pack's own figure, so the pack is
   # the one to trust at the top. volts_above is a first guess to settle from
   # a full charge on the generator. The battery block's packs also give a
@@ -246,20 +245,31 @@ control:
       shunt_volts: {device: shunt, field: shunt_volts}
       shunt_amps: {device: shunt, field: shunt_amps}
       pack_soc: {device: bms, field: state_of_charge_pct}
-    volts_above: 14.0
+    volts_above: 14.3
     amps_within: 1.0
     pack_soc_at_least: 100
     shunt_soc_below: 99
     hold: 5m
     stale_after: 3m
-    # When the shunt has read above the ceiling for the whole hold, leave a
-    # request for the shunt's collector to lower the count to the ceiling.
-    # Only a lower count is ever asked for. The collector carries it out at
-    # most once in twenty hours. The request file is the shunt device's
-    # soc_request_file. Remove this block to report only.
-    clamp:
+    # Once the bank has read full for the whole hold and the shunt reads
+    # under shunt_soc_below, leave a request for the shunt's collector to
+    # set the count to 100%. The collector carries it out at most once in
+    # twenty hours, and only while the shunt reads a charging voltage. The
+    # request file is the shunt device's soc_request_file.
+    sync:
       request_file: /run/monitoring/shunt-soc-request.json
       retry: 1h
+
+    # A clamp lowers the count to the ceiling when the shunt reads above it
+    # for the whole hold. It is not set: the ceiling trusts the Chins' own
+    # count, and that count read 27 points low on the first full charge
+    # after weeks of drift, so a clamp lowered the shunt on a bad reference.
+    # Put a clamp block back here, with the same request_file, once the
+    # Chins' count is known to be recent.
+    #
+    # clamp:
+    #   request_file: /run/monitoring/shunt-soc-request.json
+    #   retry: 1h
 
   loads:
 

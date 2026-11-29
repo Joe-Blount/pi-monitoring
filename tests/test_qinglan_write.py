@@ -59,10 +59,13 @@ def record(tmp_path):
 def test_the_only_write_frame_is_a_state_of_charge():
     assert qinglan.soc_write_frame(1, 75) == bytes.fromhex("f9 01 e6 0000004b")
     assert qinglan.soc_write_frame(7, 1)[2] == 0xE6
+    assert qinglan.soc_write_frame(1, 100) == bytes.fromhex(
+        "f9 01 e6 00000064")
 
 
-@pytest.mark.parametrize("percent", [0, 100, -1, 75.0, "75", True, None])
-def test_a_percent_outside_one_to_ninety_nine_cannot_be_encoded(percent):
+@pytest.mark.parametrize("percent", [0, 101, -1, 75.0, "75", True, None])
+def test_a_percent_outside_one_to_ninety_nine_and_one_hundred_cannot_be_encoded(
+        percent):
     with pytest.raises(DriverError):
         qinglan.soc_write_frame(1, percent)
 
@@ -113,6 +116,8 @@ def test_a_write_never_sent_leaves_the_request_and_no_attempt(tmp_path):
     ({"percent": 80, "requested_at": NOW - 60}, "only lowers"),
     ({"percent": 79, "requested_at": NOW - 60}, "only lowers"),
     ({"percent": 100, "requested_at": NOW - 60}, "whole percent"),
+    ({"percent": 100, "reason": "ceiling", "requested_at": NOW - 60},
+     "whole percent"),
     ({"percent": 0, "requested_at": NOW - 60}, "whole percent"),
     ({"percent": 70.5, "requested_at": NOW - 60}, "whole percent"),
     ({"percent": True, "requested_at": NOW - 60}, "whole percent"),
@@ -323,7 +328,7 @@ def test_a_frame_the_shunt_does_not_echo_is_reported_unconfirmed():
     assert client.writes == [qinglan.soc_write_frame(ADDRESS, 70)]
 
 
-@pytest.mark.parametrize("percent", [100, 0, -5, 70.0, "70", None, True])
+@pytest.mark.parametrize("percent", [101, 0, -5, 70.0, "70", None, True])
 def test_the_real_transport_puts_nothing_but_a_state_of_charge_on_the_wire(
         percent):
     client = echoing()
@@ -423,3 +428,132 @@ def test_a_failure_while_the_frame_is_going_out_counts_as_sent():
     client = Dies("C8:47:80:52:16:A9", 1.0)
     assert transport_using(client).write(70) is False
     assert client.writes == [qinglan.soc_write_frame(ADDRESS, 70)]
+
+
+# -- a sync to full ----------------------------------------------------------
+
+def full_bank(percent=92, volts=14.5, capacity=520.0):
+    """A shunt that reads a charging voltage and `percent` full, with its
+    remaining amp-hours consistent with that so the two figures agree."""
+    return {
+        qinglan.LIVE: fx.live_frame(
+            volts=volts, amps=0.5, state_of_charge=percent,
+            remaining_ah=capacity * percent / 100.0),
+        qinglan.SETTINGS: fx.settings_frame(capacity_ah=capacity),
+    }
+
+
+def ask_sync(tmp_path, at=NOW - 60, **extra):
+    request = dict({"percent": 100, "reason": "sync", "requested_at": at},
+                   **extra)
+    (tmp_path / "request.json").write_text(json.dumps(request))
+
+
+def test_a_sync_raises_the_count_to_full_and_is_recorded(tmp_path):
+    transport = Transport(full_bank())
+    ask_sync(tmp_path)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == [100]
+    assert not (tmp_path / "request.json").exists()
+    kept = record(tmp_path)
+    assert kept["last_write_kind"] == "sync"
+    assert kept["last_sync_at"] == NOW
+    assert out["soc_write_percent"] == 100.0
+
+
+@pytest.mark.parametrize("request_body, reason", [
+    ({"percent": 99, "reason": "sync", "requested_at": NOW - 60},
+     "names 100"),
+    ({"percent": 100, "reason": "sync", "requested_at": NOW - 700},
+     "too old"),
+    ({"percent": 100, "reason": "sync"}, "missing its time"),
+])
+def test_a_sync_that_breaks_a_rule_is_refused(tmp_path, request_body, reason):
+    transport = Transport(full_bank())
+    (tmp_path / "request.json").write_text(json.dumps(request_body))
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert not (tmp_path / "request.json").exists()
+    assert reason in out["soc_write_refused"]
+
+
+def test_a_sync_is_refused_when_the_shunt_does_not_read_a_charging_voltage(
+        tmp_path):
+    transport = Transport(full_bank(volts=13.2))
+    ask_sync(tmp_path)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert "charging voltage" in out["soc_write_refused"]
+
+
+def test_a_sync_is_refused_when_the_shunt_already_reads_full(tmp_path):
+    transport = Transport(full_bank(percent=100))
+    ask_sync(tmp_path)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert "only raises" in out["soc_write_refused"]
+
+
+def test_a_sync_is_refused_when_it_would_raise_the_count_too_far(tmp_path):
+    transport = Transport(full_bank(percent=50))
+    ask_sync(tmp_path)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert "at most 40 points" in out["soc_write_refused"]
+
+
+def test_a_sync_follows_a_lowering_write_without_waiting_twenty_hours(
+        tmp_path):
+    transport = Transport(full_bank())
+    (tmp_path / "record.json").write_text(json.dumps({
+        "last_write_at": NOW - 3600, "last_write_percent": 68,
+        "last_write_kind": "lower", "last_lower_at": NOW - 3600}))
+    ask_sync(tmp_path)
+    driver(tmp_path, transport).read()
+    assert transport.written == [100]
+    kept = record(tmp_path)
+    assert kept["last_lower_at"] == NOW - 3600
+    assert kept["last_sync_at"] == NOW
+
+
+def test_a_second_sync_waits_twenty_hours(tmp_path):
+    transport = Transport(full_bank())
+    ask_sync(tmp_path)
+    driver(tmp_path, transport).read()
+    ask_sync(tmp_path, at=NOW + 3600 - 60)
+    out = driver(tmp_path, transport, now=NOW + 3600).read()
+    assert transport.written == [100]
+    assert "twenty hours" in out["soc_write_refused"]
+
+
+def test_a_lowering_write_after_a_sync_waits_for_its_own_gap(tmp_path):
+    transport = Transport(full_bank())
+    (tmp_path / "record.json").write_text(json.dumps({
+        "last_write_at": NOW - 3600, "last_write_percent": 100,
+        "last_write_kind": "sync", "last_sync_at": NOW - 3600}))
+    ask(tmp_path, 70)
+    driver(tmp_path, transport).read()
+    assert transport.written == [70]
+
+
+def test_a_record_from_before_kinds_were_kept_counts_as_a_lowering_write(
+        tmp_path):
+    transport = Transport(fx.real_messages())
+    (tmp_path / "record.json").write_text(json.dumps({
+        "last_write_at": NOW - 3600, "last_write_percent": 68}))
+    ask(tmp_path, 60)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert "twenty hours" in out["soc_write_refused"]
+
+
+@pytest.mark.parametrize("damage", [
+    '{"last_sync_at": null}', '{"last_lower_at": "yesterday"}'])
+def test_a_damaged_kind_time_cannot_vouch_for_the_twenty_hours(
+        tmp_path, damage):
+    transport = Transport(full_bank())
+    (tmp_path / "record.json").write_text(damage)
+    ask_sync(tmp_path)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert out["soc_write_refused"].endswith("cannot be read")

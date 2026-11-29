@@ -1799,3 +1799,83 @@ def test_a_request_that_is_waiting_is_not_left_again(tmp_path):
     request.write_text("waiting")
     feed(machine, state, 400, 1000)
     assert request.read_text() == "waiting"
+
+
+# -- setting the shunt's count to full ---------------------------------------
+
+def syncing(tmp_path, clamp=False, **sync):
+    request = tmp_path / "request.json"
+    block = dict(resyncing(), sync=dict({"request_file": str(request)},
+                                        **sync))
+    if clamp:
+        block["clamp"] = {"request_file": str(request)}
+    packs = {"packs": [
+        {"name": "chins", "capacity_ah": 320, "monitored": True},
+        {"name": "other", "capacity_ah": 200, "monitored": False}]}
+    machine, _, published, state = build(tmp_path, resync=block,
+                                         battery=packs)
+    return machine, published, state, request
+
+
+def feed_full(machine, state, start, stop, shunt_soc=92.0, volts=14.5,
+              step=10):
+    for mono in range(start, stop, step):
+        state["mono"] = float(mono)
+        out = reading(soc=100.0)
+        out["shunt"] = {"fields": {"shunt_volts": volts, "shunt_amps": 0.3,
+                                   "state_of_charge_pct": shunt_soc},
+                        "age_seconds": 10.0}
+        state["readings"] = out
+        machine.once()
+
+
+def test_a_bank_that_has_read_full_for_the_hold_leaves_a_sync_request(
+        tmp_path):
+    machine, published, state, request = syncing(tmp_path)
+    feed_full(machine, state, 0, 290)
+    assert not request.exists()
+    feed_full(machine, state, 290, 400)
+    asked = json.loads(request.read_text())
+    assert asked["percent"] == 100
+    assert asked["reason"] == "sync"
+    assert published["fields"]["resync_clamp_percent"] == 100.0
+
+
+def test_a_sync_is_withdrawn_when_the_bank_stops_reading_full(tmp_path):
+    machine, _, state, request = syncing(tmp_path)
+    feed_full(machine, state, 0, 400)
+    assert request.exists()
+    feed_full(machine, state, 400, 420, volts=13.0)
+    assert not request.exists()
+
+
+def test_a_shunt_that_already_reads_full_leaves_no_sync_request(tmp_path):
+    machine, _, state, request = syncing(tmp_path)
+    feed_full(machine, state, 0, 600, shunt_soc=100.0)
+    assert not request.exists()
+
+
+def test_a_sync_waits_for_the_retry_after_the_request_is_taken(tmp_path):
+    machine, _, state, request = syncing(tmp_path, retry="1h")
+    feed_full(machine, state, 0, 400)
+    request.unlink()
+    feed_full(machine, state, 400, 3800)
+    assert not request.exists()
+    feed_full(machine, state, 3800, 4000)
+    assert request.exists()
+
+
+def test_a_sync_takes_the_place_of_a_waiting_clamp_request(tmp_path):
+    machine, _, state, request = syncing(tmp_path, clamp=True)
+    feed(machine, state, 0, 400)
+    assert json.loads(request.read_text())["reason"] == "ceiling"
+    feed_full(machine, state, 400, 800)
+    assert json.loads(request.read_text())["reason"] == "sync"
+
+
+def test_a_request_left_before_a_restart_is_replaced_not_trusted(tmp_path):
+    machine, _, state, request = syncing(tmp_path)
+    request.write_text(json.dumps({"percent": 100, "reason": "sync",
+                                   "requested_at": 1.0}))
+    feed_full(machine, state, 0, 400)
+    assert json.loads(request.read_text())["requested_at"] > 1.0

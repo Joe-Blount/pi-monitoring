@@ -517,33 +517,45 @@ It shows:
   monitored pack only. It draws no
   ceiling when the battery block names none or more than one.
 
-  With a `clamp` block under `resync`, the controller turns an over-ceiling
-  shunt into a request to lower the shunt's count. It leaves the request file
-  named by `request_file`, holding the whole percent at or under the ceiling,
-  the time, and the reason. The controller touches no device. The shunt's
-  collector reads the file on its next poll and carries the request out. The
-  shunt device's `soc_request_file` is the same path, and its
+  Two blocks under `resync` let the controller ask for a change to the
+  shunt's count. Both leave the request file named by `request_file`, holding
+  the percent, the time and the reason. The controller touches no device. The
+  shunt's collector reads the file on its next poll and carries the request
+  out. The shunt device's `soc_request_file` is the same path, and its
   `soc_record_file` is where the collector keeps what it did. The write is
   the one write the driver can make: the battery state of charge, command
-  `E6`. The driver refuses a request that does not lower the count it just
-  read, one for a percent outside 1 to 99, one more than ten minutes old, one
-  that lowers the count by more than 40 points, one made when the shunt's reading cannot be cross-checked, and any
-  request less than twenty hours after the last write. A refused request is
-  removed and the reason published. A write that never reaches the shunt is
-  tried again on later polls until the request is ten minutes old. A write
-  that was sent counts as made, even if the echo was lost. The driver keeps
-  its record before it sends, and sends nothing if the record cannot be kept.
-  A damaged record cannot vouch for the twenty hours, so requests are refused
-  until it is repaired. The controller withdraws a request when the shunt no
-  longer reads above the ceiling. The
-  controller does not leave a second request until `retry` (one hour by
-  default) has passed. Take the `clamp` block out to report only. Nothing here sets the count to 100. That stays a button in the
-  shunt's app. The shunt's own field `soc_write_at` is the time of the last
-  write, `soc_write_percent` its percent, and `soc_write_refused` the reason for
-  the last refusal, published only while it is newer than the last write. The
-  shunt's display shows one point under a written percent, as the vendor's
-  application does. `resync_clamp_requested_at` is the time of the last
-  request.
+  `E6`. The two blocks must name the same file, and one request waits at a
+  time.
+
+  A `sync` block asks for 100 once `resync_due` is set: the bank has read
+  full for the whole `hold` and the shunt reads under `shunt_soc_below`. The
+  collector refuses a sync unless the shunt reads under 100, reads at least
+  13.6 volts, can be cross-checked, and would be raised by no more than 40
+  points. A `clamp` block asks for the whole percent at or under the ceiling
+  when the shunt has read above it for the whole `hold`. The collector
+  refuses a clamp that does not lower the count it just read, one for a
+  percent outside 1 to 99, and one that lowers the count by more than 40
+  points. A sync wins when both are due.
+
+  For both kinds, the collector refuses a request that is more than ten
+  minutes old, one made when the shunt's reading cannot be cross-checked, and
+  one made less than twenty hours after the last write of the same kind. A
+  sync does not wait for a clamp, and a clamp does not wait for a sync. A
+  refused request is removed and the reason published. A write that never
+  reaches the shunt is tried again on later polls until the request is ten
+  minutes old. A write that was sent counts as made, even if the echo was
+  lost. The driver keeps its record before it sends, and sends nothing if the
+  record cannot be kept. A damaged record cannot vouch for the twenty hours,
+  so requests are refused until it is repaired. The controller withdraws a
+  request when its reason has gone, and does not leave a second request of the
+  same kind until `retry` (one hour by default) has passed. Take both blocks
+  out to report only. The shunt's own field `soc_write_at` is the time of the
+  last write, `soc_write_percent` its percent, and `soc_write_refused` the
+  reason for the last refusal, published only while it is newer than the last
+  write. The shunt's display shows one point under a written percent, as the
+  vendor's application does. `resync_clamp_requested_at` is the time of the
+  last request of either kind, and `resync_clamp_percent` its percent, which
+  is 100 for a sync.
   The check keeps nothing across a restart of the controller, so the bank
   has to read full for the whole `hold` again afterward. A node file with no
   `resync` block does no check. The check is
@@ -926,7 +938,7 @@ the point with no `load` tag:
 | `resync_full_seconds` | How long the bank has read full, in seconds. `0.0` when it does not. |
 | `resync_due` | `1.0` while the bank has read full for the hold and the shunt still reads under its limit. |
 | `resync_ceiling_pct` | The most the bank can hold, in percent, from the monitored pack's charge and the capacity of the other packs. Absent without a fresh pack and shunt reading, or when the battery block does not name exactly one monitored pack and a capacity for every pack. |
-| `resync_clamp_percent`, `resync_clamp_requested_at` | The percent in the last request to lower the shunt's count, and when it was left. Absent without a `clamp` block, or before the first request since the controller started. |
+| `resync_clamp_percent`, `resync_clamp_requested_at` | The percent in the last request to change the shunt's count, 100 for a sync, and when it was left. Absent without a `sync` or `clamp` block, or before the first request since the controller started. |
 | `resync_over_ceiling` | `1.0` while the shunt has read above the ceiling by more than the margin for the whole hold. Absent when the ceiling is absent, so read it with `resync_ceiling_pct`. |
 | `resync_due_at` | The epoch seconds at which a reset last became due, stamped once the clock is trusted, counted back to the pass the reset became due on. Absent until a reset has been due since the controller started. |
 | `guard_zone` | The low-battery guard's zone: `0` open, `1` limited, `2` closed. Absent on a node with no guard. |
