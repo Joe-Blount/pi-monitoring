@@ -19,8 +19,10 @@
 //                     came into the bank from something other than the
 //                     controller, which is the generator on a day it ran
 //   est_load_wh       load_wh on an ordinary day. On a generator day, the mean
-//                     load_wh of the ordinary days in the window, as an
-//                     estimate. NaN when there are none
+//                     load_wh of the ordinary complete days in the window, as
+//                     an estimate. Today and days with a gap in the shunt's
+//                     readings are left out of the mean. NaN when there are
+//                     none
 //   night_load_wh     bank_out_wh while the controller produced nothing
 //   night_hours       how long the controller produced nothing
 //   night_avg_w       night_load_wh over the time its readings cover
@@ -37,6 +39,14 @@
 // too. load_wh is left blank there. other_charge_wh is a floor on the
 // generator's contribution, because charge the loads took directly is not in
 // it. Only a meter on the generator's output would give the figure itself.
+//
+// A run is caught only when it exceeds the solar the loads took directly by
+// more than generator_wh, so a short run on a sunny day stays an ordinary day
+// with a load figure that is low by what the generator gave. A controller
+// outage across midnight can also make the earlier day look like a generator
+// day, because its yield is filed on the later one. A day whose
+// other_charge_wh is above zero and under generator_wh shows that figure and
+// a measured load.
 //
 // The shunt's cumulative_energy_wh counts energy in either direction, so it
 // only ever rises. Each rise between two readings is filed by the shunt's
@@ -92,6 +102,11 @@ bin = 5m
 // More than this much charge beyond the controller's production marks a day
 // the generator ran. A day's two meters differ by less than this on their own.
 generator_wh = 500.0
+
+// The mean for est_load_wh leaves out today, which is still partial, and any
+// day with less shunt coverage than this, since a day with a gap in its
+// readings has a load figure that is wrong in its own way.
+typical_coverage_pct = 90.0
 
 node = (device) => from(bucket: "raw")
     |> range(start: lead)
@@ -237,7 +252,7 @@ days = union(
                 load_wh: r.solar_wh - (r.bank_in_wh - r.bank_out_wh),
                 direct_solar_wh: if surplus < 0.0 then 0.0 - surplus else 0.0,
                 other_charge_wh: if surplus > 0.0 then surplus else 0.0,
-                generator_day: surplus > generator_wh,
+                generator_day: exists r.bank_in_wh and exists r.solar_wh and surplus > generator_wh,
                 night_avg_w: r.night_load_wh * 3600.0 / r.night_covered_s,
             }
         },
@@ -249,7 +264,12 @@ days = union(
 typical = union(
     tables: [
         days
-            |> filter(fn: (r) => not r.generator_day)
+            |> filter(
+                fn: (r) =>
+                    not r.generator_day and exists r.load_wh and exists r.shunt_coverage_pct
+                        and
+                        r.shunt_coverage_pct >= typical_coverage_pct and r.day < date.truncate(t: now(), unit: 1d),
+            )
             |> map(fn: (r) => ({_value: r.load_wh, ok: 1.0}))
             |> group(),
         array.from(rows: [{_value: 0.0, ok: 0.0}]),
