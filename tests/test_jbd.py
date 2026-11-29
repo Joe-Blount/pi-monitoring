@@ -399,14 +399,31 @@ def test_a_capacity_and_the_rating_it_was_worked_out_at_come_together(params):
         jbd.JbdDriver("bms", dict(params, address="A"), {})
 
 
-def test_a_pack_whose_rating_has_changed_publishes_no_corrected_charge():
+def test_a_pack_whose_rating_has_changed_reads_no_higher_than_its_own_percent():
     out = read_with(240, remaining=104.0, design=240.0, soc=43)
-    assert "state_of_charge_pct" not in out
+    assert out["state_of_charge_pct"] == 10.0
     assert out["bms_state_of_charge_pct"] == 43.0
     assert out["capacity_rating_changed"] == 1.0
 
 
-def test_a_count_up_from_empty_reads_low_until_the_pack_declares_full():
-    out = read_with(240, remaining=240.0, soc=75)
-    assert out["state_of_charge_pct"] == 67.0
-    assert read_with(240, remaining=320.0)["state_of_charge_pct"] == 100.0
+def test_a_pack_whose_rating_has_changed_never_reads_above_its_own_percent():
+    out = read_with(240, remaining=240.0, design=240.0, soc=20)
+    assert out["state_of_charge_pct"] == 20.0
+    assert out["capacity_rating_changed"] == 1.0
+
+
+def test_a_pack_at_the_rated_capacity_says_its_rating_is_unchanged():
+    out = read_with(240, remaining=200.0, soc=62)
+    assert out["capacity_rating_changed"] == 0.0
+
+
+def test_the_offset_comes_from_the_rating_in_the_node_file():
+    out = read_with(240, remaining=200.0, design=320.4, soc=62)
+    assert out["capacity_offset_ah"] == 80.0
+    assert out["capacity_rating_changed"] == 0.0
+
+
+def test_a_capacity_above_the_rating_reads_lower_than_the_packs_own_percent():
+    out = read_with(320, remaining=160.0, soc=50, rated=240.0, design=240.0)
+    assert out["capacity_offset_ah"] == 0.0
+    assert out["state_of_charge_pct"] == 50.0

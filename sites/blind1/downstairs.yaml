@@ -82,10 +82,10 @@ devices:
       # act late. With this set, the percent is worked out from the pack's
       # amp-hours and this figure, and the pack's own is kept as
       # bms_state_of_charge_pct. rated_ah is the rating the pack carries now.
-      # If the pack reports another rating, no corrected figure is published
-      # and capacity_rating_changed is 1, because what the pack did with its
-      # count is not known. After changing the rating in the pack, wait for
-      # its next full charge, then take both of these out.
+      # If the pack reports another rating, what it did with its count is not
+      # known, so the figure is held to no more than the pack's own percent
+      # and capacity_rating_changed is 1. After changing the rating in the
+      # pack, wait for its next full charge, then take both of these out.
       capacity_ah: 240
       rated_ah: 320
       # A total budget for the whole exchange: scanning, connecting,
