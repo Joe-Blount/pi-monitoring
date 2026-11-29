@@ -261,11 +261,11 @@ control:
       retry: 1h
 
     # A clamp lowers the count to the ceiling when the shunt reads above it
-    # for the whole hold. It is not set: the ceiling trusts the Chins' own
-    # count, and that count read 27 points low on the first full charge
-    # after weeks of drift, so a clamp lowered the shunt on a bad reference.
-    # Put a clamp block back here, with the same request_file, once the
-    # Chins' count is known to be recent.
+    # for the whole hold. It is not set here. The ceiling trusts the monitored
+    # pack's own count, and that count can read many points low until the pack
+    # next reaches full, so a clamp can lower the shunt on a bad reference.
+    # Put a clamp block back, with the same request_file, when that count is
+    # known to be recent.
     #
     # clamp:
     #   request_file: /run/monitoring/shunt-soc-request.json

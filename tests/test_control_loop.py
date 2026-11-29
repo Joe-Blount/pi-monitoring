@@ -1879,3 +1879,16 @@ def test_a_request_left_before_a_restart_is_replaced_not_trusted(tmp_path):
                                    "requested_at": 1.0}))
     feed_full(machine, state, 0, 400)
     assert json.loads(request.read_text())["requested_at"] > 1.0
+
+
+def test_a_sync_retry_is_not_shortened_by_a_clamp_request_in_between(
+        tmp_path):
+    machine, _, state, request = syncing(tmp_path, clamp=True, retry="1h")
+    feed_full(machine, state, 0, 400)
+    assert json.loads(request.read_text())["reason"] == "sync"
+    request.unlink()
+    feed(machine, state, 400, 800)
+    assert json.loads(request.read_text())["reason"] == "ceiling"
+    request.unlink()
+    feed_full(machine, state, 800, 1400)
+    assert not request.exists()

@@ -467,6 +467,10 @@ def test_a_sync_raises_the_count_to_full_and_is_recorded(tmp_path):
     ({"percent": 100, "reason": "sync", "requested_at": NOW - 700},
      "too old"),
     ({"percent": 100, "reason": "sync"}, "missing its time"),
+    ({"percent": 100.0, "reason": "sync", "requested_at": NOW - 60},
+     "names 100"),
+    ({"percent": True, "reason": "sync", "requested_at": NOW - 60},
+     "names 100"),
 ])
 def test_a_sync_that_breaks_a_rule_is_refused(tmp_path, request_body, reason):
     transport = Transport(full_bank())
@@ -526,7 +530,7 @@ def test_a_second_sync_waits_twenty_hours(tmp_path):
     assert "twenty hours" in out["soc_write_refused"]
 
 
-def test_a_lowering_write_after_a_sync_waits_for_its_own_gap(tmp_path):
+def test_a_lowering_write_does_not_wait_for_the_gap_of_a_sync(tmp_path):
     transport = Transport(full_bank())
     (tmp_path / "record.json").write_text(json.dumps({
         "last_write_at": NOW - 3600, "last_write_percent": 100,
@@ -557,3 +561,29 @@ def test_a_damaged_kind_time_cannot_vouch_for_the_twenty_hours(
     out = driver(tmp_path, transport).read()
     assert transport.written == []
     assert out["soc_write_refused"].endswith("cannot be read")
+
+
+def test_a_sync_keeps_the_gap_of_a_lowering_write_from_an_older_record(
+        tmp_path):
+    transport = Transport(full_bank())
+    (tmp_path / "record.json").write_text(json.dumps({
+        "last_write_at": NOW - 3600, "last_write_percent": 68}))
+    ask_sync(tmp_path)
+    driver(tmp_path, transport).read()
+    ask(tmp_path, 70, at=NOW + 60 - 60)
+    out = driver(tmp_path, transport, now=NOW + 60).read()
+    assert transport.written == [100]
+    assert "twenty hours" in out["soc_write_refused"]
+
+
+def test_a_lowering_write_is_refused_within_its_own_gap_after_a_sync(
+        tmp_path):
+    transport = Transport(full_bank())
+    (tmp_path / "record.json").write_text(json.dumps({
+        "last_write_at": NOW - 600, "last_write_percent": 100,
+        "last_write_kind": "sync", "last_sync_at": NOW - 600,
+        "last_lower_at": NOW - 3600}))
+    ask(tmp_path, 70)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert "twenty hours" in out["soc_write_refused"]

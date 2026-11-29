@@ -128,7 +128,7 @@ class Loop:
         self._resync_fields = {}
         # The last request to lower the shunt's count: when, on the
         # monotonic clock, and as (percent, epoch) for publishing.
-        self._clamp_mono = None
+        self._clamp_mono = {}
         self._clamp_asked = None
         self._clamp_reason = None
         self._clamp_failing = False
@@ -441,10 +441,9 @@ class Loop:
             waiting = False
         # The retry time is kept per reason: a sync is not held back by the
         # time since a clamp request.
+        last = self._clamp_mono.get(reason)
         if (waiting or not verdict.trusted
-                or (self._clamp_mono is not None
-                    and self._clamp_reason == reason
-                    and mono_now - self._clamp_mono < ask["retry"])):
+                or (last is not None and mono_now - last < ask["retry"])):
             return fields
         if reason != "sync" and not 1 <= percent <= 99:
             return fields
@@ -459,7 +458,7 @@ class Loop:
             self._clamp_failing = True
             return fields
         self._clamp_failing = False
-        self._clamp_mono = mono_now
+        self._clamp_mono[reason] = mono_now
         self._clamp_asked = (percent, now)
         self._clamp_reason = reason
         fields["resync_clamp_percent"] = float(percent)

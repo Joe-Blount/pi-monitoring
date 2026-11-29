@@ -544,7 +544,14 @@ class QinlanDriver(Driver):
     def _write_attempt(self, request, live, record, now):
         percent = request["percent"]
         kind = _kind(request)
-        attempt = dict(record, last_write_at=now, last_write_percent=percent,
+        carried = {}
+        if _last_write(record, "lower") is not None and (
+                "last_lower_at" not in record):
+            # A record from before kinds were kept holds a lowering write's
+            # time only as last_write_at, which this attempt replaces.
+            carried["last_lower_at"] = record["last_write_at"]
+        attempt = dict(record, **carried)
+        attempt.update(last_write_at=now, last_write_percent=percent,
                        last_write_was=live.get("state_of_charge_pct"),
                        last_write_confirmed=None, last_write_kind=kind)
         attempt["last_%s_at" % kind] = now
@@ -590,7 +597,8 @@ class QinlanDriver(Driver):
         kind = _kind(request)
         percent = request.get("percent")
         if kind == "sync":
-            if percent != SYNC_PCT or isinstance(percent, bool):
+            if (isinstance(percent, bool) or not isinstance(percent, int)
+                    or percent != SYNC_PCT):
                 return "a sync request names %d percent" % SYNC_PCT
         elif (isinstance(percent, bool) or not isinstance(percent, int)
                 or not MIN_WRITE_PCT <= percent <= MAX_WRITE_PCT):
