@@ -387,3 +387,9 @@ def test_a_pack_that_gave_up_its_rating_publishes_no_charge_at_all():
 def test_a_capacity_that_makes_no_sense_is_refused(capacity):
     with pytest.raises(DriverError):
         jbd.JbdDriver("bms", {"address": "A", "capacity_ah": capacity}, {})
+
+
+def test_a_count_up_from_empty_reads_low_until_the_pack_declares_full():
+    out = read_with(240, remaining=240.0, soc=75)
+    assert out["state_of_charge_pct"] == 67.0
+    assert read_with(240, remaining=320.0)["state_of_charge_pct"] == 100.0

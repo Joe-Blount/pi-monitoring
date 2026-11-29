@@ -279,7 +279,7 @@ def corrected_charge(fields, capacity_ah):
     decides what to switch off.
 
     Returns None when the amp-hours or the rating are missing, so that a
-    figure the pack gave up is never replaced by one made from guesses.
+    charge is never worked out from a number the pack did not give.
     """
     remaining = fields.get("remaining_capacity_ah")
     design = fields.get("design_capacity_ah")

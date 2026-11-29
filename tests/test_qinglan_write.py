@@ -643,6 +643,8 @@ def test_a_request_replaced_while_the_record_is_kept_sends_nothing(tmp_path):
     {"last_write_at": NOW - 60, "last_write_kind": "lower"},
     {"last_write_at": NOW - 60, "last_write_kind": "other",
      "last_other_at": NOW - 60},
+    {"last_write_kind": "sync"},
+    {"last_write_kind": "sync", "last_lower_at": NOW - 60},
 ])
 def test_a_record_that_names_a_kind_without_its_time_cannot_vouch(
         tmp_path, damage):

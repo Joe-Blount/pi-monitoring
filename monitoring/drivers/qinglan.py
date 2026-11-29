@@ -740,6 +740,7 @@ def _read_record(path):
     kind = record.get("last_write_kind")
     if kind is not None and (
             kind not in ("lower", "sync")
+            or record.get("last_%s_at" % kind) is None
             or record.get("last_%s_at" % kind) != record.get("last_write_at")):
         # A record that names a kind must hold that kind's time, equal to
         # the last write's. Anything else cannot vouch for the twenty hours.
