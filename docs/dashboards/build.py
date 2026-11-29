@@ -899,6 +899,37 @@ from(bucket: "raw")
 %s""" % body
 
 
+CHINS_SWITCHES = """\
+// The pack's charge and discharge switches and its alarms over time. A switch
+// shows 1 when it was closed for the whole window and 0 when it was open at
+// any time in it. "protection raised" shows 1 when the pack had any alarm set
+// at any time in the window. A window with no reading is left out. A pack
+// that trips its overvoltage protection shows the charge switch open until
+// its cells relax, and the bank's other packs carry the load meanwhile.
+
+base = from(bucket: "raw")
+    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+    |> filter(fn: (r) => r._measurement == "blind1" and r.node == "downstairs" and r.device == "bms")
+
+closed = base
+    |> filter(fn: (r) => r._field == "charge_mosfet_on" or r._field == "discharge_mosfet_on")
+    |> aggregateWindow(every: v.windowPeriod, fn: min, createEmpty: false)
+    |> map(
+        fn: (r) =>
+            ({r with _field: if r._field == "charge_mosfet_on" then "charge switch closed" else "discharge switch closed"}),
+    )
+
+raised = base
+    |> filter(fn: (r) => r._field == "protection_flags")
+    |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)
+    |> map(fn: (r) => ({r with _field: "protection raised", _value: if r._value > 0.0 then 1.0 else 0.0}))
+
+union(tables: [closed, raised])
+    |> group(columns: ["_field"])
+    |> sort(columns: ["_time"])
+"""
+
+
 def chins_graph(pattern, scale=None):
     convert = ("" if scale is None else
                "    |> map(fn: (r) => ({r with _value: r._value * %s}))\n" % scale)
@@ -1060,6 +1091,9 @@ def build_chins():
         (0, 11, 6, 3, xy("Remaining capacity", chins_graph("^remaining_capacity_ah$"),
                          "Ah")),
         (6, 11, 6, 3, xy("Temperature", chins_graph("^temp_[0-9]+$"), "F")),
+        (0, 14, 6, 3, xy("Switches and protection", CHINS_SWITCHES, "")),
+        (6, 14, 6, 3, xy("Current by pack (positive is charging)", PACK_CURRENT,
+                         "A")),
     ]
     return dashboard(
         "blind1-chins", "Blind1 Chins",

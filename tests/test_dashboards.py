@@ -99,13 +99,16 @@ def test_the_health_dashboard_reads_only_fields_the_host_device_publishes():
     assert graphed <= published
 
 
-def _assert_reads_only(path, published):
-    """Every field a dashboard names is one its device publishes."""
+def _assert_reads_only(path, published, extra=None):
+    """Every field a dashboard names is one its device publishes. `extra`
+    gives a cell that also reads another device the fields that device
+    publishes."""
     import re
     for chart in _charts(path):
         text = chart["queries"][0]["query"]
         named = set(re.findall(r'r\._field == "([a-z0-9_]+)"', text))
-        assert named <= published, (chart["name"], named - published)
+        allowed = published | (extra or {}).get(chart["name"], set())
+        assert named <= allowed, (chart["name"], named - allowed)
         for pattern in re.findall(r"r\._field =~ /([^/]+)/", text) + re.findall(
                 r"fields: /([^/]+)/", text):
             alternation = re.fullmatch(r"\^\(([a-z0-9_|\[\]+-]+)\)\$", pattern)
@@ -121,7 +124,9 @@ def _assert_reads_only(path, published):
 def test_the_chins_dashboard_reads_only_fields_the_pack_publishes():
     """A renamed pack field would otherwise blank a cell with no error."""
     from tests.test_node_files import known_driver_fields
-    _assert_reads_only(CHINS, set(known_driver_fields()["jbd"]))
+    fields = known_driver_fields()
+    _assert_reads_only(CHINS, set(fields["jbd"]), extra={
+        "Current by pack (positive is charging)": set(fields["qinglan"])})
 
 
 def test_the_victron_dashboard_reads_only_fields_the_controller_publishes():
@@ -314,3 +319,19 @@ def test_a_generator_day_leaves_its_measured_load_blank():
     assert "generator_wh = 500.0" in text
     assert 'drop(columns: ["load_wh"])' in text
     assert "est_load_wh" in text
+
+
+def test_the_chins_dashboard_shows_the_switches_and_who_carries_the_current():
+    names = [chart["name"] for chart in _charts(CHINS)]
+    assert "Switches and protection" in names
+    assert "Current by pack (positive is charging)" in names
+
+
+def test_the_switch_cell_shows_an_open_switch_and_any_alarm_in_a_window():
+    chart = [c for c in _charts(CHINS) if c["name"] == "Switches and protection"][0]
+    text = chart["queries"][0]["query"]
+    closed, raised = text.split("raised = ")
+    assert "fn: min" in closed and "fn: max" not in closed
+    assert "fn: max" in raised and "fn: min" not in raised
+    assert '"protection raised"' in text
+    assert 'sort(columns: ["_time"])' in text
