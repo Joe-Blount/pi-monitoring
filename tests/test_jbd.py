@@ -444,3 +444,22 @@ def test_a_capacity_above_the_rating_reads_lower_than_the_packs_own_percent():
     out = read_with(320, remaining=160.0, soc=50, rated=240.0, design=240.0)
     assert out["capacity_offset_ah"] == 0.0
     assert out["state_of_charge_pct"] == 50.0
+
+
+@pytest.mark.parametrize("rating", [240.0, 280.0, 400.0, 600.0])
+@pytest.mark.parametrize("interpretation", [
+    "kept at full", "rescaled at full", "restarted at full"])
+def test_a_changed_rating_never_makes_the_figure_exceed_the_true_charge(
+        rating, interpretation):
+    for discharged in range(0, 241, 6):
+        true_pct = 100.0 * (240.0 - discharged) / 240.0
+        if interpretation == "kept at full":
+            remaining = 320.0 - discharged
+        elif interpretation == "rescaled at full":
+            remaining = (320.0 - discharged) * rating / 320.0
+        else:
+            remaining = rating - discharged
+        out = read_with(240, remaining=max(0.0, remaining), design=rating,
+                        soc=50)
+        assert out["state_of_charge_pct"] <= true_pct + 0.5, (
+            rating, interpretation, discharged)

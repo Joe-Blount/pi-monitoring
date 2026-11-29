@@ -410,12 +410,18 @@ def test_a_spread_that_is_missing_or_not_a_number_is_never_full(spread):
     assert out["resync_readings_fresh"] == 0.0
 
 
-def test_a_stale_spread_is_never_full():
-    detector = resync.Resync(SPREAD_SPEC)
+def test_a_stale_spread_alone_is_never_full():
+    spec = dict(SPREAD_SPEC, cell_spread={"device": "cells",
+                                          "field": "cell_spread_volts"})
+    detector = resync.Resync(spec)
     for mono in range(0, 900, 10):
-        detector.observe(float(mono), 1.0e9 + mono,
-                         with_spread(0.01, age=500.0))
-    assert detector.fields(890.0)["resync_due"] == 0.0
+        values = readings()
+        values["cells"] = {"fields": {"cell_spread_volts": 0.01},
+                           "age_seconds": 500.0}
+        detector.observe(float(mono), 1.0e9 + mono, values)
+    out = detector.fields(890.0)
+    assert out["resync_due"] == 0.0
+    assert out["resync_readings_fresh"] == 0.0
 
 
 def test_a_spread_that_leaves_its_limit_starts_the_hold_again():
@@ -424,3 +430,20 @@ def test_a_spread_that_leaves_its_limit_starts_the_hold_again():
         detector.observe(float(mono), 1.0e9 + mono, with_spread(0.02))
     detector.observe(250.0, 1.0e9 + 250, with_spread(0.05))
     assert detector.fields(250.0)["resync_full_seconds"] == 0.0
+
+
+def test_the_hold_runs_in_full_again_after_the_spread_returns_within_limit():
+    detector = resync.Resync(SPREAD_SPEC)
+    for mono in range(0, 250, 10):
+        detector.observe(float(mono), 1.0e9 + mono, with_spread(0.02))
+    detector.observe(250.0, 1.0e9 + 250, with_spread(0.05))
+    for mono in range(260, 580, 10):
+        detector.observe(float(mono), 1.0e9 + mono, with_spread(0.02))
+    assert detector.fields(570.0)["resync_due"] == 1.0
+    detector = resync.Resync(SPREAD_SPEC)
+    for mono in range(0, 250, 10):
+        detector.observe(float(mono), 1.0e9 + mono, with_spread(0.02))
+    detector.observe(250.0, 1.0e9 + 250, with_spread(0.05))
+    for mono in range(260, 550, 10):
+        detector.observe(float(mono), 1.0e9 + mono, with_spread(0.02))
+    assert detector.fields(540.0)["resync_due"] == 0.0

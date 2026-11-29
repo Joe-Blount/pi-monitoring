@@ -1056,7 +1056,9 @@ def load_resync(node):
     volts are above `volts_above`, the current is within `amps_within` of
     zero either way, the pack is at least `pack_soc_at_least`, and the shunt
     reads below `shunt_soc_below`. The first three are held for `hold`, all
-    on readings no older than `stale_after`.
+    on readings no older than `stale_after`. A fifth source, `cell_spread`,
+    named together with `spread_below`, also holds the pack's cell voltage
+    spread to at most that many volts for the same hold.
 
     The battery block's packs also give a ceiling: the bank cannot hold more
     than the monitored pack's own charge plus every other pack full. With a
