@@ -568,7 +568,8 @@ class QinlanDriver(Driver):
             self._keep(dict(record))
             return record
         try:
-            attempt["last_write_confirmed"] = bool(self._write(percent))
+            attempt["last_write_confirmed"] = bool(self._write(
+                percent, lambda: _read_json(self.request_file) == request))
         except DriverError as exc:
             # Raised only when the frame was never sent, so the attempt is
             # taken back and the request stays for a later poll.
@@ -651,12 +652,12 @@ class QinlanDriver(Driver):
                 return "the count was written less than twenty hours ago"
         return None
 
-    def _write(self, percent):
+    def _write(self, percent, authorize=None):
         transport = self.transport or _BleakTransport(
             self.address, self.device_address, self.timeout, self.settle,
             self.params.get("client_factory"))
         try:
-            return transport.write(percent)
+            return transport.write(percent, authorize)
         finally:
             if transport is not self.transport:
                 transport.close()
@@ -738,6 +739,12 @@ def _read_record(path):
             for key in ("last_write_at", "last_lower_at", "last_sync_at")):
         return {}, True
     kind = record.get("last_write_kind")
+    if ("last_write_kind" in record and kind is None) or (
+            "last_write_kind" not in record
+            and record.get("last_write_percent") == SYNC_PCT):
+        # A kind that is null, or a full write with no kind, was not written
+        # by this driver: lowering writes never carried 100.
+        return {}, True
     if kind is not None and (
             kind not in ("lower", "sync")
             or record.get("last_%s_at" % kind) is None
@@ -811,14 +818,16 @@ class _BleakTransport:
             self.address, self.timeout,
             lambda: asyncio.run(self._guarded(commands)))
 
-    def write(self, percent):
+    def write(self, percent, authorize=None):
         """Set the shunt's count to `percent` and say whether the device
         echoed the frame.
 
         The frame is built here, from a percent, so nothing but a state of
         charge write can reach the wire. A DriverError means the frame was
         never sent. Once it has been sent this returns, True for an echo and
-        False for none, whatever goes wrong afterwards.
+        False for none, whatever goes wrong afterwards. `authorize`, when
+        given, is asked once more after the link is up and before the frame
+        goes out, and a false answer means nothing is sent.
         """
         import asyncio
         frame = soc_write_frame(self.device_address, percent)
@@ -826,23 +835,23 @@ class _BleakTransport:
         try:
             return run_abandonable(
                 self.address, self.timeout,
-                lambda: asyncio.run(self._write_guarded(frame)))
+                lambda: asyncio.run(self._write_guarded(frame, authorize)))
         except DriverError:
             if self._sent:
                 return False
             raise
 
-    async def _write_guarded(self, frame):
+    async def _write_guarded(self, frame, authorize=None):
         import asyncio
         try:
-            return await asyncio.wait_for(self._write_frame(frame),
+            return await asyncio.wait_for(self._write_frame(frame, authorize),
                                           timeout=self.timeout)
         except asyncio.TimeoutError:
             raise DriverError(
                 "%s did not finish within %g seconds, so the write was "
                 "given up" % (self.address, self.timeout))
 
-    async def _write_frame(self, frame):
+    async def _write_frame(self, frame, authorize=None):
         import asyncio
         buffer = bytearray()
         arrived = asyncio.Event()
@@ -855,6 +864,10 @@ class _BleakTransport:
         try:
             async with connected(self._client()) as client:
                 await client.start_notify(IO_UUID, on_notify)
+                if authorize is not None and not authorize():
+                    raise DriverError(
+                        "the request was withdrawn while the link came up, "
+                        "so nothing was sent")
                 # From here the frame may reach the device, whatever happens
                 # to the call, so a failure is no longer a failure to send.
                 self._sent = True

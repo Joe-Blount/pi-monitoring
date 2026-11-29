@@ -113,8 +113,8 @@ union(tables: [from_bank, from_solar, to_bank])
 """
 
 SOC = """\
-// The Chins pack's own state of charge, which the shedding ladder follows,
-// and the shunt's. The shunt counts amp-hours for the whole bank and drifts
+// The Chins pack's state of charge, as the controller reads it and the
+// shedding ladder follows it, and the shunt's. The shunt counts amp-hours for the whole bank and drifts
 // from the packs between full charges.
 
 from(bucket: "raw")

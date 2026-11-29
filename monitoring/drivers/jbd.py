@@ -262,7 +262,7 @@ def parse(messages):
     return out
 
 
-def corrected_charge(fields, capacity_ah):
+def corrected_charge(fields, capacity_ah, rated_ah):
     """The pack's state of charge from its amp-hours and a capacity worked out
     from use, replacing the pack's own percent.
 
@@ -274,18 +274,26 @@ def corrected_charge(fields, capacity_ah):
     the real capacity is taken off, and the rest is a fraction of the real
     capacity.
 
+    `rated_ah` is the rating the pack carried when the capacity was worked
+    out. If the pack now reports another rating, it has been reconfigured, and
+    what it did with its count is not known, so nothing is worked out until the
+    node file is brought up to date.
+
     Counting up from a low cutoff has no such offset, so this reads low until
     the next full charge. That is the safe direction for a charge figure that
     decides what to switch off.
 
-    Returns None when the amp-hours or the rating are missing, so that a
-    charge is never worked out from a number the pack did not give.
+    Returns (None, None) when the amp-hours or the rating are missing or the
+    rating has changed, so that a charge is never worked out from a number
+    the pack did not give or from one it has since changed.
     """
     remaining = fields.get("remaining_capacity_ah")
     design = fields.get("design_capacity_ah")
     if remaining is None or design is None:
         return None, None
-    offset = max(0.0, design - capacity_ah)
+    if abs(design - rated_ah) > 0.5:
+        return None, None
+    offset = max(0.0, rated_ah - capacity_ah)
     held = min(capacity_ah, max(0.0, remaining - offset))
     return round(100.0 * held / capacity_ah), offset
 
@@ -317,19 +325,25 @@ class JbdDriver(Driver):
                                "device %r settle" % name)
         self.transport = self.params.get("transport")
         # What the cells really hold, in amp-hours, when it is less than the
-        # pack's rating. With it set, state_of_charge_pct is worked out from
-        # the pack's amp-hours and this, and the pack's own percent is kept as
+        # pack's rating, and the rating the pack carried when that was worked
+        # out. With both set, state_of_charge_pct is worked out from the
+        # pack's amp-hours and these, and the pack's own percent is kept as
         # bms_state_of_charge_pct. Unset, the pack's percent is published
         # as it is.
         self.capacity_ah = self.params.get("capacity_ah")
-        if self.capacity_ah is not None:
-            if (isinstance(self.capacity_ah, bool)
-                    or not isinstance(self.capacity_ah, (int, float))
-                    or not 1.0 <= self.capacity_ah <= 2000.0):
-                raise DriverError(
-                    "device %r capacity_ah must be a number of amp-hours "
-                    "from 1 to 2000, found %r" % (name, self.capacity_ah))
+        self.rated_ah = self.params.get("rated_ah")
+        if self.capacity_ah is not None or self.rated_ah is not None:
+            for key in ("capacity_ah", "rated_ah"):
+                value = self.params.get(key)
+                if (isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not 1.0 <= value <= 2000.0):
+                    raise DriverError(
+                        "device %r %s must be a number of amp-hours from 1 "
+                        "to 2000, and capacity_ah needs rated_ah with it, "
+                        "found %r" % (name, key, value))
             self.capacity_ah = float(self.capacity_ah)
+            self.rated_ah = float(self.rated_ah)
 
     def _exchange(self, registers):
         transport = self.transport or _BleakTransport(
@@ -346,10 +360,13 @@ class JbdDriver(Driver):
             return out
         if "state_of_charge_pct" in out:
             out["bms_state_of_charge_pct"] = out.pop("state_of_charge_pct")
-        percent, offset = corrected_charge(out, self.capacity_ah)
+        percent, offset = corrected_charge(out, self.capacity_ah, self.rated_ah)
         if percent is not None:
             out["state_of_charge_pct"] = float(percent)
             out["capacity_offset_ah"] = round(offset, 2)
+        elif "design_capacity_ah" in out and abs(
+                out["design_capacity_ah"] - self.rated_ah) > 0.5:
+            out["capacity_rating_changed"] = 1.0
         return out
 
     def check(self):

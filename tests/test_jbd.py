@@ -332,10 +332,11 @@ def test_the_balancing_bitfield_is_published():
 
 # --- a capacity worked out from use ------------------------------------------
 
-def read_with(capacity, remaining, design=320.0, soc=100, **params):
+def read_with(capacity, remaining, design=320.0, soc=100, rated=320.0,
+              **params):
     frames = [fx.basic_frame(remaining=remaining, design=design, soc=soc),
               fx.cells_frame(fx.REAL_CELL_MILLIVOLTS), fx.hardware_frame()]
-    drv, _ = driver(frames, capacity_ah=capacity, **params)
+    drv, _ = driver(frames, capacity_ah=capacity, rated_ah=rated, **params)
     return drv.read()
 
 
@@ -369,7 +370,7 @@ def test_the_figure_never_passes_one_hundred():
     assert read_with(240, remaining=330.0)["state_of_charge_pct"] == 100.0
 
 
-def test_a_capacity_at_or_above_the_rating_takes_nothing_off():
+def test_a_capacity_equal_to_the_rating_takes_nothing_off():
     out = read_with(320, remaining=160.0, soc=50)
     assert out["state_of_charge_pct"] == 50.0
     assert out["capacity_offset_ah"] == 0.0
@@ -377,7 +378,8 @@ def test_a_capacity_at_or_above_the_rating_takes_nothing_off():
 
 def test_a_pack_that_gave_up_its_rating_publishes_no_charge_at_all():
     drv, _ = driver([fx.basic_frame(design=0.0), fx.cells_frame(
-        fx.REAL_CELL_MILLIVOLTS), fx.hardware_frame()], capacity_ah=240)
+        fx.REAL_CELL_MILLIVOLTS), fx.hardware_frame()], capacity_ah=240,
+        rated_ah=320)
     out = drv.read()
     assert "state_of_charge_pct" not in out
     assert out["bms_state_of_charge_pct"] == 53.0
@@ -386,7 +388,22 @@ def test_a_pack_that_gave_up_its_rating_publishes_no_charge_at_all():
 @pytest.mark.parametrize("capacity", [0, -5, 0.5, 5000, True, "240", [240]])
 def test_a_capacity_that_makes_no_sense_is_refused(capacity):
     with pytest.raises(DriverError):
-        jbd.JbdDriver("bms", {"address": "A", "capacity_ah": capacity}, {})
+        jbd.JbdDriver("bms", {"address": "A", "capacity_ah": capacity,
+                              "rated_ah": 320}, {})
+
+
+@pytest.mark.parametrize("params", [{"capacity_ah": 240},
+                                    {"rated_ah": 320}])
+def test_a_capacity_and_the_rating_it_was_worked_out_at_come_together(params):
+    with pytest.raises(DriverError):
+        jbd.JbdDriver("bms", dict(params, address="A"), {})
+
+
+def test_a_pack_whose_rating_has_changed_publishes_no_corrected_charge():
+    out = read_with(240, remaining=104.0, design=240.0, soc=43)
+    assert "state_of_charge_pct" not in out
+    assert out["bms_state_of_charge_pct"] == 43.0
+    assert out["capacity_rating_changed"] == 1.0
 
 
 def test_a_count_up_from_empty_reads_low_until_the_pack_declares_full():

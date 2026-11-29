@@ -30,7 +30,9 @@ class Transport(fx.FakeTransport):
         self.echoed = echoed
         self.fail = fail
 
-    def write(self, percent):
+    def write(self, percent, authorize=None):
+        if authorize is not None and not authorize():
+            raise DriverError("withdrawn")
         self.written.append(percent)
         if self.fail:
             raise DriverError("link lost")
@@ -647,6 +649,60 @@ def test_a_request_replaced_while_the_record_is_kept_sends_nothing(tmp_path):
     {"last_write_kind": "sync", "last_lower_at": NOW - 60},
 ])
 def test_a_record_that_names_a_kind_without_its_time_cannot_vouch(
+        tmp_path, damage):
+    transport = Transport(full_bank())
+    (tmp_path / "record.json").write_text(json.dumps(damage))
+    ask_sync(tmp_path)
+    out = driver(tmp_path, transport).read()
+    assert transport.written == []
+    assert out["soc_write_refused"].endswith("cannot be read")
+
+
+def test_the_real_transport_sends_nothing_when_authorization_is_withdrawn():
+    client = echoing()
+    with pytest.raises(DriverError, match="withdrawn"):
+        transport_using(client).write(100, authorize=lambda: False)
+    assert client.writes == []
+
+
+def test_the_real_transport_asks_for_authorization_after_the_link_is_up():
+    order = []
+
+    class Watching(fx.FakeClient):
+        async def start_notify(self, uuid, callback):
+            order.append("link up")
+            return await super().start_notify(uuid, callback)
+
+    client = Watching("C8:47:80:52:16:A9", 1.0, replies=echoing(70).replies)
+
+    def authorize():
+        order.append("asked")
+        return True
+    transport_using(client).write(70, authorize=authorize)
+    assert order == ["link up", "asked"]
+
+
+def test_a_request_withdrawn_while_the_link_comes_up_is_taken_back(tmp_path):
+    transport = Transport(full_bank())
+    ask_sync(tmp_path)
+    drv = driver(tmp_path, transport)
+    original = transport.write
+
+    def withdraw_then_write(percent, authorize=None):
+        (tmp_path / "request.json").unlink()
+        return original(percent, authorize)
+    transport.write = withdraw_then_write
+    drv.read()
+    assert transport.written == []
+    assert "last_write_at" not in record(tmp_path)
+
+
+@pytest.mark.parametrize("damage", [
+    {"last_write_at": NOW - 60, "last_write_percent": 100},
+    {"last_write_at": NOW - 60, "last_write_percent": 68,
+     "last_write_kind": None},
+])
+def test_a_full_write_with_no_kind_and_a_null_kind_cannot_vouch(
         tmp_path, damage):
     transport = Transport(full_bank())
     (tmp_path / "record.json").write_text(json.dumps(damage))

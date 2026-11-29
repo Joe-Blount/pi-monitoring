@@ -2,7 +2,7 @@
 
 The shunt counts amp-hours and drifts. A bank that is full says so in three
 places at once: the shunt reads a high voltage, its current has fallen to
-nothing or a small tail, and the pack's own BMS reports 100%. When all three
+nothing or a small tail, and the monitored pack's charge reads 100%. When all three
 hold together, and hold for a while, the shunt's count is the figure that is
 wrong if it reads lower.
 
