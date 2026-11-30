@@ -393,7 +393,7 @@ relay, is read after every switched load
 has been off for ten minutes with no charge. The latest figures are kept on
 the card, republished every pass, and shown on the blind's energy dashboard.
 
-**Dashboards.** Six dashboards are built from
+**Dashboards.** Seven dashboards are built from
 [docs/dashboards/build.py](docs/dashboards/build.py) and kept as files. The
 ones made by hand in InfluxDB Cloud are kept in
 [docs/dashboards/cloud](docs/dashboards/cloud) as Cloud exports them.
