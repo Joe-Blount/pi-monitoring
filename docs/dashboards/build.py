@@ -1926,7 +1926,7 @@ def generator_runs_table():
 def build_generator():
     cells = [
         (0, 0, 2, 2, single("Generator, now", GENERATOR_NOW, " W")),
-        (2, 0, 2, 2, single("Bank volts", GENERATOR_BUS_NOW, " V", 2)),
+        (2, 0, 2, 2, single("Bank volts, now", GENERATOR_BUS_NOW, " V", 2)),
         (4, 0, 2, 2, single("Ran in range", GENERATOR_HOURS, " h", 1)),
         (6, 0, 2, 2, single("Energy in range, at least", GENERATOR_KWH, " kWh", 1)),
         (8, 0, 2, 2, single("Last ran", GENERATOR_LAST_RAN, "")),
