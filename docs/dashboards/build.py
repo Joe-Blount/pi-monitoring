@@ -49,6 +49,9 @@ SUPPLY = """\
 // averaged over a common window of at least five minutes. A window missing
 // either device is left out, and the lines are drawn straight across it.
 // Heater draw crosses the shunt as charge and shows as surplus to the bank.
+// Charge into the bank beyond what the controller made is drawn as
+// "generator, charge beyond solar". It is a floor: the generator's power to
+// the loads directly is in no meter, and it also holds any other charger.
 
 w = if int(v: v.windowPeriod) < int(v: 5m) then 5m else v.windowPeriod
 
@@ -105,9 +108,22 @@ from_solar = both
     )
 
 to_bank = both
-    |> map(fn: (r) => ({_time: r._time, _field: "surplus to bank", _value: r.into}))
+    |> map(
+        fn: (r) =>
+            ({_time: r._time, _field: "surplus to bank",
+                _value: if r.into < r.battery_watts then r.into else r.battery_watts,
+            }),
+    )
 
-union(tables: [from_bank, from_solar, to_bank])
+from_generator = both
+    |> map(
+        fn: (r) =>
+            ({_time: r._time, _field: "generator, charge beyond solar",
+                _value: if r.into > r.battery_watts then r.into - r.battery_watts else 0.0,
+            }),
+    )
+
+union(tables: [from_bank, from_solar, to_bank, from_generator])
     |> group(columns: ["_field"])
     |> sort(columns: ["_time"])
 """
