@@ -1545,13 +1545,23 @@ TOP_BALANCE_CELL_V = 3.45
 TOP_BALANCE_SPREAD_V = 0.03
 
 
-def generator_charge(start, stop, window):
+def generator_charge(start, stop, window, cells=False):
     """Flux that works out the generator's charge, as the table `charge`.
 
     `charge` has one row per window of `window` (a Flux duration, as text),
     with _time, watts, amps, volts, solar and running. A window missing the
-    shunt or the controller is left out.
+    shunt or the controller is left out. With `cells`, each row also has the
+    Chins pack's highest cell and spread over the window, and `has_cells`
+    says whether the pack answered in it.
     """
+    pack = """\
+cells = node(device: "bms")
+    |> filter(fn: (r) => r._field == "cell_max_volts" or r._field == "cell_spread_volts")
+    |> group(columns: ["_field"])
+    |> keep(columns: ["_time", "_field", "_value"])
+    |> aggregateWindow(every: %(window)s, fn: mean, createEmpty: false)
+
+""" % {"window": window} if cells else ""
     return """\
 node = (device) =>
     from(bucket: "raw")
@@ -1584,7 +1594,7 @@ solar = node(device: "mppt")
     |> keep(columns: ["_time", "_field", "_value"])
     |> aggregateWindow(every: %(window)s, fn: mean, createEmpty: false)
 
-charge = union(tables: [into, volts, solar])
+%(pack)scharge = union(tables: [into, volts, solar%(more)s])
     |> group()
     |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
     |> filter(fn: (r) => exists r.into and exists r.volts and exists r.battery_watts)
@@ -1594,13 +1604,18 @@ charge = union(tables: [into, volts, solar])
             watts = if beyond > 0.0 then beyond else 0.0
 
             return {_time: r._time, watts: watts, amps: watts / r.volts, volts: r.volts, solar: r.battery_watts,
-                running: watts >= %(running)s or (r.battery_watts < %(dark)s and r.volts >= %(hold)s),
+                running: watts >= %(running)s or (r.battery_watts < %(dark)s and r.volts >= %(hold)s),%(cell_columns)s
             }
         },
     )
 """ % {"start": start, "stop": stop, "window": window,
        "running": GENERATOR_RUNNING_W, "dark": GENERATOR_DARK_W,
-       "hold": GENERATOR_HOLD_V}
+       "hold": GENERATOR_HOLD_V, "pack": pack,
+       "more": ", cells" if cells else "",
+       "cell_columns": """
+                has_cells: exists r.cell_max_volts and exists r.cell_spread_volts,
+                cell_max: if exists r.cell_max_volts then r.cell_max_volts else 0.0,
+                spread: if exists r.cell_spread_volts then r.cell_spread_volts else 0.0,""" if cells else ""}
 
 
 def generator_graph(columns):
@@ -1630,8 +1645,9 @@ GENERATOR_WATTS = generator_graph([("generator, charge beyond solar", "watts"),
 GENERATOR_AMPS = generator_graph([("generator, charge beyond solar", "amps")])
 
 GENERATOR_VOLTS = """\
-// The bank at the shunt and the Chins at its own terminals. The generator
-// stopping shows as the step down.
+// The bank at the shunt, the Chins at its own terminals and the charge
+// controller at its battery terminals. The generator stopping shows as the
+// step down.
 
 from(bucket: "raw")
     |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
@@ -1639,11 +1655,11 @@ from(bucket: "raw")
         fn: (r) =>
             r._measurement == "blind1" and r.node == "downstairs"
                 and
-                (r.device == "shunt" and r._field == "shunt_volts" or r.device == "bms" and r._field == "pack_volts"),
+                (r.device == "shunt" and r._field == "shunt_volts" or r.device == "bms" and r._field == "pack_volts" or r.device == "mppt" and r._field == "battery_volts"),
     )
     |> group(columns: ["device"])
     |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)
-    |> map(fn: (r) => ({_time: r._time, _value: r._value, _field: if r.device == "shunt" then "bank (shunt)" else "Chins"}))
+    |> map(fn: (r) => ({_time: r._time, _value: r._value, _field: if r.device == "shunt" then "bank (shunt)" else if r.device == "bms" then "Chins" else "Victron"}))
     |> group(columns: ["_field"])
 """
 
@@ -1786,15 +1802,23 @@ GENERATOR_RUNS = """\
 // controller under %(d)d W and the bank at %(h).1f V or more, which is a
 // charger holding a full bank. Hours counts whole windows. kWh is a floor, as
 // the charge is.
+//
+// Each window is also placed by the Chins pack's cells: charging while its
+// highest cell is under %(c).2f V, balancing at the top while the highest cell
+// is %(c).2f V or more and the cells are over %(mv).0f mV apart, and after the
+// balance once they are within %(mv).0f mV. A window the pack did not answer
+// in is in none of the three, so they can add to less than the hours.
 
 import "array"
 
 """ % {"w": GENERATOR_RUNNING_W, "gap": GENERATOR_RUN_GAP_MIN,
-       "d": GENERATOR_DARK_W, "h": GENERATOR_HOLD_V} + generator_charge(
-    "v.timeRangeStart", "v.timeRangeStop", "5m") + """
+       "d": GENERATOR_DARK_W, "h": GENERATOR_HOLD_V,
+       "c": TOP_BALANCE_CELL_V, "mv": TOP_BALANCE_SPREAD_V * 1000.0
+       } + generator_charge(
+    "v.timeRangeStart", "v.timeRangeStop", "5m", cells=True) + """
 // A row before all others, so that the first window of the first run sees a
 // long gap before it. The step that measures the gaps drops this row.
-lead = array.from(rows: [{_time: time(v: 0), watts: 0.0, amps: 0.0, volts: 0.0, solar: 0.0, running: true}])
+lead = array.from(rows: [{_time: time(v: 0), watts: 0.0, amps: 0.0, volts: 0.0, solar: 0.0, running: true, has_cells: false, cell_max: 0.0, spread: 0.0}])
 
 union(tables: [lead, charge |> filter(fn: (r) => r.running) |> group()])
     |> group()
@@ -1809,19 +1833,26 @@ union(tables: [lead, charge |> filter(fn: (r) => r.running) |> group()])
                 begin: if r._time < accumulator.begin then r._time else accumulator.begin,
                 end: if r._time > accumulator.end then r._time else accumulator.end,
                 windows: accumulator.windows + 1.0,
+                charging: accumulator.charging + (if r.has_cells and r.cell_max < %(top)s then 1.0 else 0.0),
+                balancing: accumulator.balancing + (if r.has_cells and r.cell_max >= %(top)s and r.spread > %(spread)s then 1.0 else 0.0),
+                after: accumulator.after + (if r.has_cells and r.cell_max >= %(top)s and r.spread <= %(spread)s then 1.0 else 0.0),
                 kwh: accumulator.kwh + r.watts * 5.0 / 60.0 / 1000.0,
                 peak_amps: if r.amps > accumulator.peak_amps then r.amps else accumulator.peak_amps,
                 peak_volts: if r.volts > accumulator.peak_volts then r.volts else accumulator.peak_volts,
             }),
-        identity: {begin: 2200-01-01T00:00:00Z, end: 1970-01-01T00:00:00Z, windows: 0.0, kwh: 0.0, peak_amps: 0.0, peak_volts: 0.0},
+        identity: {begin: 2200-01-01T00:00:00Z, end: 1970-01-01T00:00:00Z, windows: 0.0, charging: 0.0, balancing: 0.0, after: 0.0, kwh: 0.0, peak_amps: 0.0, peak_volts: 0.0},
     )
-    |> map(fn: (r) => ({started: r.begin, stopped: r.end, hours: r.windows * 5.0 / 60.0, kwh: r.kwh, peak_amps: r.peak_amps, peak_volts: r.peak_volts}))
+    |> map(fn: (r) => ({started: r.begin, stopped: r.end, hours: r.windows * 5.0 / 60.0, charging_hours: r.charging * 5.0 / 60.0, balancing_hours: r.balancing * 5.0 / 60.0, after_hours: r.after * 5.0 / 60.0, kwh: r.kwh, peak_amps: r.peak_amps, peak_volts: r.peak_volts}))
     |> group()
     |> sort(columns: ["started"], desc: true)
-""" % {"gap": GENERATOR_RUN_GAP_MIN}
+""" % {"gap": GENERATOR_RUN_GAP_MIN, "top": TOP_BALANCE_CELL_V,
+       "spread": TOP_BALANCE_SPREAD_V}
 
 GENERATOR_RUNS_COLUMNS = [
     ("started", "started"), ("stopped", "last window"), ("hours", "hours"),
+    ("charging_hours", "charging, cells under top h"),
+    ("balancing_hours", "top balancing h"),
+    ("after_hours", "after balance h"),
     ("kwh", "kWh, at least"), ("peak_amps", "peak A"),
     ("peak_volts", "peak bank V"),
 ]
@@ -1898,7 +1929,12 @@ controller makes under %(d)d W and the bank is at %(h).1f V or more. The \
 bank voltage is the clearest sign of the generator stopping, as it steps \
 down when the charge ends.
 
-A run is joined when under %(gap)d minutes separate its windows.
+A run is joined when under %(gap)d minutes separate its windows. The \
+table splits each run by the Chins pack's cells: charging while its highest \
+cell is under %(c).2f V, balancing at the top while the highest cell is \
+%(c).2f V or more and the cells are over %(mv).0f mV apart, and after the \
+balance once they are within %(mv).0f mV. A window the pack did not answer \
+in is in none of the three.
 
 **Top balance** means the highest cell at %(c).2f V or more with every cell \
 within %(mv).0f mV of the others. The Chins pack's own full-charge figure is \

@@ -375,3 +375,19 @@ def test_the_balance_figure_needs_a_high_cell_and_a_small_spread():
     text = chart["queries"][0]["query"]
     assert "r.cell_max_volts >= 3.45 and r.cell_spread_volts <= 0.03" in text
     assert "not in the stored year" in text
+
+
+def test_a_runs_hours_split_by_where_the_cells_are():
+    chart = [c for c in _charts(GENERATOR) if c["name"] == "Runs"][0]
+    text = chart["queries"][0]["query"]
+    assert "r.cell_max < 3.45" in text
+    assert "r.cell_max >= 3.45 and r.spread > 0.03" in text
+    assert "r.cell_max >= 3.45 and r.spread <= 0.03" in text
+    columns = [f["fieldName"] for f in chart["fieldOptions"]]
+    assert {"charging_hours", "balancing_hours", "after_hours"} <= set(columns)
+
+
+def test_the_generator_voltage_graph_includes_the_charge_controller():
+    chart = [c for c in _charts(GENERATOR) if c["name"] == "Bank volts"][0]
+    assert 'r.device == "mppt" and r._field == "battery_volts"' in (
+        chart["queries"][0]["query"])
