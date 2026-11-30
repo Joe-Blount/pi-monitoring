@@ -404,7 +404,7 @@ cell and pick _value as the fill column. Every cell reads the dashboard
 variable "pi", which the export does not carry either: create it before the
 import, as a query variable listing the node tag's values.
 
-Six dashboards are kept as files and built by
+Seven dashboards are kept as files and built by
 [docs/dashboards/build.py](dashboards/build.py). Import each in the InfluxDB
 web interface: Dashboards, Create Dashboard, Import Dashboard. Each import
 makes a dashboard of its own, so delete the old one first.
@@ -414,6 +414,21 @@ makes a dashboard of its own, so delete the old one first.
 - [pi-health.json](dashboards/pi-health.json): every machine's health and
   the code it last installed, described under "Which code each machine last
   installed".
+- [blind1-generator.json](dashboards/blind1-generator.json): the generator
+  at the blind. No meter sits on its output, so its charge is what comes
+  into the bank through the shunt beyond what the charge controller made, in
+  watts and amps, averaged over five minutes. That is a floor. The graphs
+  also show the bank's voltage, which steps down when the generator stops,
+  the two boxes' and the outdoor temperature and the boxes' humidity, the
+  current by pack, the Chins pack's switches, charge, cell spread and
+  highest and lowest cell. The top row shows the charge now, the bank volts,
+  the hours and energy in the dashboard's range, how long since the
+  generator last ran and how long since the Chins pack was balanced at the
+  top (its highest cell at 3.45 V or more with every cell within 30 mV, in a
+  ten-minute average, looked up over the last year). The table lists each
+  run. A window counts as running with 150 W or more of charge beyond solar,
+  or with the controller making under 50 W and the bank at 13.8 V or more,
+  which is a charger holding a full bank.
 - [blind1-chins.json](dashboards/blind1-chins.json): the Chins pack from its
   own battery management system. The top row is the newest reading in the
   last hour, so a pack that has stopped answering shows empty rather than an

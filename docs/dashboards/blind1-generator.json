@@ -1,0 +1,687 @@
+[
+  {
+    "apiVersion": "influxdata.com/v2alpha1",
+    "kind": "Dashboard",
+    "metadata": {
+      "name": "blind1-generator"
+    },
+    "spec": {
+      "name": "Blind generator",
+      "description": "The generator's charge, the bank's voltage, the boxes' temperature and the Chins pack's balance, for a generator run at the blind.",
+      "charts": [
+        {
+          "name": "Generator, now",
+          "xPos": 0,
+          "yPos": 0,
+          "width": 2,
+          "height": 2,
+          "kind": "Single_Stat",
+          "queries": [
+            {
+              "query": "// The generator's charge in the newest five-minute window within the last\n// half hour. Empty when the shunt or the controller has not answered.\n\nnode = (device) =>\n    from(bucket: \"raw\")\n        |> range(start: -30m, stop: now())\n        |> filter(\n            fn: (r) => r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == device,\n        )\n\n// Charge only, reading by reading, then averaged: a window that held both\n// charge and discharge would otherwise net them.\nbank = node(device: \"shunt\")\n    |> filter(fn: (r) => r._field == \"shunt_volts\" or r._field == \"shunt_amps\")\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.shunt_volts and exists r.shunt_amps)\n\ninto = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"into\", _value: if r.shunt_volts * r.shunt_amps > 0.0 then r.shunt_volts * r.shunt_amps else 0.0}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\nvolts = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"volts\", _value: r.shunt_volts}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\nsolar = node(device: \"mppt\")\n    |> filter(fn: (r) => r._field == \"battery_watts\")\n    |> group(columns: [\"_field\"])\n    |> keep(columns: [\"_time\", \"_field\", \"_value\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\ncharge = union(tables: [into, volts, solar])\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.into and exists r.volts and exists r.battery_watts)\n    |> map(\n        fn: (r) => {\n            beyond = r.into - r.battery_watts\n            watts = if beyond > 0.0 then beyond else 0.0\n\n            return {_time: r._time, watts: watts, amps: watts / r.volts, volts: r.volts, solar: r.battery_watts,\n                running: watts >= 150.0 or (r.battery_watts < 50.0 and r.volts >= 13.8),\n            }\n        },\n    )\n\ncharge\n    |> sort(columns: [\"_time\"])\n    |> last(column: \"_time\")\n    |> map(fn: (r) => ({_value: r.watts}))\n"
+            }
+          ],
+          "suffix": " W",
+          "decimalPlaces": 0,
+          "colors": [
+            {
+              "name": "laser",
+              "type": "text",
+              "hex": "#00C9FF"
+            }
+          ]
+        },
+        {
+          "name": "Bank volts",
+          "xPos": 2,
+          "yPos": 0,
+          "width": 2,
+          "height": 2,
+          "kind": "Single_Stat",
+          "queries": [
+            {
+              "query": "// The newest shunt reading in the last hour. Empty when the shunt has not\n// answered for an hour.\nfrom(bucket: \"raw\")\n    |> range(start: -1h)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == \"shunt\"\n                and\n                r._field == \"shunt_volts\",\n    )\n    |> last()\n"
+            }
+          ],
+          "suffix": " V",
+          "decimalPlaces": 2,
+          "colors": [
+            {
+              "name": "laser",
+              "type": "text",
+              "hex": "#00C9FF"
+            }
+          ]
+        },
+        {
+          "name": "Ran in range",
+          "xPos": 4,
+          "yPos": 0,
+          "width": 2,
+          "height": 2,
+          "kind": "Single_Stat",
+          "queries": [
+            {
+              "query": "// Hours the generator ran in the dashboard's range, in whole five-minute\n// windows. A window counts as running with at least 150 W of charge beyond\n// solar, or with the charge controller under 50 W and the bank at\n// 13.8 V or more, which is a charger holding a full bank.\n\nnode = (device) =>\n    from(bucket: \"raw\")\n        |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n        |> filter(\n            fn: (r) => r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == device,\n        )\n\n// Charge only, reading by reading, then averaged: a window that held both\n// charge and discharge would otherwise net them.\nbank = node(device: \"shunt\")\n    |> filter(fn: (r) => r._field == \"shunt_volts\" or r._field == \"shunt_amps\")\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.shunt_volts and exists r.shunt_amps)\n\ninto = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"into\", _value: if r.shunt_volts * r.shunt_amps > 0.0 then r.shunt_volts * r.shunt_amps else 0.0}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\nvolts = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"volts\", _value: r.shunt_volts}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\nsolar = node(device: \"mppt\")\n    |> filter(fn: (r) => r._field == \"battery_watts\")\n    |> group(columns: [\"_field\"])\n    |> keep(columns: [\"_time\", \"_field\", \"_value\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\ncharge = union(tables: [into, volts, solar])\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.into and exists r.volts and exists r.battery_watts)\n    |> map(\n        fn: (r) => {\n            beyond = r.into - r.battery_watts\n            watts = if beyond > 0.0 then beyond else 0.0\n\n            return {_time: r._time, watts: watts, amps: watts / r.volts, volts: r.volts, solar: r.battery_watts,\n                running: watts >= 150.0 or (r.battery_watts < 50.0 and r.volts >= 13.8),\n            }\n        },\n    )\n\ncharge\n    |> filter(fn: (r) => r.running)\n    |> group()\n    |> count(column: \"watts\")\n    |> map(fn: (r) => ({_value: float(v: r.watts) * 5.0 / 60.0}))\n"
+            }
+          ],
+          "suffix": " h",
+          "decimalPlaces": 1,
+          "colors": [
+            {
+              "name": "laser",
+              "type": "text",
+              "hex": "#00C9FF"
+            }
+          ]
+        },
+        {
+          "name": "Energy in range, at least",
+          "xPos": 6,
+          "yPos": 0,
+          "width": 2,
+          "height": 2,
+          "kind": "Single_Stat",
+          "queries": [
+            {
+              "query": "// Energy the generator put into the bank in the dashboard's range, at least.\n\nnode = (device) =>\n    from(bucket: \"raw\")\n        |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n        |> filter(\n            fn: (r) => r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == device,\n        )\n\n// Charge only, reading by reading, then averaged: a window that held both\n// charge and discharge would otherwise net them.\nbank = node(device: \"shunt\")\n    |> filter(fn: (r) => r._field == \"shunt_volts\" or r._field == \"shunt_amps\")\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.shunt_volts and exists r.shunt_amps)\n\ninto = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"into\", _value: if r.shunt_volts * r.shunt_amps > 0.0 then r.shunt_volts * r.shunt_amps else 0.0}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\nvolts = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"volts\", _value: r.shunt_volts}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\nsolar = node(device: \"mppt\")\n    |> filter(fn: (r) => r._field == \"battery_watts\")\n    |> group(columns: [\"_field\"])\n    |> keep(columns: [\"_time\", \"_field\", \"_value\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\ncharge = union(tables: [into, volts, solar])\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.into and exists r.volts and exists r.battery_watts)\n    |> map(\n        fn: (r) => {\n            beyond = r.into - r.battery_watts\n            watts = if beyond > 0.0 then beyond else 0.0\n\n            return {_time: r._time, watts: watts, amps: watts / r.volts, volts: r.volts, solar: r.battery_watts,\n                running: watts >= 150.0 or (r.battery_watts < 50.0 and r.volts >= 13.8),\n            }\n        },\n    )\n\ncharge\n    |> group()\n    |> sum(column: \"watts\")\n    |> map(fn: (r) => ({_value: r.watts * 5.0 / 60.0 / 1000.0}))\n"
+            }
+          ],
+          "suffix": " kWh",
+          "decimalPlaces": 1,
+          "colors": [
+            {
+              "name": "laser",
+              "type": "text",
+              "hex": "#00C9FF"
+            }
+          ]
+        },
+        {
+          "name": "Last ran",
+          "xPos": 8,
+          "yPos": 0,
+          "width": 2,
+          "height": 2,
+          "kind": "Single_Stat",
+          "queries": [
+            {
+              "query": "// How long since the generator last ran, looking back thirty days. A\n// five-minute window counts as running with at least 150 W of charge beyond\n// solar, or with the charge controller under 50 W and the bank at 13.8 V\n// or more, which is a charger holding a full bank.\n\nimport \"array\"\nimport \"math\"\n\nnode = (device) =>\n    from(bucket: \"raw\")\n        |> range(start: -30d, stop: now())\n        |> filter(\n            fn: (r) => r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == device,\n        )\n\n// Charge only, reading by reading, then averaged: a window that held both\n// charge and discharge would otherwise net them.\nbank = node(device: \"shunt\")\n    |> filter(fn: (r) => r._field == \"shunt_volts\" or r._field == \"shunt_amps\")\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.shunt_volts and exists r.shunt_amps)\n\ninto = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"into\", _value: if r.shunt_volts * r.shunt_amps > 0.0 then r.shunt_volts * r.shunt_amps else 0.0}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\nvolts = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"volts\", _value: r.shunt_volts}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\nsolar = node(device: \"mppt\")\n    |> filter(fn: (r) => r._field == \"battery_watts\")\n    |> group(columns: [\"_field\"])\n    |> keep(columns: [\"_time\", \"_field\", \"_value\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\ncharge = union(tables: [into, volts, solar])\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.into and exists r.volts and exists r.battery_watts)\n    |> map(\n        fn: (r) => {\n            beyond = r.into - r.battery_watts\n            watts = if beyond > 0.0 then beyond else 0.0\n\n            return {_time: r._time, watts: watts, amps: watts / r.volts, volts: r.volts, solar: r.battery_watts,\n                running: watts >= 150.0 or (r.battery_watts < 50.0 and r.volts >= 13.8),\n            }\n        },\n    )\n\nfound = charge\n    |> filter(fn: (r) => r.running)\n    |> group()\n    |> max(column: \"_time\")\n    |> map(\n        fn: (r) => {\n            hours = float(v: int(v: now()) - int(v: r._time)) / 3600000000000.0\n\n            return {rank: 1, _value: if hours < 48.0 then string(v: int(v: math.round(x: hours))) + \" h ago\" else string(v: int(v: math.round(x: hours / 24.0))) + \" days ago\"}\n        },\n    )\n\nnone = array.from(rows: [{rank: 0, _value: \"not in 30 days\"}])\n\nunion(tables: [found, none])\n    |> group()\n    |> sort(columns: [\"rank\"], desc: true)\n    |> limit(n: 1)\n    |> keep(columns: [\"_value\"])\n"
+            }
+          ],
+          "suffix": "",
+          "decimalPlaces": 0,
+          "colors": [
+            {
+              "name": "laser",
+              "type": "text",
+              "hex": "#00C9FF"
+            }
+          ]
+        },
+        {
+          "name": "Since the Chins was balanced at the top",
+          "xPos": 10,
+          "yPos": 0,
+          "width": 2,
+          "height": 2,
+          "kind": "Single_Stat",
+          "queries": [
+            {
+              "query": "// How long since the Chins pack was balanced at the top: its highest cell at\n// 3.45 V or more with every cell within 30 mV of the others, in a\n// ten-minute average. Looks back a year, as far as the readings are kept.\n// Below the top the cells sit close together on the flat part of their curve,\n// so a small spread there says nothing.\n\nimport \"array\"\nimport \"math\"\n\ncells = from(bucket: \"raw\")\n    |> range(start: -365d)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.device == \"bms\"\n                and\n                (r._field == \"cell_max_volts\" or r._field == \"cell_spread_volts\"),\n    )\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: 10m, fn: mean, createEmpty: false)\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.cell_max_volts and exists r.cell_spread_volts)\n\nfound = cells\n    |> filter(fn: (r) => r.cell_max_volts >= 3.45 and r.cell_spread_volts <= 0.03)\n    |> group()\n    |> max(column: \"_time\")\n    |> map(\n        fn: (r) => {\n            hours = float(v: int(v: now()) - int(v: r._time)) / 3600000000000.0\n\n            return {rank: 1, _value: if hours < 48.0 then string(v: int(v: math.round(x: hours))) + \" h ago\" else string(v: int(v: math.round(x: hours / 24.0))) + \" days ago\"}\n        },\n    )\n\nnone = array.from(rows: [{rank: 0, _value: \"not in the stored year\"}])\n\nunion(tables: [found, none])\n    |> group()\n    |> sort(columns: [\"rank\"], desc: true)\n    |> limit(n: 1)\n    |> keep(columns: [\"_value\"])\n"
+            }
+          ],
+          "suffix": "",
+          "decimalPlaces": 0,
+          "colors": [
+            {
+              "name": "laser",
+              "type": "text",
+              "hex": "#00C9FF"
+            }
+          ]
+        },
+        {
+          "name": "Generator charge, watts",
+          "xPos": 0,
+          "yPos": 2,
+          "width": 6,
+          "height": 4,
+          "kind": "Xy",
+          "queries": [
+            {
+              "query": "// The generator's charge is what comes into the bank beyond what the charge\n// controller made. A window missing the shunt or the controller is left out.\n\nw = if int(v: v.windowPeriod) < int(v: 5m) then 5m else v.windowPeriod\n\nnode = (device) =>\n    from(bucket: \"raw\")\n        |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n        |> filter(\n            fn: (r) => r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == device,\n        )\n\n// Charge only, reading by reading, then averaged: a window that held both\n// charge and discharge would otherwise net them.\nbank = node(device: \"shunt\")\n    |> filter(fn: (r) => r._field == \"shunt_volts\" or r._field == \"shunt_amps\")\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.shunt_volts and exists r.shunt_amps)\n\ninto = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"into\", _value: if r.shunt_volts * r.shunt_amps > 0.0 then r.shunt_volts * r.shunt_amps else 0.0}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: w, fn: mean, createEmpty: false)\n\nvolts = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"volts\", _value: r.shunt_volts}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: w, fn: mean, createEmpty: false)\n\nsolar = node(device: \"mppt\")\n    |> filter(fn: (r) => r._field == \"battery_watts\")\n    |> group(columns: [\"_field\"])\n    |> keep(columns: [\"_time\", \"_field\", \"_value\"])\n    |> aggregateWindow(every: w, fn: mean, createEmpty: false)\n\ncharge = union(tables: [into, volts, solar])\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.into and exists r.volts and exists r.battery_watts)\n    |> map(\n        fn: (r) => {\n            beyond = r.into - r.battery_watts\n            watts = if beyond > 0.0 then beyond else 0.0\n\n            return {_time: r._time, watts: watts, amps: watts / r.volts, volts: r.volts, solar: r.battery_watts,\n                running: watts >= 150.0 or (r.battery_watts < 50.0 and r.volts >= 13.8),\n            }\n        },\n    )\n\nunion(\n    tables: [\n        charge |> map(fn: (r) => ({_time: r._time, _field: \"generator, charge beyond solar\", _value: r.watts})),\n        charge |> map(fn: (r) => ({_time: r._time, _field: \"solar\", _value: r.solar})),\n    ],\n)\n    |> group(columns: [\"_field\"])\n    |> sort(columns: [\"_time\"])\n"
+            }
+          ],
+          "geom": "line",
+          "xCol": "_time",
+          "yCol": "_value",
+          "position": "overlaid",
+          "colors": [
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#31C0F6"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#A500A5"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#FF7E27"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "label": "W",
+              "base": "10",
+              "scale": "linear"
+            }
+          ]
+        },
+        {
+          "name": "Generator charge, amps",
+          "xPos": 6,
+          "yPos": 2,
+          "width": 6,
+          "height": 4,
+          "kind": "Xy",
+          "queries": [
+            {
+              "query": "// The generator's charge is what comes into the bank beyond what the charge\n// controller made. A window missing the shunt or the controller is left out.\n\nw = if int(v: v.windowPeriod) < int(v: 5m) then 5m else v.windowPeriod\n\nnode = (device) =>\n    from(bucket: \"raw\")\n        |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n        |> filter(\n            fn: (r) => r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == device,\n        )\n\n// Charge only, reading by reading, then averaged: a window that held both\n// charge and discharge would otherwise net them.\nbank = node(device: \"shunt\")\n    |> filter(fn: (r) => r._field == \"shunt_volts\" or r._field == \"shunt_amps\")\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.shunt_volts and exists r.shunt_amps)\n\ninto = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"into\", _value: if r.shunt_volts * r.shunt_amps > 0.0 then r.shunt_volts * r.shunt_amps else 0.0}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: w, fn: mean, createEmpty: false)\n\nvolts = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"volts\", _value: r.shunt_volts}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: w, fn: mean, createEmpty: false)\n\nsolar = node(device: \"mppt\")\n    |> filter(fn: (r) => r._field == \"battery_watts\")\n    |> group(columns: [\"_field\"])\n    |> keep(columns: [\"_time\", \"_field\", \"_value\"])\n    |> aggregateWindow(every: w, fn: mean, createEmpty: false)\n\ncharge = union(tables: [into, volts, solar])\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.into and exists r.volts and exists r.battery_watts)\n    |> map(\n        fn: (r) => {\n            beyond = r.into - r.battery_watts\n            watts = if beyond > 0.0 then beyond else 0.0\n\n            return {_time: r._time, watts: watts, amps: watts / r.volts, volts: r.volts, solar: r.battery_watts,\n                running: watts >= 150.0 or (r.battery_watts < 50.0 and r.volts >= 13.8),\n            }\n        },\n    )\n\ncharge |> map(fn: (r) => ({_time: r._time, _field: \"generator, charge beyond solar\", _value: r.amps}))\n    |> group(columns: [\"_field\"])\n    |> sort(columns: [\"_time\"])\n"
+            }
+          ],
+          "geom": "line",
+          "xCol": "_time",
+          "yCol": "_value",
+          "position": "overlaid",
+          "colors": [
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#31C0F6"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#A500A5"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#FF7E27"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "label": "A",
+              "base": "10",
+              "scale": "linear"
+            }
+          ]
+        },
+        {
+          "name": "Bank volts",
+          "xPos": 0,
+          "yPos": 6,
+          "width": 6,
+          "height": 4,
+          "kind": "Xy",
+          "queries": [
+            {
+              "query": "// The bank at the shunt and the Chins at its own terminals. The generator\n// stopping shows as the step down.\n\nfrom(bucket: \"raw\")\n    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\"\n                and\n                (r.device == \"shunt\" and r._field == \"shunt_volts\" or r.device == \"bms\" and r._field == \"pack_volts\"),\n    )\n    |> group(columns: [\"device\"])\n    |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n    |> map(fn: (r) => ({_time: r._time, _value: r._value, _field: if r.device == \"shunt\" then \"bank (shunt)\" else \"Chins\"}))\n    |> group(columns: [\"_field\"])\n"
+            }
+          ],
+          "geom": "line",
+          "xCol": "_time",
+          "yCol": "_value",
+          "position": "overlaid",
+          "colors": [
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#31C0F6"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#A500A5"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#FF7E27"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "label": "V",
+              "base": "10",
+              "scale": "linear"
+            }
+          ]
+        },
+        {
+          "name": "Temperature",
+          "xPos": 6,
+          "yPos": 6,
+          "width": 6,
+          "height": 4,
+          "kind": "Xy",
+          "queries": [
+            {
+              "query": "// The two boxes and the outdoor sensor, in degrees Fahrenheit.\n\nfrom(bucket: \"raw\")\n    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r._field == \"temp\"\n                and\n                (r.device == \"box\" or r.device == \"outdoor_temp\"),\n    )\n    |> group(columns: [\"node\", \"device\"])\n    |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n    |> map(fn: (r) => ({_time: r._time, _value: r._value, _field: if r.device == \"outdoor_temp\" then \"outdoors\" else r.node + \" box\"}))\n    |> group(columns: [\"_field\"])\n"
+            }
+          ],
+          "geom": "line",
+          "xCol": "_time",
+          "yCol": "_value",
+          "position": "overlaid",
+          "colors": [
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#31C0F6"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#A500A5"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#FF7E27"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "label": "F",
+              "base": "10",
+              "scale": "linear"
+            }
+          ]
+        },
+        {
+          "name": "Humidity",
+          "xPos": 0,
+          "yPos": 10,
+          "width": 6,
+          "height": 3,
+          "kind": "Xy",
+          "queries": [
+            {
+              "query": "// The two boxes' humidity, in percent.\n\nfrom(bucket: \"raw\")\n    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r._field == \"humidity\" and r.device == \"box\",\n    )\n    |> group(columns: [\"node\"])\n    |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n    |> map(fn: (r) => ({_time: r._time, _value: r._value, _field: r.node + \" box\"}))\n    |> group(columns: [\"_field\"])\n"
+            }
+          ],
+          "geom": "line",
+          "xCol": "_time",
+          "yCol": "_value",
+          "position": "overlaid",
+          "colors": [
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#31C0F6"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#A500A5"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#FF7E27"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "label": "%",
+              "base": "10",
+              "scale": "linear"
+            }
+          ]
+        },
+        {
+          "name": "Current by pack (positive is charging)",
+          "xPos": 6,
+          "yPos": 10,
+          "width": 6,
+          "height": 3,
+          "kind": "Xy",
+          "queries": [
+            {
+              "query": "// The two devices read at different moments, so both are averaged over a\n// common window of at least three minutes. A window missing either is left\n// out.\n\nw = if int(v: v.windowPeriod) < int(v: 3m) then 3m else v.windowPeriod\n\namps = from(bucket: \"raw\")\n    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\"\n                and\n                (r.device == \"bms\" and r._field == \"pack_amps\" or r.device == \"shunt\" and r._field == \"shunt_amps\"),\n    )\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: w, fn: mean, createEmpty: false)\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.pack_amps and exists r.shunt_amps)\n\nunion(\n    tables: [\n        amps |> map(fn: (r) => ({_time: r._time, _field: \"whole bank\", _value: r.shunt_amps})),\n        amps |> map(fn: (r) => ({_time: r._time, _field: \"Chins\", _value: r.pack_amps})),\n        amps |> map(fn: (r) => ({_time: r._time, _field: \"Weize pair\", _value: r.shunt_amps - r.pack_amps})),\n    ],\n)\n    |> group(columns: [\"_field\"])\n    |> sort(columns: [\"_time\"])\n"
+            }
+          ],
+          "geom": "line",
+          "xCol": "_time",
+          "yCol": "_value",
+          "position": "overlaid",
+          "colors": [
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#31C0F6"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#A500A5"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#FF7E27"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "label": "A",
+              "base": "10",
+              "scale": "linear"
+            }
+          ]
+        },
+        {
+          "name": "Switches and protection",
+          "xPos": 0,
+          "yPos": 13,
+          "width": 6,
+          "height": 3,
+          "kind": "Xy",
+          "queries": [
+            {
+              "query": "// The pack's charge and discharge switches and its alarms over time. A switch\n// shows 1 when it was closed for the whole window and 0 when it was open at\n// any time in it. \"protection raised\" shows 1 when the pack had any alarm set\n// at any time in the window. A window with no reading is left out. A pack\n// that trips its overvoltage protection shows the charge switch open until\n// its cells relax, and the bank's other packs carry the load meanwhile.\n\nbase = from(bucket: \"raw\")\n    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n    |> filter(fn: (r) => r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == \"bms\")\n\nclosed = base\n    |> filter(fn: (r) => r._field == \"charge_mosfet_on\" or r._field == \"discharge_mosfet_on\")\n    |> aggregateWindow(every: v.windowPeriod, fn: min, createEmpty: false)\n    |> map(\n        fn: (r) =>\n            ({r with _field: if r._field == \"charge_mosfet_on\" then \"charge switch closed\" else \"discharge switch closed\"}),\n    )\n\nraised = base\n    |> filter(fn: (r) => r._field == \"protection_flags\")\n    |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)\n    |> map(fn: (r) => ({r with _field: \"protection raised\", _value: if r._value > 0.0 then 1.0 else 0.0}))\n\nunion(tables: [closed, raised])\n    |> group(columns: [\"_field\"])\n    |> sort(columns: [\"_time\"])\n"
+            }
+          ],
+          "geom": "line",
+          "xCol": "_time",
+          "yCol": "_value",
+          "position": "overlaid",
+          "colors": [
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#31C0F6"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#A500A5"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#FF7E27"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "label": "",
+              "base": "10",
+              "scale": "linear"
+            }
+          ]
+        },
+        {
+          "name": "State of charge",
+          "xPos": 6,
+          "yPos": 13,
+          "width": 6,
+          "height": 3,
+          "kind": "Xy",
+          "queries": [
+            {
+              "query": "// The Chins pack's state of charge, as the controller reads it and the\n// shedding ladder follows it, and the shunt's. The shunt counts amp-hours for the whole bank and drifts\n// from the packs between full charges.\n\nfrom(bucket: \"raw\")\n    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\"\n                and\n                (r.device == \"bms\" or r.device == \"shunt\")\n                and\n                r._field == \"state_of_charge_pct\",\n    )\n    |> group(columns: [\"device\"])\n    |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n    |> map(fn: (r) => ({_time: r._time, _value: r._value, _field: if r.device == \"bms\" then \"Chins\" else \"shunt\"}))\n    |> group(columns: [\"_field\"])\n"
+            }
+          ],
+          "geom": "line",
+          "xCol": "_time",
+          "yCol": "_value",
+          "position": "overlaid",
+          "colors": [
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#31C0F6"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#A500A5"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#FF7E27"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "label": "%",
+              "base": "10",
+              "scale": "linear"
+            }
+          ]
+        },
+        {
+          "name": "Cell spread",
+          "xPos": 0,
+          "yPos": 16,
+          "width": 6,
+          "height": 3,
+          "kind": "Xy",
+          "queries": [
+            {
+              "query": "// The Chins pack's spread between its highest and lowest cell, in millivolts.\n\nfrom(bucket: \"raw\")\n    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == \"bms\"\n                and\n                r._field == \"cell_spread_volts\",\n    )\n    |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n    |> map(fn: (r) => ({r with _value: r._value * 1000.0}))\n    |> group(columns: [\"_field\"])\n"
+            }
+          ],
+          "geom": "line",
+          "xCol": "_time",
+          "yCol": "_value",
+          "position": "overlaid",
+          "colors": [
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#31C0F6"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#A500A5"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#FF7E27"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "label": "mV",
+              "base": "10",
+              "scale": "linear"
+            }
+          ]
+        },
+        {
+          "name": "Highest and lowest cell",
+          "xPos": 6,
+          "yPos": 16,
+          "width": 6,
+          "height": 3,
+          "kind": "Xy",
+          "queries": [
+            {
+              "query": "// The Chins pack's highest cell. The pack opens its charge switch when a cell\n// reaches about 3.63 V and closes it again near 3.50 V.\n\nfrom(bucket: \"raw\")\n    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == \"bms\"\n                and\n                (r._field == \"cell_max_volts\" or r._field == \"cell_min_volts\"),\n    )\n    |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n    |> map(fn: (r) => ({r with _field: if r._field == \"cell_max_volts\" then \"highest cell\" else \"lowest cell\"}))\n    |> group(columns: [\"_field\"])\n"
+            }
+          ],
+          "geom": "line",
+          "xCol": "_time",
+          "yCol": "_value",
+          "position": "overlaid",
+          "colors": [
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#31C0F6"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#A500A5"
+            },
+            {
+              "name": "Nineteen Eighty Four",
+              "type": "scale",
+              "hex": "#FF7E27"
+            }
+          ],
+          "axes": [
+            {
+              "name": "x",
+              "base": "10",
+              "scale": "linear"
+            },
+            {
+              "name": "y",
+              "label": "V",
+              "base": "10",
+              "scale": "linear"
+            }
+          ]
+        },
+        {
+          "name": "Runs",
+          "xPos": 0,
+          "yPos": 19,
+          "width": 12,
+          "height": 5,
+          "kind": "Table",
+          "queries": [
+            {
+              "query": "// One row per run in the dashboard's range. A run is five-minute windows that\n// count as running, joined when under 30 minutes separate them. A window\n// counts with at least 150 W of charge beyond solar, or with the charge\n// controller under 50 W and the bank at 13.8 V or more, which is a\n// charger holding a full bank. Hours counts whole windows. kWh is a floor, as\n// the charge is.\n\nimport \"array\"\n\nnode = (device) =>\n    from(bucket: \"raw\")\n        |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n        |> filter(\n            fn: (r) => r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == device,\n        )\n\n// Charge only, reading by reading, then averaged: a window that held both\n// charge and discharge would otherwise net them.\nbank = node(device: \"shunt\")\n    |> filter(fn: (r) => r._field == \"shunt_volts\" or r._field == \"shunt_amps\")\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.shunt_volts and exists r.shunt_amps)\n\ninto = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"into\", _value: if r.shunt_volts * r.shunt_amps > 0.0 then r.shunt_volts * r.shunt_amps else 0.0}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\nvolts = bank\n    |> map(fn: (r) => ({_time: r._time, _field: \"volts\", _value: r.shunt_volts}))\n    |> group(columns: [\"_field\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\nsolar = node(device: \"mppt\")\n    |> filter(fn: (r) => r._field == \"battery_watts\")\n    |> group(columns: [\"_field\"])\n    |> keep(columns: [\"_time\", \"_field\", \"_value\"])\n    |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)\n\ncharge = union(tables: [into, volts, solar])\n    |> group()\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> filter(fn: (r) => exists r.into and exists r.volts and exists r.battery_watts)\n    |> map(\n        fn: (r) => {\n            beyond = r.into - r.battery_watts\n            watts = if beyond > 0.0 then beyond else 0.0\n\n            return {_time: r._time, watts: watts, amps: watts / r.volts, volts: r.volts, solar: r.battery_watts,\n                running: watts >= 150.0 or (r.battery_watts < 50.0 and r.volts >= 13.8),\n            }\n        },\n    )\n\n// A row before all others, so that the first window of the first run sees a\n// long gap before it. The step that measures the gaps drops this row.\nlead = array.from(rows: [{_time: time(v: 0), watts: 0.0, amps: 0.0, volts: 0.0, solar: 0.0, running: true}])\n\nunion(tables: [lead, charge |> filter(fn: (r) => r.running) |> group()])\n    |> group()\n    |> sort(columns: [\"_time\"])\n    |> elapsed(unit: 1m)\n    |> map(fn: (r) => ({r with run: if r.elapsed > 30 then 1 else 0}))\n    |> cumulativeSum(columns: [\"run\"])\n    |> group(columns: [\"run\"])\n    |> reduce(\n        fn: (r, accumulator) =>\n            ({\n                begin: if r._time < accumulator.begin then r._time else accumulator.begin,\n                end: if r._time > accumulator.end then r._time else accumulator.end,\n                windows: accumulator.windows + 1.0,\n                kwh: accumulator.kwh + r.watts * 5.0 / 60.0 / 1000.0,\n                peak_amps: if r.amps > accumulator.peak_amps then r.amps else accumulator.peak_amps,\n                peak_volts: if r.volts > accumulator.peak_volts then r.volts else accumulator.peak_volts,\n            }),\n        identity: {begin: 2200-01-01T00:00:00Z, end: 1970-01-01T00:00:00Z, windows: 0.0, kwh: 0.0, peak_amps: 0.0, peak_volts: 0.0},\n    )\n    |> map(fn: (r) => ({started: r.begin, stopped: r.end, hours: r.windows * 5.0 / 60.0, kwh: r.kwh, peak_amps: r.peak_amps, peak_volts: r.peak_volts}))\n    |> group()\n    |> sort(columns: [\"started\"], desc: true)\n"
+            }
+          ],
+          "timeFormat": "YYYY-MM-DD HH:mm",
+          "decimalPlaces": 1,
+          "enforceDecimals": true,
+          "colors": [
+            {
+              "name": "laser",
+              "type": "text",
+              "hex": "#00C9FF"
+            }
+          ],
+          "tableOptions": {
+            "verticalTimeAxis": true,
+            "wrapping": "truncate",
+            "fixFirstColumn": false,
+            "sortBy": "started"
+          },
+          "fieldOptions": [
+            {
+              "fieldName": "started",
+              "displayName": "started",
+              "visible": true
+            },
+            {
+              "fieldName": "stopped",
+              "displayName": "last window",
+              "visible": true
+            },
+            {
+              "fieldName": "hours",
+              "displayName": "hours",
+              "visible": true
+            },
+            {
+              "fieldName": "kwh",
+              "displayName": "kWh, at least",
+              "visible": true
+            },
+            {
+              "fieldName": "peak_amps",
+              "displayName": "peak A",
+              "visible": true
+            },
+            {
+              "fieldName": "peak_volts",
+              "displayName": "peak bank V",
+              "visible": true
+            }
+          ]
+        },
+        {
+          "name": "How the generator is measured",
+          "xPos": 0,
+          "yPos": 24,
+          "width": 12,
+          "height": 4,
+          "kind": "Markdown",
+          "note": "The generator has no meter of its own. Its charge here is what comes into the bank through the shunt beyond what the charge controller made, averaged over five minutes. It is a floor: power the generator gives the loads directly is in no meter, and any other charger on the bank is counted with it. A window counts as running with at least 150 W of charge beyond solar. Once the bank is full the charge tapers to almost nothing while the generator still holds the bank up, so a window also counts when the charge controller makes under 50 W and the bank is at 13.8 V or more. The bank voltage is the clearest sign of the generator stopping, as it steps down when the charge ends.\n\nA run is joined when under 30 minutes separate its windows.\n\n**Top balance** means the highest cell at 3.45 V or more with every cell within 30 mV of the others. The Chins pack's own full-charge figure is not used, since it can declare full while the cells are apart. The time since is looked up over the last year, as far as the readings go back.\n\n**Temperature** is of the boxes the two Pis sit in, so the generator running nearby shows as a rise. The outdoor sensor is on the upstairs node."
+        }
+      ]
+    }
+  }
+]

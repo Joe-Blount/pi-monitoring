@@ -20,7 +20,8 @@ CHINS = REPO / "docs" / "dashboards" / "blind1-chins.json"
 VICTRON = REPO / "docs" / "dashboards" / "blind1-victron.json"
 SOK = REPO / "docs" / "dashboards" / "garage-sok.json"
 INVERTER = REPO / "docs" / "dashboards" / "garage-charge-inverter.json"
-BUILT = [DASHBOARD, HEALTH, CHINS, VICTRON, SOK, INVERTER]
+GENERATOR = REPO / "docs" / "dashboards" / "blind1-generator.json"
+BUILT = [DASHBOARD, HEALTH, CHINS, VICTRON, SOK, INVERTER, GENERATOR]
 
 
 def _template(path=DASHBOARD):
@@ -105,6 +106,8 @@ def _assert_reads_only(path, published, extra=None):
     publishes."""
     import re
     for chart in _charts(path):
+        if chart["kind"] == "Markdown":
+            continue
         text = chart["queries"][0]["query"]
         named = set(re.findall(r'r\._field == "([a-z0-9_]+)"', text))
         allowed = published | (extra or {}).get(chart["name"], set())
@@ -335,3 +338,40 @@ def test_the_switch_cell_shows_an_open_switch_and_any_alarm_in_a_window():
     assert "fn: max" in raised and "fn: min" not in raised
     assert '"protection raised"' in text
     assert 'sort(columns: ["_time"])' in text
+
+
+def test_the_generator_dashboard_reads_only_fields_its_devices_publish():
+    from tests.test_node_files import known_driver_fields
+    fields = known_driver_fields()
+    published = (set(fields["jbd"]) | set(fields["qinglan"])
+                 | set(fields["vedirect"]) | set(fields["dht"]))
+    _assert_reads_only(GENERATOR, published)
+
+
+def test_the_generator_dashboard_shows_its_charge_voltage_climate_and_balance():
+    names = {c["name"] for c in _charts(GENERATOR)}
+    assert {"Generator charge, watts", "Generator charge, amps", "Bank volts",
+            "Temperature", "Humidity", "Runs", "Last ran",
+            "Since the Chins was balanced at the top"} <= names
+
+
+def test_the_generator_charge_is_the_bank_charge_beyond_what_the_controller_made():
+    chart = [c for c in _charts(GENERATOR) if c["name"] == "Generator charge, watts"][0]
+    text = chart["queries"][0]["query"]
+    assert "beyond = r.into - r.battery_watts" in text
+    assert "if beyond > 0.0 then beyond else 0.0" in text
+
+
+def test_a_generator_run_counts_a_full_bank_held_up_with_no_solar():
+    chart = [c for c in _charts(GENERATOR) if c["name"] == "Runs"][0]
+    text = chart["queries"][0]["query"]
+    assert "r.battery_watts < 50.0 and r.volts >= 13.8" in text
+    assert "r.elapsed > 30" in text
+
+
+def test_the_balance_figure_needs_a_high_cell_and_a_small_spread():
+    chart = [c for c in _charts(GENERATOR)
+             if c["name"] == "Since the Chins was balanced at the top"][0]
+    text = chart["queries"][0]["query"]
+    assert "r.cell_max_volts >= 3.45 and r.cell_spread_volts <= 0.03" in text
+    assert "not in the stored year" in text

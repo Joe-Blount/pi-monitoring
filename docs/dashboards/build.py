@@ -35,6 +35,7 @@ CHINS_OUT = HERE / "blind1-chins.json"
 VICTRON_OUT = HERE / "blind1-victron.json"
 SOK_OUT = HERE / "garage-sok.json"
 INVERTER_OUT = HERE / "garage-charge-inverter.json"
+GENERATOR_OUT = HERE / "blind1-generator.json"
 
 FIXED_START = "start = date.truncate(t: lookback, unit: 1d)\n"
 PICKED_START = "start = date.truncate(t: v.timeRangeStart, unit: 1d)\n"
@@ -1519,10 +1520,444 @@ def build_inverter():
         "The garage's inverter and charger.", cells)
 
 
+# The generator. No meter sits on its output, so its charge is worked out as
+# what comes into the bank through the shunt beyond what the charge
+# controller made. That is a floor: power the generator gives the loads
+# directly is in no meter.
+
+#: Charge beyond solar, in watts, at or above which the generator counts as
+#: running.
+GENERATOR_RUNNING_W = 150.0
+
+#: Once the bank is full the charge tapers to almost nothing while the
+#: generator still holds the bank up. With the charge controller making less
+#: than GENERATOR_DARK_W, a bank at or above GENERATOR_HOLD_V is still on a
+#: charger, so the generator counts as running.
+GENERATOR_DARK_W = 50.0
+GENERATOR_HOLD_V = 13.8
+
+#: Minutes of stopped between two running windows that still make one run.
+GENERATOR_RUN_GAP_MIN = 30
+
+#: The balance test: the highest cell at least this many volts and every cell
+#: within this many volts of the others, averaged over ten minutes.
+TOP_BALANCE_CELL_V = 3.45
+TOP_BALANCE_SPREAD_V = 0.03
+
+
+def generator_charge(start, stop, window):
+    """Flux that works out the generator's charge, as the table `charge`.
+
+    `charge` has one row per window of `window` (a Flux duration, as text),
+    with _time, watts, amps, volts, solar and running. A window missing the
+    shunt or the controller is left out.
+    """
+    return """\
+node = (device) =>
+    from(bucket: "raw")
+        |> range(start: %(start)s, stop: %(stop)s)
+        |> filter(
+            fn: (r) => r._measurement == "blind1" and r.node == "downstairs" and r.device == device,
+        )
+
+// Charge only, reading by reading, then averaged: a window that held both
+// charge and discharge would otherwise net them.
+bank = node(device: "shunt")
+    |> filter(fn: (r) => r._field == "shunt_volts" or r._field == "shunt_amps")
+    |> group()
+    |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
+    |> filter(fn: (r) => exists r.shunt_volts and exists r.shunt_amps)
+
+into = bank
+    |> map(fn: (r) => ({_time: r._time, _field: "into", _value: if r.shunt_volts * r.shunt_amps > 0.0 then r.shunt_volts * r.shunt_amps else 0.0}))
+    |> group(columns: ["_field"])
+    |> aggregateWindow(every: %(window)s, fn: mean, createEmpty: false)
+
+volts = bank
+    |> map(fn: (r) => ({_time: r._time, _field: "volts", _value: r.shunt_volts}))
+    |> group(columns: ["_field"])
+    |> aggregateWindow(every: %(window)s, fn: mean, createEmpty: false)
+
+solar = node(device: "mppt")
+    |> filter(fn: (r) => r._field == "battery_watts")
+    |> group(columns: ["_field"])
+    |> keep(columns: ["_time", "_field", "_value"])
+    |> aggregateWindow(every: %(window)s, fn: mean, createEmpty: false)
+
+charge = union(tables: [into, volts, solar])
+    |> group()
+    |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
+    |> filter(fn: (r) => exists r.into and exists r.volts and exists r.battery_watts)
+    |> map(
+        fn: (r) => {
+            beyond = r.into - r.battery_watts
+            watts = if beyond > 0.0 then beyond else 0.0
+
+            return {_time: r._time, watts: watts, amps: watts / r.volts, volts: r.volts, solar: r.battery_watts,
+                running: watts >= %(running)s or (r.battery_watts < %(dark)s and r.volts >= %(hold)s),
+            }
+        },
+    )
+""" % {"start": start, "stop": stop, "window": window,
+       "running": GENERATOR_RUNNING_W, "dark": GENERATOR_DARK_W,
+       "hold": GENERATOR_HOLD_V}
+
+
+def generator_graph(columns):
+    """A graph of `columns`, a list of (label, charge column)."""
+    series = ["charge |> map(fn: (r) => ({_time: r._time, _field: \"%s\", "
+              "_value: r.%s}))" % pair for pair in columns]
+    if len(series) == 1:
+        tail = series[0]
+    else:
+        tail = "union(\n    tables: [\n        %s,\n    ],\n)" % (
+            ",\n        ".join(series))
+    return """\
+// The generator's charge is what comes into the bank beyond what the charge
+// controller made. A window missing the shunt or the controller is left out.
+
+w = if int(v: v.windowPeriod) < int(v: 5m) then 5m else v.windowPeriod
+
+%s
+%s
+    |> group(columns: ["_field"])
+    |> sort(columns: ["_time"])
+""" % (generator_charge("v.timeRangeStart", "v.timeRangeStop", "w"), tail)
+
+
+GENERATOR_WATTS = generator_graph([("generator, charge beyond solar", "watts"),
+                                   ("solar", "solar")])
+GENERATOR_AMPS = generator_graph([("generator, charge beyond solar", "amps")])
+
+GENERATOR_VOLTS = """\
+// The bank at the shunt and the Chins at its own terminals. The generator
+// stopping shows as the step down.
+
+from(bucket: "raw")
+    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs"
+                and
+                (r.device == "shunt" and r._field == "shunt_volts" or r.device == "bms" and r._field == "pack_volts"),
+    )
+    |> group(columns: ["device"])
+    |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)
+    |> map(fn: (r) => ({_time: r._time, _value: r._value, _field: if r.device == "shunt" then "bank (shunt)" else "Chins"}))
+    |> group(columns: ["_field"])
+"""
+
+GENERATOR_TEMPERATURE = """\
+// The two boxes and the outdoor sensor, in degrees Fahrenheit.
+
+from(bucket: "raw")
+    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r._field == "temp"
+                and
+                (r.device == "box" or r.device == "outdoor_temp"),
+    )
+    |> group(columns: ["node", "device"])
+    |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)
+    |> map(fn: (r) => ({_time: r._time, _value: r._value, _field: if r.device == "outdoor_temp" then "outdoors" else r.node + " box"}))
+    |> group(columns: ["_field"])
+"""
+
+GENERATOR_HUMIDITY = """\
+// The two boxes' humidity, in percent.
+
+from(bucket: "raw")
+    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r._field == "humidity" and r.device == "box",
+    )
+    |> group(columns: ["node"])
+    |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)
+    |> map(fn: (r) => ({_time: r._time, _value: r._value, _field: r.node + " box"}))
+    |> group(columns: ["_field"])
+"""
+
+GENERATOR_CELL_SPREAD = """\
+// The Chins pack's spread between its highest and lowest cell, in millivolts.
+
+from(bucket: "raw")
+    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs" and r.device == "bms"
+                and
+                r._field == "cell_spread_volts",
+    )
+    |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)
+    |> map(fn: (r) => ({r with _value: r._value * 1000.0}))
+    |> group(columns: ["_field"])
+"""
+
+GENERATOR_HIGHEST_CELL = """\
+// The Chins pack's highest cell. The pack opens its charge switch when a cell
+// reaches about 3.63 V and closes it again near 3.50 V.
+
+from(bucket: "raw")
+    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs" and r.device == "bms"
+                and
+                (r._field == "cell_max_volts" or r._field == "cell_min_volts"),
+    )
+    |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)
+    |> map(fn: (r) => ({r with _field: if r._field == "cell_max_volts" then "highest cell" else "lowest cell"}))
+    |> group(columns: ["_field"])
+"""
+
+GENERATOR_NOW = """\
+// The generator's charge in the newest five-minute window within the last
+// half hour. Empty when the shunt or the controller has not answered.
+
+""" + generator_charge("-30m", "now()", "5m") + """
+charge
+    |> sort(columns: ["_time"])
+    |> last(column: "_time")
+    |> map(fn: (r) => ({_value: r.watts}))
+"""
+
+GENERATOR_HOURS = """\
+// Hours the generator ran in the dashboard's range, in whole five-minute
+// windows. A window counts as running with at least %(w)d W of charge beyond
+// solar, or with the charge controller under %(d)d W and the bank at
+// %(h).1f V or more, which is a charger holding a full bank.
+
+""" % {"w": GENERATOR_RUNNING_W, "d": GENERATOR_DARK_W, "h": GENERATOR_HOLD_V} + generator_charge(
+    "v.timeRangeStart", "v.timeRangeStop", "5m") + """
+charge
+    |> filter(fn: (r) => r.running)
+    |> group()
+    |> count(column: "watts")
+    |> map(fn: (r) => ({_value: float(v: r.watts) * 5.0 / 60.0}))
+"""
+
+GENERATOR_KWH = """\
+// Energy the generator put into the bank in the dashboard's range, at least.
+
+""" + generator_charge("v.timeRangeStart", "v.timeRangeStop", "5m") + """
+charge
+    |> group()
+    |> sum(column: "watts")
+    |> map(fn: (r) => ({_value: r.watts * 5.0 / 60.0 / 1000.0}))
+"""
+
+GENERATOR_LAST_RAN = """\
+// How long since the generator last ran, looking back thirty days. A
+// five-minute window counts as running with at least %(w)d W of charge beyond
+// solar, or with the charge controller under %(d)d W and the bank at %(h).1f V
+// or more, which is a charger holding a full bank.
+
+import "math"
+
+""" % {"w": GENERATOR_RUNNING_W, "d": GENERATOR_DARK_W, "h": GENERATOR_HOLD_V} + generator_charge("-30d", "now()", "5m") + """
+found = charge
+    |> filter(fn: (r) => r.running)
+    |> group()
+    |> max(column: "_time")
+    |> map(
+        fn: (r) => {
+            hours = float(v: int(v: now()) - int(v: r._time)) / 3600000000000.0
+
+            return {rank: 1, _value: if hours < 48.0 then string(v: int(v: math.round(x: hours))) + " h ago" else string(v: int(v: math.round(x: hours / 24.0))) + " days ago"}
+        },
+    )
+
+none = array.from(rows: [{rank: 0, _value: "not in 30 days"}])
+
+union(tables: [found, none])
+    |> group()
+    |> sort(columns: ["rank"], desc: true)
+    |> limit(n: 1)
+    |> keep(columns: ["_value"])
+"""
+GENERATOR_LAST_RAN = GENERATOR_LAST_RAN.replace('import "math"\n', 'import "array"\nimport "math"\n', 1)
+
+GENERATOR_RUNS = """\
+// One row per run in the dashboard's range. A run is five-minute windows that
+// count as running, joined when under %(gap)d minutes separate them. A window
+// counts with at least %(w)d W of charge beyond solar, or with the charge
+// controller under %(d)d W and the bank at %(h).1f V or more, which is a
+// charger holding a full bank. Hours counts whole windows. kWh is a floor, as
+// the charge is.
+
+import "array"
+
+""" % {"w": GENERATOR_RUNNING_W, "gap": GENERATOR_RUN_GAP_MIN,
+       "d": GENERATOR_DARK_W, "h": GENERATOR_HOLD_V} + generator_charge(
+    "v.timeRangeStart", "v.timeRangeStop", "5m") + """
+// A row before all others, so that the first window of the first run sees a
+// long gap before it. The step that measures the gaps drops this row.
+lead = array.from(rows: [{_time: time(v: 0), watts: 0.0, amps: 0.0, volts: 0.0, solar: 0.0, running: true}])
+
+union(tables: [lead, charge |> filter(fn: (r) => r.running) |> group()])
+    |> group()
+    |> sort(columns: ["_time"])
+    |> elapsed(unit: 1m)
+    |> map(fn: (r) => ({r with run: if r.elapsed > %(gap)d then 1 else 0}))
+    |> cumulativeSum(columns: ["run"])
+    |> group(columns: ["run"])
+    |> reduce(
+        fn: (r, accumulator) =>
+            ({
+                begin: if r._time < accumulator.begin then r._time else accumulator.begin,
+                end: if r._time > accumulator.end then r._time else accumulator.end,
+                windows: accumulator.windows + 1.0,
+                kwh: accumulator.kwh + r.watts * 5.0 / 60.0 / 1000.0,
+                peak_amps: if r.amps > accumulator.peak_amps then r.amps else accumulator.peak_amps,
+                peak_volts: if r.volts > accumulator.peak_volts then r.volts else accumulator.peak_volts,
+            }),
+        identity: {begin: 2200-01-01T00:00:00Z, end: 1970-01-01T00:00:00Z, windows: 0.0, kwh: 0.0, peak_amps: 0.0, peak_volts: 0.0},
+    )
+    |> map(fn: (r) => ({started: r.begin, stopped: r.end, hours: r.windows * 5.0 / 60.0, kwh: r.kwh, peak_amps: r.peak_amps, peak_volts: r.peak_volts}))
+    |> group()
+    |> sort(columns: ["started"], desc: true)
+""" % {"gap": GENERATOR_RUN_GAP_MIN}
+
+GENERATOR_RUNS_COLUMNS = [
+    ("started", "started"), ("stopped", "last window"), ("hours", "hours"),
+    ("kwh", "kWh, at least"), ("peak_amps", "peak A"),
+    ("peak_volts", "peak bank V"),
+]
+
+GENERATOR_BALANCE = """\
+// How long since the Chins pack was balanced at the top: its highest cell at
+// %(c).2f V or more with every cell within %(mv).0f mV of the others, in a
+// ten-minute average. Looks back a year, as far as the readings are kept.
+// Below the top the cells sit close together on the flat part of their curve,
+// so a small spread there says nothing.
+
+import "array"
+import "math"
+
+cells = from(bucket: "raw")
+    |> range(start: -365d)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.device == "bms"
+                and
+                (r._field == "cell_max_volts" or r._field == "cell_spread_volts"),
+    )
+    |> group(columns: ["_field"])
+    |> aggregateWindow(every: 10m, fn: mean, createEmpty: false)
+    |> group()
+    |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
+    |> filter(fn: (r) => exists r.cell_max_volts and exists r.cell_spread_volts)
+
+found = cells
+    |> filter(fn: (r) => r.cell_max_volts >= %(c)s and r.cell_spread_volts <= %(s)s)
+    |> group()
+    |> max(column: "_time")
+    |> map(
+        fn: (r) => {
+            hours = float(v: int(v: now()) - int(v: r._time)) / 3600000000000.0
+
+            return {rank: 1, _value: if hours < 48.0 then string(v: int(v: math.round(x: hours))) + " h ago" else string(v: int(v: math.round(x: hours / 24.0))) + " days ago"}
+        },
+    )
+
+none = array.from(rows: [{rank: 0, _value: "not in the stored year"}])
+
+union(tables: [found, none])
+    |> group()
+    |> sort(columns: ["rank"], desc: true)
+    |> limit(n: 1)
+    |> keep(columns: ["_value"])
+""" % {"c": TOP_BALANCE_CELL_V, "s": TOP_BALANCE_SPREAD_V,
+       "mv": TOP_BALANCE_SPREAD_V * 1000.0}
+
+GENERATOR_BUS_NOW = """\
+// The newest shunt reading in the last hour. Empty when the shunt has not
+// answered for an hour.
+from(bucket: "raw")
+    |> range(start: -1h)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs" and r.device == "shunt"
+                and
+                r._field == "shunt_volts",
+    )
+    |> last()
+"""
+
+GENERATOR_NOTE = """\
+The generator has no meter of its own. Its charge here is what comes into \
+the bank through the shunt beyond what the charge controller made, averaged \
+over five minutes. It is a floor: power the generator gives the loads \
+directly is in no meter, and any other charger on the bank is counted with \
+it. A window counts as running with at least %(w)d W of charge beyond \
+solar. Once the bank is full the charge tapers to almost nothing while the \
+generator still holds the bank up, so a window also counts when the charge \
+controller makes under %(d)d W and the bank is at %(h).1f V or more. The \
+bank voltage is the clearest sign of the generator stopping, as it steps \
+down when the charge ends.
+
+A run is joined when under %(gap)d minutes separate its windows.
+
+**Top balance** means the highest cell at %(c).2f V or more with every cell \
+within %(mv).0f mV of the others. The Chins pack's own full-charge figure is \
+not used, since it can declare full while the cells are apart. The time \
+since is looked up over the last year, as far as the readings go back.
+
+**Temperature** is of the boxes the two Pis sit in, so the generator running \
+nearby shows as a rise. The outdoor sensor is on the upstairs node.\
+""" % {"w": GENERATOR_RUNNING_W, "gap": GENERATOR_RUN_GAP_MIN,
+       "d": GENERATOR_DARK_W, "h": GENERATOR_HOLD_V,
+       "c": TOP_BALANCE_CELL_V, "mv": TOP_BALANCE_SPREAD_V * 1000.0}
+
+
+def generator_runs_table():
+    chart = table("Runs", GENERATOR_RUNS)
+    chart["tableOptions"]["sortBy"] = "started"
+    chart["timeFormat"] = "YYYY-MM-DD HH:mm"
+    chart["decimalPlaces"] = 1
+    chart["fieldOptions"] = [
+        {"fieldName": field, "displayName": name, "visible": True}
+        for field, name in GENERATOR_RUNS_COLUMNS]
+    return chart
+
+
+def build_generator():
+    cells = [
+        (0, 0, 2, 2, single("Generator, now", GENERATOR_NOW, " W")),
+        (2, 0, 2, 2, single("Bank volts", GENERATOR_BUS_NOW, " V", 2)),
+        (4, 0, 2, 2, single("Ran in range", GENERATOR_HOURS, " h", 1)),
+        (6, 0, 2, 2, single("Energy in range, at least", GENERATOR_KWH, " kWh", 1)),
+        (8, 0, 2, 2, single("Last ran", GENERATOR_LAST_RAN, "")),
+        (10, 0, 2, 2, single("Since the Chins was balanced at the top",
+                             GENERATOR_BALANCE, "")),
+        (0, 2, 6, 4, xy("Generator charge, watts", GENERATOR_WATTS, "W")),
+        (6, 2, 6, 4, xy("Generator charge, amps", GENERATOR_AMPS, "A")),
+        (0, 6, 6, 4, xy("Bank volts", GENERATOR_VOLTS, "V")),
+        (6, 6, 6, 4, xy("Temperature", GENERATOR_TEMPERATURE, "F")),
+        (0, 10, 6, 3, xy("Humidity", GENERATOR_HUMIDITY, "%")),
+        (6, 10, 6, 3, xy("Current by pack (positive is charging)", PACK_CURRENT,
+                         "A")),
+        (0, 13, 6, 3, xy("Switches and protection", CHINS_SWITCHES, "")),
+        (6, 13, 6, 3, xy("State of charge", SOC, "%")),
+        (0, 16, 6, 3, xy("Cell spread", GENERATOR_CELL_SPREAD, "mV")),
+        (6, 16, 6, 3, xy("Highest and lowest cell", GENERATOR_HIGHEST_CELL, "V")),
+        (0, 19, 12, 5, generator_runs_table()),
+        (0, 24, 12, 4, note("How the generator is measured", GENERATOR_NOTE)),
+    ]
+    return dashboard(
+        "blind1-generator", "Blind generator",
+        "The generator's charge, the bank's voltage, the boxes' temperature "
+        "and the Chins pack's balance, for a generator run at the blind.",
+        cells)
+
+
 def main(argv):
     outputs = [(OUT, build()), (HEALTH_OUT, build_health()),
                (CHINS_OUT, build_chins()), (VICTRON_OUT, build_victron()),
-               (SOK_OUT, build_sok()), (INVERTER_OUT, build_inverter())]
+               (SOK_OUT, build_sok()), (INVERTER_OUT, build_inverter()),
+               (GENERATOR_OUT, build_generator())]
     if argv[1:] == ["--check"]:
         stale = [path for path, template in outputs
                  if not path.exists()
