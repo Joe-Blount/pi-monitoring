@@ -359,8 +359,7 @@ Where each one runs:
 | blind1 upstairs | vent fan, Pi fan | off in its node file |
 | garage | battery heater | off; the heater's relay is not wired |
 
-Downstairs, the recorder's branch is wired around its relay for now, so
-switching that relay moves nothing. Irrigation is disabled in the node file.
+Irrigation is disabled in the node file.
 A supervised wet and dry run on site measured the pump at 44.7 A moving
 water and 16.1 A running dry, about 46 A and 17 A with its inverter. It
 stays disabled until two things change. The dry-run check runs once, on the

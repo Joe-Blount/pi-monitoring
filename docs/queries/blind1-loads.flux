@@ -29,7 +29,9 @@ from(bucket: "raw")
     |> filter(fn: (r) => exists r.amps and exists r.at)
     |> map(
         fn: (r) => ({
-            load: if r.row == "cameras_far night" then "Far cameras at night"
+            load: if r.row == "nvr night" then "Recorder at night"
+                else if r.row == "nvr day" then "Recorder by day"
+                else if r.row == "cameras_far night" then "Far cameras at night"
                 else if r.row == "cameras_far day" then "Far cameras by day"
                 else if r.row == "cameras_near night" then "Near cameras at night"
                 else if r.row == "cameras_near day" then "Near cameras by day"
@@ -37,7 +39,7 @@ from(bucket: "raw")
                 else if r.row == "irrigation dry" then "Pump running dry, with inverter"
                 else if r.row == "irrigation high" then "Pump above its band, with inverter"
                 else if r.row == "cpu_fan " then "Pi fan"
-                else if r.row == "base " then "Base load: recorder, Pi, network, radios"
+                else if r.row == "base " then "Base load: Pi, network, radios"
                 else strings.trimSpace(v: r.row),
             amps: r.amps,
             watts_at_13v2: r.amps * 13.2,

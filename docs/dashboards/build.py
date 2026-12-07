@@ -615,8 +615,7 @@ far cameras start five minutes after the near ones, so each group's start \
 is a step of its own.
 
 **Base load** is the bank's mean draw over the ten minutes after every \
-relay load has been off for ten. The recorder is wired around its relay, so it is part of \
-the base load.
+relay load has been off for ten.
 
 The pump is measured as it starts, with the inverter that starts just \
 before it.

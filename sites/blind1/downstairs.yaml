@@ -196,12 +196,20 @@ control:
   # board's ground is physical 14 and its input VCC is 3V3 on 17, both in
   # the same connector. The box sensor has its own plug.
   #
-  # The two relay channels no load uses yet, wired to the board so a load
-  # added later needs no visit with a soldering iron. Held here so no sensor
-  # or load can take either pin without the file being refused. Both share
-  # the weak pull-down every relay pin here has at boot, so one watched boot
-  # shows how the board takes it on every channel.
-  spare_pins: [17, 10]               # physical 11 and 19
+  # The relay numbers do not follow the pin numbers. By relay, with the GPIO
+  # that drives it:
+  #   1  GPIO27  near cameras        5  GPIO25  irrigation inverter
+  #   2  GPIO23  far cameras         6  GPIO22  irrigation pump
+  #   3  GPIO18  spare               7  GPIO17  spare
+  #   4  GPIO24  CPU fan             8  GPIO10  recorder
+  #
+  # The two relay channels no load uses, wired to the board so a load added
+  # later needs no visit with a soldering iron. Held here so no sensor or
+  # load can take either pin without the file being refused. Relay 3 has a
+  # power feed on its contacts, ready for a load. Both share the weak
+  # pull-down every relay pin here has at boot, so one watched boot shows how
+  # the board takes it on every channel.
+  spare_pins: [17, 18]               # physical 11 and 12
 
   # The relay board energizes a coil when its input is pulled to ground.
   # Wired so an undriven pin leaves every coil off: the JD-VCC jumper is
@@ -219,9 +227,7 @@ control:
     shunt: {device: shunt, field: shunt_amps}
     charge:
       - {device: mppt, field: battery_amps}
-    # The recorder's branch is wired around its relay, so switching it moves
-    # nothing; its draw is part of the base load until it is rewired.
-    wired_around: [nvr]
+    wired_around: []
     state_file: /var/lib/monitoring/blind1-loads.json
 
   # The low-battery guard. An override that adds load (a force on, a minimum,
@@ -476,7 +482,7 @@ control:
     nvr:
       type: dc_branch
       enabled: true
-      control_pin: 18                 # physical 12
+      control_pin: 10                 # physical 19, relay 8
       polarity: energize_to_shed
       min_run: 10m                    # a recorder should not be cycled
       min_off: 30m                    # repeatedly in either direction

@@ -898,7 +898,7 @@ def test_no_node_file_carries_a_position_for_the_forecast():
 OTHER_CAMERA_BRANCHES = {
     "cameras_far": (23, [(60.0, "clock"), (40.0, "solar"), (20.0, "never")],
                     (600.0, 1800.0)),
-    "nvr": (18, [(5.0, "never")], (600.0, 1800.0)),
+    "nvr": (10, [(5.0, "never")], (600.0, 1800.0)),
 }
 
 
@@ -1046,7 +1046,7 @@ def test_every_downstairs_relay_pin_rests_the_same_way_at_boot():
 
 def test_the_downstairs_spare_channels_are_held():
     node = load(REPO / "sites" / "blind1" / "downstairs.yaml")
-    assert node.control["spare_pins"] == [17, 10]
+    assert node.control["spare_pins"] == [17, 18]
 
 
 def test_the_garage_bench_file_drives_only_the_fan_on_the_garage_pin():
