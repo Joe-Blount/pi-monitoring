@@ -1012,24 +1012,34 @@ _DROPPED = ("; an override that adds load was not applied while the "
 SHEDDING_SWITCH = "_shedding"
 
 
-def too_long(entry, now_epoch, longest):
-    """Whether a stored override ends further off than `longest` seconds."""
+def too_long(entry, now_epoch, longest, longest_shed=None):
+    """Whether a stored override ends further off than it may.
+
+    `longest` is the most one that can add load may last, in seconds, and
+    `longest_shed` the most one that only reduces load may last. Without a
+    separate figure for those, `longest` holds for both. A level held exactly
+    is judged by the longer limit, since whether it adds load depends on
+    where the battery has put the load.
+    """
     expires = entry.get("expires_epoch") if isinstance(entry, dict) else None
+    if longest_shed is not None and not guard.expands(entry):
+        longest = longest_shed
     return (isinstance(entry, dict) and "force" in entry
             and isinstance(expires, (int, float))
             and not isinstance(expires, bool)
             and expires > now_epoch + longest + 60)
 
 
-def _within_longest(switches, now, clock_trusted, longest):
+def _within_longest(switches, now, clock_trusted, longest,
+                    longest_shed=None):
     """The switches without any override whose expiry is further off than
-    `longest` seconds. Not applied while the clock is untrusted, when an
-    expiry is not judged."""
+    it may be. Not applied while the clock is untrusted, when an expiry is
+    not judged."""
     if longest is None or not clock_trusted:
         return switches
     loads = switches.get("loads") or {}
     kept = {name: entry for name, entry in loads.items()
-            if not too_long(entry, now.timestamp(), longest)}
+            if not too_long(entry, now.timestamp(), longest, longest_shed)}
     return switches if len(kept) == len(loads) else dict(switches,
                                                          loads=kept)
 
@@ -1184,7 +1194,8 @@ SEQUENCED_TYPES = ("sequenced_ac",)
 
 
 def decide(local_now, mono_now, clock_trusted, readings, switches,
-           specs, state, suns, blocked=False, longest=None):
+           specs, state, suns, blocked=False, longest=None,
+           longest_shed=None):
     """Decide every load on a node. Returns (decisions, new state).
 
     Pure, and takes two clocks because they answer different questions.
@@ -1206,14 +1217,15 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
     take it out of the switches file and it does not return when the battery
     does.
 
-    `longest` is the longest an override may last, in seconds. One whose
-    expiry is further off is not read, so a hand-edited file cannot hold a
-    load for longer than the page and the command line allow.
+    `longest` is the longest an override that can add load may last, in
+    seconds, and `longest_shed` the longest one that only reduces load may.
+    One whose expiry is further off is not read, so a hand-edited file cannot
+    hold a load for longer than the page and the command line allow.
     """
     decisions = {}
     new_state = {}
     all_switches = _within_longest(switches, local_now, clock_trusted,
-                                   longest)
+                                   longest, longest_shed)
     shedding_blocked = blocked and not all_switches.get("shedding_enabled",
                                                         True)
     if shedding_blocked:

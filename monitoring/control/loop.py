@@ -225,7 +225,9 @@ class Loop:
             local_now, mono_now, verdict.trusted,
             readings, switches, self.specs, self.state, suns, blocked=blocked,
             longest=None if self._guard is None
-            else self._guard.spec["max_duration"])
+            else self._guard.spec["max_duration"],
+            longest_shed=None if self._guard is None
+            else self._guard.spec["max_shed_duration"])
         if self._guard is not None:
             self.state["_guard"] = self._guard.snapshot()
         if persist:
@@ -349,8 +351,9 @@ class Loop:
             # never read, and is taken out so it cannot bind later as its
             # end comes within reach.
             longest = self._guard.spec["max_duration"]
+            longest_shed = self._guard.spec["max_shed_duration"]
             for name, entry in switches["loads"].items():
-                if decide.too_long(entry, now_epoch, longest):
+                if decide.too_long(entry, now_epoch, longest, longest_shed):
                     seen[name] = entry
         if self._bank_full():
             # The entries stored while the bank reads full are the ones to

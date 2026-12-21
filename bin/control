@@ -541,8 +541,16 @@ def cmd_override(args, override_parser):
                 "\"YYYY-MM-DD HH:MM\", found %r" % args.until)
 
     try:
-        longest = _longest_override(args.node)
-        override.check_longest(expires, time.time(), longest)
+        longest, longest_shed = _longest_override(args.node)
+        # Whether it can add load: a force on or a minimum can. A level held
+        # exactly depends on where the battery has put the load, which this
+        # command cannot see, so it is treated as one that can.
+        adds = state == "on" or (
+            state == "level" and (args.bound or "exactly") != "at-most")
+        expires, note = override.shorten(
+            expires, time.time(), longest if adds else longest_shed, adds)
+        if note:
+            sys.stderr.write(note + "\n")
         if state == "level":
             held = _ladder_levels(args.node)
             level, words = _pick_level(name, args.mode, held)
@@ -577,11 +585,14 @@ _BOUND_WORDS = {"exactly": "held at", "at_least": "kept at least at",
 
 
 def _longest_override(path):
-    """The longest an override may last on this node, in seconds, or None
-    when the node file sets no guard."""
+    """The longest an override that can add load, and the longest one that
+    only reduces load, may last on this node, in seconds. Both are None when
+    the node file sets no guard."""
     node = config.load(path, known_drivers=driver_registry.names())
     guarding = spec.load_guard(node)
-    return None if guarding is None else guarding["max_duration"]
+    if guarding is None:
+        return None, None
+    return guarding["max_duration"], guarding["max_shed_duration"]
 
 
 def _ladder_levels(path):

@@ -60,7 +60,8 @@ http://<the node's tailnet address>:8088/
 
 The page shows each load, whether it is powered and why, any force in effect,
 and the readings the loads decide on. Each load has buttons to force it on or
-off for 5 minutes up to 12 hours, or until a local time. A camera or recorder
+off for 5 minutes up to 7 days, or until a local time. A force on lasts
+at most 12 hours. A camera or recorder
 load also has a list of the levels it can be held at, each named by what the
 load does at that level, such as "Day only" or "Off to save battery". Every
 force and every hold ends on its own. The page also turns shedding on and off.
@@ -183,8 +184,16 @@ in the controller, so the page, the command line and a hand-edited switches file
 all meet the same rule. Switching shedding off counts as an override that adds
 load: while the guard blocks, the controller reads shedding as on, and writes it
 back on once a fresh reading is at or under 15 percent. The page refuses the
-switch. The page and the command line also
-refuse an override longer than 12 hours.
+switch.
+
+An override has a longest time it may last. An override that can add load
+lasts at most 12 hours (`max_duration`). One that only reduces load lasts at
+most 7 days (`max_shed_duration`). The page and the command line do not refuse
+a longer request. They cut it to the longest and say so: the page shows a
+notice, and the command prints a line on its error output. The command cannot
+see where the battery has put a load, so it treats a level held exactly as one
+that can add load. The page options 1d and 7d are for overrides that reduce
+load. An override that adds load is cut to 12 hours whatever the page option.
 
 The guard reads the monitored pack's state of charge when it is fresh, and the
 shunt's only when it is not. It never compares the two. The shunt drifts, and a
@@ -203,12 +212,14 @@ not come back when the charge does. Between 15 and 20 percent, once the limit
 is set, an override is ignored but left in the file. The limit stays in force
 until the charge reaches 20 percent. A gap in the readings neither sets the
 limit nor lifts it. A restart keeps it, and a guard with no history starts
-limited. No override lasts longer than 12 hours: the controller does not read one whose
-end is further off, and removes it from the file. After a reboot the hour
+limited. The controller does not read an override whose end is further off than its
+longest, and removes it from the file. A level held exactly counts as one that
+reduces load here, so a hand-edited file can hold it for the longer time. After a reboot the hour
 between brief overrides counts from the start.
 A fan or heater whose force on is dropped is left to its own temperature rule, as it is when a force ends at its expiry. The cell voltage floor is
 separate and always wins. The settings are `limit_below_pct`, `block_below_pct`,
-`rearm_pct`, `brief`, `brief_cooldown`, `max_duration` and `stale_after`. The
+`rearm_pct`, `brief`, `brief_cooldown`, `max_duration`, `max_shed_duration` and
+`stale_after`. The
 controller publishes `guard_zone` (0 open, 1 limited, 2 closed),
 `guard_charge_pct` and `guard_charge_source` (`pack_soc` or `shunt_soc`), and
 the seconds left in a brief override and until the next one can start.

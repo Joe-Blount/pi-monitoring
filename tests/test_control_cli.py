@@ -1109,12 +1109,29 @@ def test_override_clear_all_removes_every_override(tmp_path):
     assert json.loads(switches_path(tmp_path).read_text())["loads"] == {}
 
 
-def test_override_longer_than_the_guards_maximum_is_refused(tmp_path):
-    controlled_node(tmp_path, extra_control=(
-        "  guard:\n    sources:\n      pack_soc: "
-        "{device: bms, field: state_of_charge_pct}\n    max_duration: 2h\n"))
+GUARD_2H = ("  guard:\n    sources:\n      pack_soc: "
+            "{device: bms, field: state_of_charge_pct}\n    max_duration: 2h\n")
+
+
+def test_override_that_adds_load_is_cut_to_the_guards_maximum_and_says_so(
+        tmp_path):
+    controlled_node(tmp_path, extra_control=GUARD_2H)
+    before = time.time()
+    result = run_switches(tmp_path, "override", "cameras", "on",
+                          "--for", "3h")
+    assert result.returncode == 0, result.stderr
+    assert ("An override that can add load can last at most 2 hours. You "
+            "asked for 3 hours, so it was shortened to 2 hours."
+            in result.stderr)
+    expires = json.loads(switches_path(tmp_path).read_text())[
+        "loads"]["cameras"]["expires_epoch"]
+    assert before + 7150 < expires < time.time() + 7250
+
+
+def test_override_that_only_reduces_load_may_pass_the_adds_load_maximum(
+        tmp_path):
+    controlled_node(tmp_path, extra_control=GUARD_2H)
     result = run_switches(tmp_path, "override", "cameras", "off",
                           "--for", "3h")
-    assert result.returncode != 0
-    assert "at most 2 hours" in result.stderr
-    assert not switches_path(tmp_path).exists()
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""

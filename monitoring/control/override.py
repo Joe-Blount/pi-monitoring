@@ -271,22 +271,34 @@ def expiry_for(text, now, what="the duration"):
         raise OverrideError(str(exc))
 
 
-def check_longest(expires, now, longest):
-    """Refuse an expiry further off than the longest an override may last.
+def shorten(expires, now, longest, adds_load, reason=None):
+    """The expiry an override gets, and a sentence saying so when it is
+    shorter than the one asked for.
 
-    `longest` is in seconds, or None for no limit.
+    `longest` is the most the override may last, in seconds, or None for no
+    limit. An expiry further off is cut to it, never refused. `reason` is
+    the start of the sentence, with one %s for the length, when the usual one
+    does not say why.
     """
-    if longest is not None and expires - now > longest + 1:
-        raise OverrideError(
-            "an override can last at most %s" % _span(longest))
+    if longest is None or expires - now <= longest + 1:
+        return expires, None
+    if reason is None:
+        reason = "An override that %s can last at most %%s" % (
+            "can add load" if adds_load else "only reduces load")
+    note = "%s. You asked for %s, so it was shortened to %s." % (
+        reason % _span(longest), _span(expires - now), _span(longest))
+    return now + longest, note
 
 
 def _span(seconds):
-    if seconds % 3600 == 0:
-        hours = int(seconds // 3600)
-        return "%d hour%s" % (hours, "" if hours == 1 else "s")
-    minutes = int(seconds // 60)
-    return "%d minute%s" % (minutes, "" if minutes == 1 else "s")
+    """A length of time in words: days, hours and minutes, to the minute."""
+    minutes = max(int(round(seconds / 60.0)), 1)
+    parts = []
+    for unit, size in (("day", 1440), ("hour", 60), ("minute", 1)):
+        count, minutes = divmod(minutes, size)
+        if count:
+            parts.append("%d %s%s" % (count, unit, "" if count == 1 else "s"))
+    return " ".join(parts[:2])
 
 
 def expiry_until(text, zone, forms=LOCAL_TIME_FORMATS):

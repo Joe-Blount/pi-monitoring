@@ -1587,6 +1587,26 @@ def test_an_override_too_long_is_removed_from_the_file(tmp_path):
     assert list(dropped) == ["cameras"]
 
 
+def test_an_override_that_only_reduces_load_may_stand_for_days(tmp_path):
+    dropped = {}
+    held = {"shedding_enabled": True, "loads": {"cameras": {
+        "force": "off", "expires_epoch": SOON + 5 * 86400}}}
+    machine, *_ = build(tmp_path, readings=reading(soc=80.0), guard=GUARD,
+                        switches=held, drop=dropped.update)
+    machine.once()
+    assert dropped == {}
+
+
+def test_an_override_that_only_reduces_load_is_removed_past_a_week(tmp_path):
+    dropped = {}
+    held = {"shedding_enabled": True, "loads": {"cameras": {
+        "force": "off", "expires_epoch": SOON + 30 * 86400}}}
+    machine, *_ = build(tmp_path, readings=reading(soc=80.0), guard=GUARD,
+                        switches=held, drop=dropped.update)
+    machine.once()
+    assert list(dropped) == ["cameras"]
+
+
 class FullDetector:
     spec = {"hold": 300.0}
     seconds = 300.0

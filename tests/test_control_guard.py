@@ -8,7 +8,8 @@ SPEC = {"sources": {"pack_soc": {"device": "bms", "field": "soc"},
                     "shunt_soc": {"device": "shunt", "field": "soc"}},
         "stale_after": 180.0, "limit_below_pct": 15.0,
         "block_below_pct": 10.0, "rearm_pct": 20.0, "brief": 300.0,
-        "brief_cooldown": 3600.0, "max_duration": 43200.0}
+        "brief_cooldown": 3600.0, "max_duration": 43200.0,
+        "max_shed_duration": 604800.0}
 
 
 def readings(pack=None, shunt=None, pack_age=0.0, shunt_age=0.0):
@@ -171,6 +172,7 @@ def test_a_guard_takes_its_defaults(tmp_path):
             got["rearm_pct"]) == (15, 10, 20)
     assert got["brief"] == 300 and got["brief_cooldown"] == 3600
     assert got["max_duration"] == 43200 and got["stale_after"] == 180
+    assert got["max_shed_duration"] == 7 * 86400
     assert list(got["sources"]) == ["pack_soc"]
 
 
@@ -181,6 +183,8 @@ def test_a_guard_takes_its_defaults(tmp_path):
     "    rearm_pct: 101\n",
     "    brief: 0\n",
     "    max_duration: 0\n",
+    "    max_shed_duration: 0\n",
+    "    max_duration: 2d\n    max_shed_duration: 1d\n",
     "    colour: red\n",
 ])
 def test_a_guard_with_wrong_settings_is_refused(tmp_path, extra):

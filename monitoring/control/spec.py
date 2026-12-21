@@ -145,7 +145,8 @@ RESYNC_OPTIONAL_SOURCES = ("cell_spread",)
 
 #: The keys of a control block's guard. See monitoring/control/guard.py.
 GUARD_KEYS = {"sources", "stale_after", "limit_below_pct", "block_below_pct",
-              "rearm_pct", "brief", "brief_cooldown", "max_duration"}
+              "rearm_pct", "brief", "brief_cooldown", "max_duration",
+              "max_shed_duration"}
 GUARD_SOURCES = ("pack_soc", "shunt_soc")
 
 #: Keys an irrigation load may carry, and the keys of each of its blocks.
@@ -1185,7 +1186,9 @@ def load_guard(node):
     Below `limit_below_pct` an override that adds load is refused, except for
     one that lasts `brief`, allowed once in `brief_cooldown`. Below
     `block_below_pct` none is allowed. The limit stays in force until the
-    charge reaches `rearm_pct`. No override lasts longer than `max_duration`.
+    charge reaches `rearm_pct`. An override that can add load lasts at most
+    `max_duration`, and one that only reduces load at most
+    `max_shed_duration`.
     """
     raw = node.control.get("guard")
     if raw is None:
@@ -1222,6 +1225,12 @@ def load_guard(node):
                      "override could be asked for again before it ends")
     out["max_duration"] = _duration(where, raw.get("max_duration", "12h"),
                                     "max_duration", allow_zero=False)
+    out["max_shed_duration"] = _duration(
+        where, raw.get("max_shed_duration", "7d"), "max_shed_duration",
+        allow_zero=False)
+    if out["max_shed_duration"] < out["max_duration"]:
+        _fail(where, "max_shed_duration must be at least max_duration, "
+                     "since an override that reduces load is the safer one")
     return out
 
 

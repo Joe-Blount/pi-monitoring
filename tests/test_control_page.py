@@ -568,7 +568,9 @@ def test_a_limited_battery_gives_one_brief_override_of_the_set_length(guarded):
     server, paths = guarded
     publish_guard(paths, 1, guard_brief_wait_seconds=0.0)
     before = time.time()
-    assert band(server, mode="at_least", **{"for": "4h"})[0] == 303
+    status, text = band(server, mode="at_least", **{"for": "4h"})
+    assert status == 200
+    assert "lasts at most 5 minutes" in text and "You asked for 4 hours" in text
     entry = switches(paths)["loads"]["cameras"]
     assert entry["brief"] is True
     assert before + 290 < entry["expires_epoch"] < time.time() + 310
@@ -588,12 +590,43 @@ def test_a_node_with_a_guard_and_no_publication_counts_as_closed(guarded):
     assert status == 400
 
 
-def test_an_override_longer_than_the_guards_maximum_is_refused(guarded):
+def test_an_override_that_adds_load_is_cut_to_the_guards_maximum_and_says_so(
+        guarded):
     server, paths = guarded
     publish_guard(paths, 0)
-    status, text = band(server, mode="at_most", **{"for": "4h"})
-    assert status == 400 and "at most 2 hours" in text
-    assert band(server, mode="at_most", **{"for": "1h"})[0] == 303
+    before = time.time()
+    status, text = band(server, mode="at_least", **{"for": "4h"})
+    assert status == 200
+    assert ("An override that can add load can last at most 2 hours. You "
+            "asked for 4 hours, so it was shortened to 2 hours.") in text
+    expires = switches(paths)["loads"]["cameras"]["expires_epoch"]
+    assert before + 7190 < expires < time.time() + 7210
+
+
+def test_an_override_within_the_maximum_is_saved_with_no_notice(guarded):
+    server, paths = guarded
+    publish_guard(paths, 0)
+    assert band(server, mode="at_least", **{"for": "1h"})[0] == 303
+
+
+def test_an_override_that_only_reduces_load_may_last_a_week(guarded):
+    server, paths = guarded
+    publish_guard(paths, 0)
+    before = time.time()
+    assert band(server, mode="at_most", **{"for": "7d"})[0] == 303
+    expires = switches(paths)["loads"]["cameras"]["expires_epoch"]
+    assert before + 7 * 86400 - 10 < expires < time.time() + 7 * 86400 + 10
+
+
+def test_an_override_that_only_reduces_load_is_cut_to_a_week_and_says_so(
+        guarded):
+    server, paths = guarded
+    publish_guard(paths, 0)
+    far = time.strftime("%Y-%m-%dT%H:%M", time.localtime(time.time() + 30 * 86400))
+    status, text = band(server, mode="at_most", **{"for": "until", "until": far})
+    assert status == 200
+    assert ("An override that only reduces load can last at most 7 days. "
+            "You asked for 30 days, so it was shortened to 7 days.") in text
 
 
 def test_the_page_tells_what_the_guard_allows(guarded):

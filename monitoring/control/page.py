@@ -36,7 +36,7 @@ from monitoring.control import (files, levels, location, modes, override,
 
 #: The durations the page offers. The page refuses any other, so what it can
 #: set stays as small as what it shows.
-DURATIONS = ("5m", "15m", "1h", "4h", "12h")
+DURATIONS = ("5m", "15m", "1h", "4h", "12h", "1d", "7d")
 
 #: The run lengths offered for irrigation. The load's own limits cut a run
 #: shorter whatever is asked.
@@ -55,6 +55,7 @@ padding:1rem;background:#fff;color:#111}
 .load{border-color:#444}}
 h1{font-size:1.3rem}.warn{background:#c62828;color:#fff;padding:.6rem}
 .error{background:#ef6c00;color:#fff;padding:.6rem}
+.notice{background:#1565c0;color:#fff;padding:.6rem}
 .load{border:1px solid #ccc;border-radius:.4rem;padding:.6rem;margin:.6rem 0}
 .on{color:#2e7d32;font-weight:bold}.off{color:#c62828;font-weight:bold}
 button,select,input{font-size:1rem;padding:.4rem;margin:.2rem 0}
@@ -354,7 +355,7 @@ document.querySelectorAll('form[data-rank]').forEach(function(f){
 """
 
 
-def render(view, message=None):
+def render(view, message=None, notice=None):
     esc = html.escape
     parts = ["<!doctype html><html lang=en><head><meta charset=utf-8>",
              "<meta name=viewport content='width=device-width,"
@@ -366,6 +367,8 @@ def render(view, message=None):
     parts.append("<h1>%s</h1>" % esc(title))
     if message:
         parts.append("<p class=error>%s</p>" % esc(message))
+    if notice:
+        parts.append("<p class=notice>%s</p>" % esc(notice))
     for problem in view.problems:
         parts.append("<p class=error>%s</p>" % esc(problem))
 
@@ -561,8 +564,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _page(self, status=200, message=None):
-        self._send(status, "text/html", render(View(self.paths), message))
+    def _page(self, status=200, message=None, notice=None):
+        self._send(status, "text/html",
+                   render(View(self.paths), message, notice))
 
     def do_GET(self):
         if self._refuse_client():
@@ -599,12 +603,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         action = urllib.parse.urlsplit(self.path).path
         try:
-            self._apply(action, field)
+            note = self._apply(action, field)
         except override.OverrideError as exc:
             self._page(400, str(exc))
             return
         except LookupError:
             self._send(404, "text/plain", "not found\n")
+            return
+        if note:
+            # Saved, but not as asked: say so on the page rather than
+            # redirecting past the explanation.
+            self._page(200, notice=note)
             return
         self.send_response(303)
         self.send_header("Location", "/")
@@ -612,6 +621,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def _apply(self, action, field):
+        """Carry out a request. Returns a sentence when what was saved is
+        not what was asked for, or None."""
         path = self.paths.switches
         view = View(self.paths)
         if action == "/shedding":
@@ -681,7 +692,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "choose one of %s, or until" % ", ".join(offered))
 
         brief = False
-        if self._adds_load(view, name, state, level, bound):
+        note = None
+        adds = self._adds_load(view, name, state, level, bound)
+        if adds:
             zone = view.guard_state()
             if zone == guard_zone.CLOSED:
                 raise override.OverrideError(
@@ -694,9 +707,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "The battery is low and the brief override was used "
                         "recently. The next one can start in %s."
                         % _minutes(wait))
-                expires, brief, full = now + view.guard["brief"], True, False
-        override.check_longest(
-            expires, now, view.guard["max_duration"] if view.guard else None)
+                brief, full = True, False
+                note = override.shorten(
+                    expires, now, view.guard["brief"], adds,
+                    "The battery is low, so an override that adds load "
+                    "lasts at most %s")[1]
+                expires = min(expires, now + view.guard["brief"])
+        longest = None
+        if view.guard:
+            longest = view.guard["max_duration" if adds
+                                 else "max_shed_duration"]
+        expires, longer = override.shorten(expires, now, longest, adds)
+        note = note or longer
 
         if state in override.STATES:
             override.force(name, state, expires, path=path,
@@ -707,6 +729,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 levels={row: {step for step, _ in steps}
                         for row, steps in view.levels.items()},
                 bound=bound, brief=brief, until_full=full)
+        return note
 
     @staticmethod
     def _level(view, name, text):

@@ -279,3 +279,30 @@ def test_an_unreadable_file_is_left_alone_by_a_conditional_clear(tmp_path):
     assert override.clear_if_unchanged({"a": {"force": "on"}},
                                        path=str(path)) is False
     assert path.read_text() == "{not json"
+
+
+def test_an_expiry_within_the_longest_is_kept_with_no_note():
+    assert override.shorten(1000.0, 0.0, 3600.0, True) == (1000.0, None)
+
+
+def test_an_expiry_past_the_longest_is_cut_and_the_note_gives_both_lengths():
+    expires, note = override.shorten(10 * 3600.0, 0.0, 12 * 600.0, True)
+    assert expires == 7200.0
+    assert note == ("An override that can add load can last at most 2 hours. "
+                    "You asked for 10 hours, so it was shortened to 2 hours.")
+
+
+def test_the_note_names_the_kind_of_override_by_what_it_does_to_the_load():
+    _, note = override.shorten(30 * 86400.0, 0.0, 7 * 86400.0, False)
+    assert note == ("An override that only reduces load can last at most "
+                    "7 days. You asked for 30 days, so it was shortened to "
+                    "7 days.")
+
+
+def test_a_node_with_no_limit_keeps_any_expiry():
+    assert override.shorten(1e9, 0.0, None, True) == (1e9, None)
+
+
+def test_a_length_that_is_not_whole_is_given_in_two_units():
+    _, note = override.shorten(3 * 86400.0 + 5400.0, 0.0, 3600.0, True)
+    assert "You asked for 3 days 1 hour," in note
