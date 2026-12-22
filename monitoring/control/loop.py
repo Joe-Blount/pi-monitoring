@@ -35,7 +35,7 @@ import os
 import sys
 
 from . import (clock, decide, estimate, files, guard, levels, meter, override,
-               relay, resync, spec, sun)
+               relay, resync, runway, spec, sun)
 
 
 class LoopError(RuntimeError):
@@ -126,6 +126,11 @@ class Loop:
         self._resync = None if resyncing is None else resync.Resync(resyncing)
         self._resync_failing = False
         self._resync_fields = {}
+        # What the days of sun ahead leave in the bank at each shed level.
+        # It only reports.
+        self._runway = spec.load_runway(node)
+        self._runway_fields = {}
+        self._runway_failing = False
         # The last request to lower the shunt's count: when, on the
         # monotonic clock, and as (percent, epoch) for publishing.
         self._clamp_mono = {}
@@ -251,6 +256,8 @@ class Loop:
             self._watch_resync(readings, mono_now, local_now, verdict)
         if persist and self._meter is not None:
             self._watch_estimate(local_now, suns)
+        if persist and self._runway is not None:
+            self._watch_runway(readings, local_now, suns)
         if persist:
             files.write_state(self.state, self._state_path, boot=self._boot)
             self._save_persisted()
@@ -502,6 +509,53 @@ class Loop:
                 sys.stderr.write("day estimate: %s\n" % exc)
             self._estimate_failing = True
 
+    def _watch_runway(self, readings, local_now, suns):
+        """Work out the charge each shed level leaves through the days of sun
+        ahead. A failure is reported and otherwise ignored: controlling is
+        the job. With nothing honest to say, only `runway_ok` is published,
+        as 0."""
+        try:
+            self._runway_fields = self._runway_plan(readings, local_now, suns)
+            self._runway_failing = False
+        except Exception as exc:
+            self._runway_fields = {"runway_ok": 0.0}
+            if not self._runway_failing:
+                sys.stderr.write("runway: %s\n" % exc)
+            self._runway_failing = True
+
+    def _runway_plan(self, readings, local_now, suns):
+        none = {"runway_ok": 0.0}
+        block = self._runway
+        if not suns:
+            return none
+        forecast = readings.get(block["forecast"]) or {}
+        fields = forecast.get("fields") or {}
+        midnight = local_now.replace(hour=0, minute=0, second=0,
+                                     microsecond=0).timestamp()
+        if (not forecast.get("age_seconds", float("inf"))
+                <= block["stale_after"]
+                or abs((fields.get("today_epoch") or 0.0) - midnight) > 1.0):
+            return none
+        charge = None
+        for key in spec.RUNWAY_SOURCES:
+            source = block["sources"].get(key)
+            if source is None:
+                continue
+            reading = readings.get(source["device"]) or {}
+            value = (reading.get("fields") or {}).get(source["field"])
+            if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and 0.0 <= value <= 100.0
+                    and reading.get("age_seconds", float("inf"))
+                    <= block["charge_stale_after"]):
+                charge = float(value)
+                break
+        if charge is None:
+            return none
+        today = suns[len(suns) // 2]
+        return runway.plan(block, charge, fields, self._estimate_fields,
+                           local_now, today["sunrise"], today["sunset"]
+                           ) or none
+
     def _undriven_branches(self):
         """The branches the node file turns off that the wiring leaves
         running: the meter's list of loads nothing drives, kept to the
@@ -718,6 +772,7 @@ class Loop:
         fields.update(self._resync_fields)
         fields.update(self._guard_fields)
         fields.update(self._estimate_fields)
+        fields.update(self._runway_fields)
         if self._meter is not None:
             fields.update(self._meter.base_fields())
             # Apart from the loads, so a load the node file disables still

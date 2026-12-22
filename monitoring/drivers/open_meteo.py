@@ -31,6 +31,16 @@ URL, and the location code's messages can quote the numbers it refused, so what
 goes into a failure here is chosen rather than copied. There is deliberately no
 raw mode, since the raw answer is what carries the echo.
 
+The days ahead
+--------------
+With ``days`` set, the answer also carries the radiation each coming day
+brings, in watt-hours per square metre: ``left_today_wh_m2`` for what is still
+to come of today, ``today_wh_m2`` for the whole of it, ``day1_wh_m2`` for
+tomorrow, and so on to ``days``. A load
+that plans a stretch of days reads these. ``today_epoch`` is the local
+midnight the answer calls today, so a reader can tell a forecast about
+another day from this one, as ``sunrise_epoch`` does for the morning.
+
 Once an hour, and an honest age
 -------------------------------
 A forecast moves slowly and the service is free, while telegraf runs this every
@@ -85,6 +95,11 @@ MAX_REPLY_BYTES = 256 * 1024
 MAX_WM2 = 1500.0
 
 FIELD = "shortwave_wm2"
+LEFT_FIELD = "left_today_wh_m2"
+WHOLE_FIELD = "today_wh_m2"
+TODAY_FIELD = "today_epoch"
+#: The most days ahead the driver will report.
+MAX_DAYS = 6
 #: Which morning the number is about. A forecast fetched with a clock a day
 #: behind describes the wrong morning and looks fresh for hours, so a reader
 #: compares this with the sunrise it is planning for.
@@ -155,6 +170,55 @@ def mean_after_sunrise(document, after, hours):
     return float(sum(morning)) / len(morning)
 
 
+def daily_totals(document, now, days):
+    """The radiation still to come today and each of the next `days` days, in
+    watt-hours per square metre, with the local midnight that starts today.
+
+    `now` is naive local time like everything in the answer. Each stamp carries
+    the mean of the hour before it, so an hour counts as the day of its
+    middle. A day with an hour missing raises: a sum over the hours that
+    happened to arrive is a smaller number with nothing to say so.
+    """
+    if not isinstance(document, dict) or document.get("error"):
+        raise DriverError("the forecast service answered with no forecast")
+    try:
+        stamps = document["hourly"]["time"]
+        values = document["hourly"]["shortwave_radiation"]
+    except (KeyError, TypeError):
+        raise DriverError("the forecast answer is missing radiation or sunrise")
+    if not all(isinstance(part, list) for part in (stamps, values)):
+        raise DriverError("the forecast answer is missing radiation or sunrise")
+
+    half_hour = datetime.timedelta(minutes=30)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    sums = [0.0] * (days + 1)
+    hours = [0] * (days + 1)
+    left = 0.0
+    for stamp, value in zip(map(_moment, stamps), values):
+        if stamp is None:
+            continue
+        index = (stamp - half_hour - midnight).days
+        if not 0 <= index <= days:
+            continue
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or not 0.0 <= value <= MAX_WM2):
+            raise DriverError("the forecast answer has an unusable radiation "
+                              "value")
+        sums[index] += float(value)
+        hours[index] += 1
+        if index == 0 and stamp > now:
+            left += float(value)
+    # The last stamp of a day is the next midnight's, so the final day lacks
+    # one when the answer ends there. That hour is night.
+    if (any(count != 24 for count in hours[:-1]) or hours[-1] < 23):
+        raise DriverError("the forecast answer stops before the last day "
+                          "ends")
+    fields = {LEFT_FIELD: left, WHOLE_FIELD: sums[0]}
+    for day in range(1, days + 1):
+        fields["day%d_wh_m2" % day] = sums[day]
+    return fields, midnight
+
+
 def _failure(exc):
     """What can safely be said about a failed request.
 
@@ -194,6 +258,11 @@ class OpenMeteoDriver(Driver):
                 or not 1 <= self.hours <= 24):
             raise DriverError("device %r hours must be a whole number from 1 "
                               "to 24, found %r" % (name, self.hours))
+        self.days = self.params.get("days", 0)
+        if (isinstance(self.days, bool) or not isinstance(self.days, int)
+                or not 0 <= self.days <= MAX_DAYS):
+            raise DriverError("device %r days must be a whole number from 0 "
+                              "to %d, found %r" % (name, MAX_DAYS, self.days))
         self.timeout = _seconds(self.params.get("timeout", 10),
                                 "device %r timeout" % name)
         self.state_file = self.params.get(
@@ -231,7 +300,7 @@ class OpenMeteoDriver(Driver):
             ("hourly", "shortwave_radiation"),
             ("daily", "sunrise"),
             ("timezone", zone.key),
-            ("forecast_days", 2))))
+            ("forecast_days", max(2, self.days + 1)))))
 
     def _ask(self, url):
         """One fetch, turned into the published number.
@@ -257,7 +326,12 @@ class OpenMeteoDriver(Driver):
         after = self._now(zone).replace(tzinfo=None)
         value = mean_after_sunrise(document, after, self.hours)
         sunrise = sunrise_after(document, after).replace(tzinfo=zone)
-        return {FIELD: value, SUNRISE_FIELD: sunrise.timestamp()}
+        fields = {FIELD: value, SUNRISE_FIELD: sunrise.timestamp()}
+        if self.days:
+            totals, midnight = daily_totals(document, after, self.days)
+            fields.update(totals)
+            fields[TODAY_FIELD] = midnight.replace(tzinfo=zone).timestamp()
+        return fields
 
     # -- the record ---------------------------------------------------------
 
@@ -313,11 +387,19 @@ class OpenMeteoDriver(Driver):
                 raise DriverError(recorded["error"])
             value = recorded.get("value")
             sunrise = recorded.get("sunrise")
-            if all(isinstance(number, (int, float))
-                   and not isinstance(number, bool)
-                   for number in (value, sunrise)):
-                return Unchanged({FIELD: float(value),
-                                  SUNRISE_FIELD: float(sunrise)})
+            more = recorded.get("more") or {}
+            if (all(isinstance(number, (int, float))
+                    and not isinstance(number, bool)
+                    for number in (value, sunrise))
+                    and isinstance(more, dict)
+                    and all(isinstance(number, (int, float))
+                            and not isinstance(number, bool)
+                            for number in more.values())
+                    and bool(more) == bool(self.days)):
+                fields = {FIELD: float(value), SUNRISE_FIELD: float(sunrise)}
+                fields.update({key: float(number)
+                               for key, number in more.items()})
+                return Unchanged(fields)
             raise DriverError("the last fetch of the forecast did not finish")
 
         # Before the record, so a location file still being written does not
@@ -330,7 +412,9 @@ class OpenMeteoDriver(Driver):
         except DriverError as exc:
             self._record(at, error=str(exc))
             raise
-        self._record(at, value=fields[FIELD], sunrise=fields[SUNRISE_FIELD])
+        self._record(at, value=fields[FIELD], sunrise=fields[SUNRISE_FIELD],
+                     more={key: number for key, number in fields.items()
+                           if key not in (FIELD, SUNRISE_FIELD)})
         return fields
 
     def read_once(self):

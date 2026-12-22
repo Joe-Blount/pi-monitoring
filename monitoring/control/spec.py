@@ -19,7 +19,7 @@ import math
 
 from ..duration import DurationError
 from ..duration import seconds as _seconds
-from . import relay
+from . import relay, runway
 
 #: Load types a controller will drive. Anything else declared is refused at
 #: load time rather than skipped at run time, because a load the file says is
@@ -99,7 +99,7 @@ DAY_SECONDS = 86400.0
 #: the machine had previously been up. A path here could only move the writes
 #: onto the card in exchange for state that is thrown away on arrival.
 CONTROL_KEYS = {"enabled", "guard", "loads", "loop_interval", "meter",
-                "resync", "relay_trigger", "spare_pins"}
+                "resync", "relay_trigger", "runway", "spare_pins"}
 
 #: Keys this module answers for itself, with the reason an operator needs.
 #:
@@ -130,6 +130,12 @@ SOURCE_KEYS = {"device", "field"}
 
 #: The keys of a control block's meter. See monitoring/control/meter.py.
 METER_KEYS = {"shunt", "charge", "wired_around", "state_file"}
+
+#: The keys of a control block's runway. See monitoring/control/runway.py.
+RUNWAY_KEYS = {"forecast", "sources", "panel_wh_per_wh_m2",
+               "panel_loss_wh_per_day", "volts",
+               "floor_pct", "margin_pct", "stale_after", "charge_stale_after"}
+RUNWAY_SOURCES = ("pack_soc", "shunt_soc")
 
 #: The keys of a control block's resync. See monitoring/control/resync.py.
 RESYNC_KEYS = {"sources", "volts_above", "amps_within", "pack_soc_at_least",
@@ -1046,6 +1052,85 @@ def load_meter(node, loads):
             if isinstance(part, dict)])
     return {"shunt": shunt, "charge": charge, "wired_around": list(wired),
             "running_undriven": running_undriven, "state_file": state_file}
+
+
+def load_runway(node):
+    """The node's look-ahead over the days of sun, or None when its control
+    block has none.
+
+    `forecast` names the forecast device, which has to read the days ahead.
+    `sources` names the charge readings: `pack_soc` is read when it is fresh
+    and `shunt_soc` only when it is not. The percentage applies to the
+    battery block's bank capacity. `panel_wh_per_wh_m2` is the watt-hours the
+    panels put into the bank for each watt-hour per square metre the forecast
+    gives, which is the array's rating in kilowatts less its losses.
+    `panel_loss_wh_per_day` is what each day takes off the figure that
+    gives, for light too weak or too low to charge at all.
+    `floor_pct` and `margin_pct` set the charge a shed level has to keep above
+    at its lowest.
+    """
+    raw = node.control.get("runway")
+    if raw is None:
+        return None
+    where = "control runway"
+    _only(where, raw, RUNWAY_KEYS)
+    _required(where, raw, "forecast", "sources", "panel_wh_per_wh_m2")
+    devices = {device.name for device in node.devices if device.enabled}
+    named = raw["forecast"]
+    _only(where + " forecast", named, {"device"})
+    if named.get("device") not in devices:
+        _fail(where + " forecast", "names device %r, which this node does "
+              "not declare, or which is declared and disabled"
+              % (named.get("device"),))
+    declared = {device.name: device for device in node.devices}[named["device"]]
+    days = declared.params.get("days", 0)
+    if declared.driver != "open_meteo" or not isinstance(days, int) \
+            or isinstance(days, bool) or days < runway.DAYS:
+        _fail(where + " forecast", "device %r has to be an open_meteo device "
+              "with days of at least %d, or there is no forecast for the "
+              "days ahead" % (named["device"], runway.DAYS))
+    sources = raw["sources"]
+    _only(where + " sources", sources, set(RUNWAY_SOURCES))
+    if not sources:
+        _fail(where + " sources", "needs at least one of %s"
+              % ", ".join(RUNWAY_SOURCES))
+    bank = node.battery.get("bank_capacity_ah")
+    if (isinstance(bank, bool) or not isinstance(bank, (int, float))
+            or bank <= 0):
+        _fail(where, "needs the battery block's bank_capacity_ah, which "
+                     "the charge percentage applies to")
+    out = {"forecast": named["device"], "bank_ah": float(bank),
+           "sources": {key: _source("%s sources %s" % (where, key),
+                                    sources[key], devices)
+                       for key in RUNWAY_SOURCES if key in sources}}
+    out["panel_wh_per_wh_m2"] = _number(where, raw["panel_wh_per_wh_m2"],
+                                        "panel_wh_per_wh_m2")
+    if not 0 < out["panel_wh_per_wh_m2"] <= 20:
+        _fail(where, "panel_wh_per_wh_m2 must be above 0 and at most 20, "
+                     "found %r" % (raw["panel_wh_per_wh_m2"],))
+    out["panel_loss_wh_per_day"] = _number(
+        where, raw.get("panel_loss_wh_per_day", 0), "panel_loss_wh_per_day")
+    if not 0 <= out["panel_loss_wh_per_day"] <= 5000:
+        _fail(where, "panel_loss_wh_per_day must be from 0 to 5000, found %r"
+                     % (raw.get("panel_loss_wh_per_day"),))
+    out["volts"] = _number(where, raw.get("volts", 13.2), "volts")
+    if not 10 <= out["volts"] <= 16:
+        _fail(where, "volts must be from 10 to 16, found %r"
+                     % (raw.get("volts"),))
+    out["floor_pct"] = _number(where, raw.get("floor_pct", 30), "floor_pct")
+    out["margin_pct"] = _number(where, raw.get("margin_pct", 5),
+                                "margin_pct")
+    if not (0 <= out["floor_pct"] and 0 <= out["margin_pct"]
+            and out["floor_pct"] + out["margin_pct"] < 100):
+        _fail(where, "floor_pct and margin_pct must not be negative and "
+                     "must add to less than 100, found %r and %r"
+                     % (raw.get("floor_pct"), raw.get("margin_pct")))
+    out["stale_after"] = _duration(where, raw.get("stale_after", "3h"),
+                                   "stale_after", allow_zero=False)
+    out["charge_stale_after"] = _duration(
+        where, raw.get("charge_stale_after", "3m"), "charge_stale_after",
+        allow_zero=False)
+    return out
 
 
 def load_resync(node):

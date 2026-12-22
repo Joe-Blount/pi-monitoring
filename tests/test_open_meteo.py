@@ -478,3 +478,91 @@ def test_a_network_error_quoting_the_url_never_reaches_the_message(tmp_path):
         world.driver().read()
     assert "12.3" not in str(raised.value)
     assert "open-meteo.com" not in str(raised.value)
+
+
+# -- the days ahead ---------------------------------------------------------
+
+NOON = datetime.datetime(2026, 11, 7, 12, 0, tzinfo=fx.ZONE)
+
+
+def days_answer(scale=(1.0, 2.0, 3.0), hours=24):
+    """Three days of hourly radiation: 100 W/m2 times the day's scale for the
+    eight stamps from 09:00 to 16:00, zero otherwise. The answer ends at the
+    last stamp of the third day, so the third day has no stamp of the next
+    midnight; `hours` is how many of the 72 stamps are kept."""
+    times, values = [], []
+    for day, factor in zip((7, 8, 9), scale):
+        for hour in range(24):
+            times.append("2026-11-%02dT%02d:00" % (day, hour))
+            values.append(100.0 * factor if 9 <= hour <= 16 else 0.0)
+    document = fx.answer()
+    document["hourly"] = {"time": times[:len(times) - (24 - hours)],
+                          "shortwave_radiation": values[:len(times)
+                                                        - (24 - hours)]}
+    document["daily"] = {"time": ["2026-11-07", "2026-11-08", "2026-11-09"],
+                         "sunrise": ["2026-11-07T06:58", "2026-11-08T07:00",
+                                     "2026-11-09T07:01"]}
+    return document
+
+
+def days_world(tmp_path, document=None, now=NOON):
+    service = Service(fx.body(days_answer() if document is None
+                              else document))
+    world = World(tmp_path, service)
+    world.now = now
+    return world
+
+
+def test_with_days_the_request_covers_each_day_and_one_more(tmp_path):
+    world = days_world(tmp_path)
+    world.driver(days=2).read()
+    assert "forecast_days=3" in world.service.urls[0]
+
+
+def test_with_days_each_coming_day_is_published_in_watt_hours(tmp_path):
+    world = days_world(tmp_path)
+    fields = world.driver(days=2).read()
+    assert fields["left_today_wh_m2"] == pytest.approx(400.0)
+    assert fields["today_wh_m2"] == pytest.approx(800.0)
+    assert fields["day1_wh_m2"] == pytest.approx(1600.0)
+    assert fields["day2_wh_m2"] == pytest.approx(2400.0)
+
+
+def test_with_days_the_answer_names_the_midnight_it_calls_today(tmp_path):
+    world = days_world(tmp_path)
+    fields = world.driver(days=2).read()
+    midnight = datetime.datetime(2026, 11, 7, tzinfo=fx.ZONE).timestamp()
+    assert fields["today_epoch"] == midnight
+
+
+def test_with_days_the_morning_figures_are_still_published(tmp_path):
+    world = days_world(tmp_path)
+    fields = world.driver(days=2).read()
+    assert "shortwave_wm2" in fields and "sunrise_epoch" in fields
+
+
+def test_with_days_a_poll_inside_the_hour_repeats_every_figure_unchanged(
+        tmp_path):
+    world = days_world(tmp_path)
+    first = world.driver(days=2).read()
+    world.mono += 60.0
+    again = world.driver(days=2).read()
+    assert isinstance(again, Unchanged)
+    assert dict(again) == dict(first)
+
+
+def test_without_days_only_the_morning_figures_are_published(tmp_path):
+    world = days_world(tmp_path)
+    assert set(world.driver().read()) == {"shortwave_wm2", "sunrise_epoch"}
+
+
+def test_an_answer_that_ends_before_the_last_day_does_is_a_failed_read(tmp_path):
+    world = days_world(tmp_path, days_answer(hours=20))
+    with pytest.raises(DriverError):
+        world.driver(days=2).read()
+
+
+@pytest.mark.parametrize("days", [-1, 7, 1.5, True, "2"])
+def test_a_number_of_days_that_makes_no_sense_is_refused(tmp_path, days):
+    with pytest.raises(DriverError):
+        days_world(tmp_path).driver(days=days)

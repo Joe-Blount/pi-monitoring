@@ -29,11 +29,13 @@ class FakeDevice:
     def __init__(self, name, enabled=True):
         self.name = name
         self.enabled = enabled
+        self.driver = "open_meteo" if name == "forecast" else "other"
+        self.params = {"days": 2} if name == "forecast" else {}
 
 
 class FakeNode:
     def __init__(self, loads, devices=("bms", "mppt", "shunt"), meter=None,
-                 resync=None, battery=None, guard=None):
+                 resync=None, battery=None, guard=None, runway=None):
         self.devices = [FakeDevice(name) for name in devices]
         self.control = {"loads": loads, "relay_trigger": "high"}
         self.battery = battery or {}
@@ -43,6 +45,8 @@ class FakeNode:
             self.control["resync"] = resync
         if guard is not None:
             self.control["guard"] = guard
+        if runway is not None:
+            self.control["runway"] = runway
 
 
 LADDER = {
@@ -74,7 +78,7 @@ def reading(soc=60.0, cell=3.30, age=1.0):
 def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
           switches=None, loads=None, boot=BOOT, prune=None, meter=None,
           resync=None, battery=None, guard=None, drop=None,
-          restore_shedding=None):
+          restore_shedding=None, runway=None, devices=("bms", "mppt", "shunt")):
     """A loop whose world is entirely under the test's control."""
     pin = relay.Pretend(23, relay.ENERGIZE_TO_SHED, relay.HIGH)
     published = {}
@@ -84,8 +88,8 @@ def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
              else reading()}
 
     machine = loop.Loop(
-        FakeNode(loads or {"cameras": CAMERAS}, meter=meter, resync=resync,
-                 battery=battery, guard=guard),
+        FakeNode(loads or {"cameras": CAMERAS}, devices=devices, meter=meter,
+                 resync=resync, battery=battery, guard=guard, runway=runway),
         LOCATION, ZONE,
         relays={"cameras": pin},
         now=lambda: state["now"],
@@ -1912,3 +1916,80 @@ def test_a_sync_retry_is_not_shortened_by_a_clamp_request_in_between(
     request.unlink()
     feed_full(machine, state, 800, 1400)
     assert not request.exists()
+
+
+# -- the look-ahead over the days of sun --------------------------------------
+
+RUNWAY = {"forecast": {"device": "forecast"},
+          "sources": {"pack_soc": {"device": "bms",
+                                   "field": "state_of_charge_pct"}},
+          "panel_wh_per_wh_m2": 1.0, "volts": 10.0}
+
+MIDNIGHT = datetime.datetime(2026, 6, 21, tzinfo=ZONE).timestamp()
+
+
+def runway_readings(soc=80.0, today=MIDNIGHT, age=60.0, wh=500.0):
+    out = reading(soc=soc)
+    out["forecast"] = {"fields": {
+        "left_today_wh_m2": wh, "today_wh_m2": wh, "day1_wh_m2": wh,
+        "day2_wh_m2": wh,
+        "today_epoch": today}, "age_seconds": age}
+    return out
+
+
+def runway_loop(tmp_path, readings):
+    machine, _, published, state = build(
+        tmp_path, readings=readings, battery={"bank_capacity_ah": 100},
+        runway=RUNWAY, devices=("bms", "mppt", "shunt", "forecast"))
+    machine._estimate_fields = {"est_ah_normal": 48.0, "est_ah_1": 24.0,
+                                "est_text_1": "Day only"}
+    return machine, published
+
+
+def test_the_runway_is_published_from_the_forecast_and_the_charge(tmp_path):
+    machine, published = runway_loop(tmp_path, runway_readings())
+    machine.once()
+    fields = published["fields"]
+    assert fields["runway_ok"] == 1.0
+    assert fields["runway_charge_pct"] == 80.0
+    assert "runway_low_pct_normal" in fields and "runway_pick" in fields
+
+
+def test_a_stale_forecast_publishes_no_plan(tmp_path):
+    machine, published = runway_loop(tmp_path, runway_readings(age=4 * 3600.0))
+    machine.once()
+    assert published["fields"]["runway_ok"] == 0.0
+    assert "runway_pick" not in published["fields"]
+
+
+def test_a_forecast_about_another_day_publishes_no_plan(tmp_path):
+    machine, published = runway_loop(
+        tmp_path, runway_readings(today=MIDNIGHT - 86400.0))
+    machine.once()
+    assert published["fields"]["runway_ok"] == 0.0
+
+
+def test_no_fresh_charge_publishes_no_plan(tmp_path):
+    readings = runway_readings()
+    readings["bms"]["age_seconds"] = 3600.0
+    machine, published = runway_loop(tmp_path, readings)
+    machine.once()
+    assert published["fields"]["runway_ok"] == 0.0
+
+
+def test_a_node_without_a_runway_block_publishes_nothing_of_it(tmp_path):
+    machine, _, published, _ = build(tmp_path)
+    machine.once()
+    assert not [key for key in published["fields"]
+                if key.startswith("runway")]
+
+
+def test_the_runway_never_changes_what_a_load_does(tmp_path):
+    plain, pin, _, _ = build(tmp_path / "plain", readings=reading(soc=5.0))
+    plain.once()
+    watched, pin_two, _, _ = build(
+        tmp_path / "watched", readings=runway_readings(soc=5.0),
+        battery={"bank_capacity_ah": 100}, runway=RUNWAY,
+        devices=("bms", "mppt", "shunt", "forecast"))
+    watched.once()
+    assert pin_two.levels == pin.levels

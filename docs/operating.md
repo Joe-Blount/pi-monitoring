@@ -224,6 +224,33 @@ controller publishes `guard_zone` (0 open, 1 limited, 2 closed),
 `guard_charge_pct` and `guard_charge_source` (`pack_soc` or `shunt_soc`), and
 the seconds left in a brief override and until the next one can start.
 
+## Look ahead over the days of sun
+
+On a node with a `runway` block the controller works out, each pass, the lowest
+the bank reaches at each coming sunrise through today and the next two days. It
+does this at every shed level. The inputs are the bank's charge, the forecast's
+radiation for each day, and what a day costs at each level, which the day
+estimate already works out. The lightest level that keeps the charge at or above
+`floor_pct` plus `margin_pct` is published as `runway_pick`. When none does,
+`runway_shortfall` is `1.0`.
+
+This reports only. No load changes because of it. Read the figures against what
+happens over a week or two before anything acts on them.
+
+The model has two stretches a day, daylight and night. Daylight adds the
+forecast radiation times `panel_wh_per_wh_m2`, less `panel_loss_wh_per_day`
+(never below zero), divided by the bank voltage, and subtracts the level's load
+for those hours. A bank that reaches full wastes the
+rest. The figures are only as good as the panel factor and the forecast. Check
+the factor by comparing `runway_solar_ah_` for a day with that day's yield from
+the Victron.
+
+The forecast is asked for once an hour. A forecast older than `stale_after`
+(3 hours), or one about another day, gives `runway_ok` of `0.0` and no plan. A
+charge reading older than `charge_stale_after` (3 minutes) does the same. The
+day estimate has to have a figure for every camera branch, including the
+recorder, before there is anything to look ahead with.
+
 ## Stop the controller shedding anything, without stopping the controller
 
 ```
@@ -982,6 +1009,12 @@ the point with no `load` tag:
 | `est_ah_1`, `est_ah_2`, and so on | The same day with every camera group at the first, second, and later level of its shed ladder. |
 | `est_text_1`, `est_text_2`, and so on | What each of those levels does, in words, as the override page says it. |
 | `est_day_hours` | The hours between sunrise and sunset that the estimates assume. |
+| `runway_ok` | `1.0` when the look-ahead has a plan, `0.0` when it has none: the forecast is stale or about another day, no charge reading is fresh, or the day estimate has no figures yet. Absent on a node with no `runway` block. The other `runway_` fields are present only when this is `1.0`. |
+| `runway_charge_pct` | The bank charge the look-ahead started from. |
+| `runway_low_pct_normal`, `runway_low_pct_1`, and so on | The lowest charge the bank reaches at a coming sunrise over today and the next two days, with nothing shed and at each shed level. |
+| `runway_pick`, `runway_pick_text` | The lightest level whose lowest charge stays at or above the floor plus the margin, and what it does in words. `0` is nothing shed. |
+| `runway_shortfall` | `1.0` when no level keeps the floor and the margin. Then `runway_pick` is the deepest level, and its lowest charge says how far short it falls. |
+| `runway_solar_ah_0`, `runway_solar_ah_1`, `runway_solar_ah_2` | The amp-hours the forecast gives the bank: what is left of today, tomorrow and the day after. Compare each with the Victron's yield for the day to check the panel factor. |
 | `published_age_seconds` | How long ago the controller wrote what the collector just read, measured by the collector. A loop that has wedged shows here as an age that keeps growing while every other field holds still. |
 
 When the controller has published nothing, or what it published is from a

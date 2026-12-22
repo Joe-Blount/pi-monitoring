@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -622,11 +623,17 @@ def test_an_override_that_only_reduces_load_is_cut_to_a_week_and_says_so(
         guarded):
     server, paths = guarded
     publish_guard(paths, 0)
-    far = time.strftime("%Y-%m-%dT%H:%M", time.localtime(time.time() + 30 * 86400))
-    status, text = band(server, mode="at_most", **{"for": "until", "until": far})
+    far = time.strftime("%Y-%m-%dT%H:%M",
+                        time.localtime(time.time() + 30 * 86400))
+    status, text = band(server, mode="at_most",
+                        **{"for": "until", "until": far})
     assert status == 200
-    assert ("An override that only reduces load can last at most 7 days. "
-            "You asked for 30 days, so it was shortened to 7 days.") in text
+    # The time is read in the site's zone, which can differ from this
+    # machine's by hours, so the length asked for is about thirty days.
+    assert re.search(
+        r"An override that only reduces load can last at most 7 days\. "
+        r"You asked for (29 days \d+ hours?|30 days( \d+ hours?)?), so it "
+        r"was shortened to 7 days\.", text)
 
 
 def test_the_page_tells_what_the_guard_allows(guarded):

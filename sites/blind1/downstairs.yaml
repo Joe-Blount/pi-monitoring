@@ -162,6 +162,20 @@ devices:
     params: {path: /var/lib/wavlink-recover/state.json}
     tags: {location: network}
 
+  # The forecast of the sun over the coming days, for the controller's
+  # look-ahead. It reaches the controller through the readings cache like any
+  # other device, so the controller never touches the network, and the service
+  # is asked at most once an hour however often this runs. The position comes
+  # from /etc/monitoring/location.yaml and never from this file.
+  - name: forecast
+    driver: open_meteo
+    mode: poll
+    interval: 5m
+    tags: {location: forecast}
+    params:
+      days: 2
+      timeout: 10s
+
   # The load controller, read as though it were a device.
   #
   # The controller is a separate service, not a collector. What it decided
@@ -229,6 +243,29 @@ control:
       - {device: mppt, field: battery_amps}
     wired_around: []
     state_file: /var/lib/monitoring/blind1-loads.json
+
+  # The look-ahead over the days of sun. It works out the lowest the bank
+  # reaches through today and the next two days at each shed level, from the
+  # forecast and what a day costs at that level, and publishes the lightest
+  # level that keeps the charge above floor_pct plus margin_pct. It reports
+  # only: no load changes because of it. The charge is the bank's percentage,
+  # pack first and shunt when the pack is not fresh, applied to the battery
+  # block's bank capacity. A day's solar is panel_wh_per_wh_m2 times its
+  # forecast radiation in watt-hours per square metre, less
+  # panel_loss_wh_per_day for light too weak or too low to charge. Both come
+  # from a straight-line fit of the Victron's daily yield against the
+  # radiation of the same days, which leaves about 0.5 kWh of day-to-day
+  # scatter, so the margin is wider than the floor alone would need.
+  # See monitoring/control/runway.py.
+  runway:
+    forecast: {device: forecast}
+    sources:
+      pack_soc: {device: bms, field: state_of_charge_pct}
+      shunt_soc: {device: shunt, field: state_of_charge_pct}
+    panel_wh_per_wh_m2: 0.62
+    panel_loss_wh_per_day: 500
+    floor_pct: 30
+    margin_pct: 10
 
   # The low-battery guard. An override that adds load (a force on, a minimum,
   # a pin above what the battery gives, shedding switched off) is dropped at
