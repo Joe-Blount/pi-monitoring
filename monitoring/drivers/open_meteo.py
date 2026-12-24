@@ -17,6 +17,15 @@ second number.
 Each stamp in the answer carries the mean of the hour before it, so an hour
 counts as a morning hour when most of it falls after sunrise.
 
+The request names the machine's zone, not a fixed offset, and the answer's
+times carry no offset of their own, so they are read as local times in that
+same zone. That is right while the answer follows the zone's rules through a
+change of clocks. If the service applies one offset to the whole answer
+instead, the stamps after a change read an hour out until the next fetch
+after it. No fixture covers a change, so which of the two the service does is
+not established here. A day whose hours do not number 24 is refused by the
+daily totals rather than summed.
+
 The position
 ------------
 The service has to be told where to forecast, and this repository is public and
