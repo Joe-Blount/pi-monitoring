@@ -524,6 +524,19 @@ control:
       min_run: 10m                    # a recorder should not be cycled
       min_off: 30m                    # repeatedly in either direction
 
+      # The Auto off box on the override page turns this on. While it is
+      # ticked, the recorder goes off when both camera branches will stay off
+      # for more than min_gap: lead after the last one goes off, until lead
+      # before the first one is due back. The hours it reads are the ones the
+      # cameras hold now, an operator's cap or force included, so a cap that
+      # the page sets is reflected at once. The battery's own steps and the
+      # floor are not forecast, so if a camera comes back early the recorder
+      # comes back with it.
+      auto_off:
+        follows: [cameras_near, cameras_far]
+        min_gap: 2h
+        lead: 2m
+
       # The off time is the recorder's own, started when it was shed, not
       # when the cameras were. So after a floor trip that clears within
       # minutes, a camera branch can come back before the recorder does and

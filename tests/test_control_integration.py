@@ -629,3 +629,40 @@ def test_the_shipped_meter_is_built_for_every_load_the_node_file_can_enable():
     assert built.kinds["irrigation"] == "pump"
     assert built.kinds["irrigation.inverter"] == "inverter"
     assert built.bands["irrigation"] == (30.0, 60.0)
+
+
+# -- the recorder's auto off against the shipped hours -----------------------
+
+def recorder_decision(loads, suns, soc, when, caps=None, ticked=True):
+    switches = {"shedding_enabled": True, "loads": caps or {},
+                "auto_off": {"nvr": True} if ticked else {}}
+    readings = reading(soc)
+    state = {}
+    for step in range(4):
+        decisions, state = decide.decide(
+            when, PAST_THE_TIMERS + step * PAST_THE_TIMERS, True, readings,
+            switches, loads, state, suns)
+    return decisions["nvr"]
+
+
+def test_the_shipped_recorder_follows_both_camera_branches(loads):
+    assert loads["nvr"]["auto_off"] == {
+        "follows": ["cameras_near", "cameras_far"],
+        "min_gap": 7200.0, "lead": 120.0}
+
+
+def test_a_full_battery_keeps_the_recorder_up_through_the_night(loads, suns):
+    assert recorder_decision(loads, suns, 90, at(1)).connected is True
+
+
+def test_caps_that_close_the_cameras_at_night_close_the_recorder_with_them(
+        loads, suns):
+    caps = {name: {"force": "level", "level": level, "bound": "at_most",
+                   "expires_epoch": at(12).timestamp() + 7 * 86400}
+            for name, level in (("cameras_near", 1), ("cameras_far", 2))}
+    night = recorder_decision(loads, suns, 90, at(1), caps)
+    assert night.connected is False
+    assert night.reason_code == decide.AUTO_OFF
+    assert recorder_decision(loads, suns, 90, at(12), caps).connected is True
+    assert recorder_decision(loads, suns, 90, at(1), caps,
+                             ticked=False).connected is True

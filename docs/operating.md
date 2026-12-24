@@ -174,6 +174,29 @@ followed by the level's words. While the clock is untrusted, only a level that
 turns the load off is held, as for a force off, and a minimum is not held at
 all, because it adds load.
 
+## Auto off for the recorder
+
+The recorder has a box on the override page named Auto off. The command line
+does the same: control auto-off nvr on, or off. The setting is kept in the
+switches file, so it survives a restart. It is off until someone ticks it.
+
+While the box is ticked, the recorder goes off when the two camera branches
+will stay off for more than two hours. It goes off 2 minutes after the last
+camera goes off. It comes back 2 minutes before the first camera is due back.
+The node file sets the loads it follows, the gap and the lead, in the auto_off
+block of the load.
+
+The controller reads the hours the cameras hold now. That includes the steps
+the battery has latched, and any cap or force an operator has set, for as long
+as it lasts. It does not forecast the battery. If a step changes and a camera
+comes back early, the recorder comes back with it. Two minimum times still
+apply to the relay: the minimum run and the minimum off time of the recorder.
+
+An operator's force on keeps the recorder up whatever the box says. A force
+off keeps it off as before. The battery floor and the low-battery guard work
+as they do for any load. The reason code is 13 while auto off holds the
+recorder off, and the reason names the time it comes back.
+
 ## Low battery: overrides that add load stop
 
 An override that adds load is a force on, a minimum, or a pin to a level that
@@ -1040,3 +1063,4 @@ a collector fault, never a load with nothing to say.
 | 10 | held by timer | The decision is correct, but a minimum run or minimum off time has not elapsed, so it has not taken effect yet. Also a heater that wants heat with its daily cap used up or its cooldown still running. |
 | 11 | run refused | An irrigation run cannot start: a start condition fails, the day's amp-hours are used, or it is locked out. `reason` says which. |
 | 12 | failed start | An irrigation run stopped because the pump drew outside its range, or no shunt reading came in time to check it. It counts toward the lockout. |
+| 13 | auto off | A load that goes off with others is off because they will stay off for long. `reason` says when it comes back. |

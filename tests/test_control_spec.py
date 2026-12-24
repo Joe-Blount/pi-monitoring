@@ -1534,3 +1534,26 @@ def test_a_cell_spread_without_its_limit_or_with_a_bad_one_is_refused(
         changes["spread_below"] = limit
     with pytest.raises(spec.SpecError):
         spec.load_resync(resync_node(**changes))
+
+
+# -- auto off ---------------------------------------------------------------
+
+def test_auto_off_names_the_loads_it_follows_and_takes_the_usual_times():
+    out = parse(auto_off={"follows": ["near", "far"]})
+    assert out["auto_off"] == {"follows": ["near", "far"],
+                               "min_gap": 7200.0, "lead": 120.0}
+
+
+def test_auto_off_times_can_be_set():
+    out = parse(auto_off={"follows": ["near"], "min_gap": "3h", "lead": "5m"})
+    assert out["auto_off"]["min_gap"] == 10800.0
+    assert out["auto_off"]["lead"] == 300.0
+
+
+@pytest.mark.parametrize("block", [
+    {}, {"follows": []}, {"follows": "near"}, {"follows": [1]},
+    {"follows": ["cameras"]}, {"follows": ["near"], "gap": "2h"},
+    {"follows": ["near"], "min_gap": 0}, "near",
+])
+def test_a_damaged_auto_off_block_is_refused(block):
+    refused(auto_off=block)

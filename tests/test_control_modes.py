@@ -98,6 +98,16 @@ def test_the_floor_wins_over_the_step_and_the_shedding_switch(downstairs):
     assert lines.plan == "Battery 42%. Below 5%: off."
 
 
+def test_a_load_kept_off_by_auto_off_says_so_and_when_it_returns(downstairs):
+    lines = ladder_mode(
+        downstairs["nvr"], shed_level=0.0, powered=0.0,
+        reason_code=float(decide.AUTO_OFF),
+        reason="kept off while cameras_near and cameras_far are off, until "
+               "04:58")
+    assert lines.mode == "Off: auto off"
+    assert "until 04:58" in lines.why
+
+
 def test_a_load_held_by_its_minimum_time_says_so_and_why(downstairs):
     lines = ladder_mode(
         downstairs["cameras_near"], shed_level=0.0, powered=0.0,

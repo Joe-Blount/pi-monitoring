@@ -102,6 +102,9 @@ RUN_REFUSED = 11
 #: range, or no reading came to check it.
 FAILED_START = 12
 
+#: A load kept off because the loads it serves will stay off for a long while.
+AUTO_OFF = 13
+
 
 def _reading(readings, source, stale_after):
     """One field's value, or None when it cannot be trusted.
@@ -899,6 +902,104 @@ def heating_decision(name, spec, readings, now, mono_now, suns, clock_trusted,
     return Decision(name, wanted, 0, code, reason, decided_on), new_state
 
 
+# -- a load that follows others off ------------------------------------------
+
+#: How far ahead the cameras' hours are read, and the steps of the first pass.
+_LOOK_AHEAD = 3 * 86400
+_COARSE = 300
+_FINE = 60
+
+
+def _runs_at(name, spec, state, switches, when, suns):
+    """Whether a ladder load would run at `when`, if what holds it now held.
+
+    What holds it is the tiers latched now, and an operator's force or held
+    level for as long as that lasts. The battery is not forecast, and neither
+    are the timers and the floor, so this answers what the hours say.
+    """
+    entry = (switches.get("loads") or {}).get(name)
+    stamp = when.timestamp()
+    if isinstance(entry, dict):
+        expires = entry.get("expires_epoch")
+        live = (isinstance(expires, (int, float))
+                and not isinstance(expires, bool) and stamp < expires)
+        if live and entry.get("force") in ("on", "off"):
+            return entry["force"] == "on"
+    if not switches.get("shedding_enabled", True):
+        return True
+    tiers = spec["shed_ladder"]["tiers"]
+    latched = (state or {}).get("latched") or {}
+    active = [tier for index, tier in enumerate(tiers)
+              if latched.get(str(index))]
+    if (isinstance(entry, dict) and live and entry.get("force") == "level"
+            and level_words.valid(entry.get("level"), tiers)
+            and entry.get("bound", "exactly") in ("exactly", "at_least",
+                                                  "at_most")):
+        held = (entry["level"], entry.get("bound", "exactly"))
+        if _binds(held, _depth(latched)):
+            active = tiers[:held[0]]
+    return all(permitted_at(tier["schedule"], when, suns)
+               for tier in active)
+
+
+def auto_off_window(spec, specs, states, switches, now, suns):
+    """The stretch in which a load that follows others is kept off, or None.
+
+    The load follows the loads in spec["auto_off"]["follows"]. While none of
+    them runs, they are off together, and when that stretch is longer than
+    min_gap the load is off for it, from `lead` after the last one goes off to
+    `lead` before the first one comes back. Returns (start, end) as epochs
+    with now between them, where end is None when nothing brings them back
+    within the look ahead.
+    """
+    rule = spec["auto_off"]
+    follows = [name for name in rule["follows"] if name in specs]
+    if not follows or not suns:
+        return None
+
+    def runs(stamp):
+        when = now.fromtimestamp(stamp, now.tzinfo)
+        return any(_runs_at(name, specs[name], states.get(name), switches,
+                            when, suns) for name in follows)
+
+    here = now.timestamp() // _FINE * _FINE
+    if runs(here):
+        return None
+    # Solar windows are known as far as the last event given.
+    known = max(day["sunset"].timestamp() for day in suns)
+    ahead = min(here + _LOOK_AHEAD, known)
+    # The last minute at which one of them ran, looking back as far as it
+    # takes to know the stretch is long enough.
+    back = rule["min_gap"] + rule["lead"]
+    began = None
+    stamp = here - _FINE
+    while stamp >= here - back:
+        if runs(stamp):
+            began = stamp + _FINE
+            break
+        stamp -= _FINE
+    # The first minute at which one of them runs again: a coarse pass finds
+    # the step that holds it, and a fine one the minute.
+    ends = None
+    stamp = here + _COARSE
+    while stamp <= ahead:
+        if runs(stamp):
+            ends = stamp - _COARSE
+            while not runs(ends):
+                ends += _FINE
+            break
+        stamp += _COARSE
+    first = began if began is not None else here - back
+    if ends is not None and ends - first <= rule["min_gap"]:
+        return None
+    start = first + rule["lead"]
+    finish = None if ends is None else ends - rule["lead"]
+    if now.timestamp() < start or (finish is not None
+                                   and now.timestamp() >= finish):
+        return None
+    return start, finish
+
+
 # -- the switches an operator holds -----------------------------------------
 
 def _override(name, switches, now, clock_trusted):
@@ -1270,6 +1371,24 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
                 switches, more = _strip_expanding(switches, [name],
                                                   decision.tier)
                 dropped = dropped + more
+            if (decision.reason_code != FLOOR and decision.connected
+                    and spec.get("auto_off")
+                    and (switches.get("auto_off") or {}).get(name) is True
+                    and clock_trusted):
+                window = auto_off_window(
+                    spec, specs, {follow: new_state.get(follow)
+                                  or state.get(follow)
+                                  for follow in spec["auto_off"]["follows"]},
+                    switches, local_now, suns)
+                if window is not None:
+                    decision = decision._replace(
+                        connected=False, reason_code=AUTO_OFF,
+                        reason="kept off while %s are off, until %s" % (
+                            " and ".join(spec["auto_off"]["follows"]),
+                            "they come back" if window[1] is None else
+                            local_now.fromtimestamp(
+                                window[1], local_now.tzinfo).strftime(
+                                    "%H:%M")))
             if decision.reason_code != FLOOR:
                 held = _held_level(name, spec, switches, local_now,
                                    clock_trusted)

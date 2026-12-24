@@ -3321,3 +3321,104 @@ def test_a_shedding_switch_left_off_does_not_hide_the_first_drop_of_an_override(
     decision, _ = run(20.0, now=at(12), state=state, spec=TIMED, mono=40.0,
                       switches=off, blocked=True)
     assert decision.reason_code != decide.HELD_BY_TIMER
+
+
+# -- a load that goes off with the loads it follows --------------------------
+
+#: The recorder keeps its own ladder, with no step that is in play above its
+#: floor, so what it does here is what the loads it follows tell it.
+FOLLOWER_LADDER = dict(LADDER, tiers=[
+    {"below_pct": 5.0, "schedule": {"type": "never"}}])
+FOLLOWER = {"type": "dc_branch", "shed_ladder": FOLLOWER_LADDER,
+            "min_run": 0.0, "min_off": 0.0,
+            "auto_off": {"follows": ["cameras_near", "cameras_far"],
+                         "min_gap": 7200.0, "lead": 120.0}}
+
+
+def camera(on_from, on_to):
+    ladder = dict(LADDER, tiers=[{"below_pct": 50.0, "schedule": {
+        "type": "clock", "on_from": on_from, "on_to": on_to}}])
+    return dict(SPEC, shed_ladder=ladder)
+
+
+def follow(now, cameras, switches=None, state=None, soc=40.0):
+    """The recorder's decision beside two camera loads, settled on soc."""
+    specs = {"cameras_near": cameras[0], "cameras_far": cameras[1],
+             "recorder": FOLLOWER}
+    held = {"shedding_enabled": True, "loads": {}, "auto_off": {"recorder": True}}
+    held.update(switches or {})
+    state = state or {}
+    for _ in range(2):
+        decisions, state = decide.decide(
+            now, 0.0, True, reading(soc, 3.30), held, specs, state, SUNS)
+    return decisions["recorder"]
+
+
+DAY_ONLY = (camera(5 * 60, 22 * 60), camera(5 * 60 + 5, 22 * 60))
+
+
+def test_the_recorder_goes_off_two_minutes_after_the_last_camera_and_back_two_before_the_first():
+    assert follow(at(22, 1), DAY_ONLY).connected is True
+    assert follow(at(22, 2), DAY_ONLY).connected is False
+    assert follow(at(22, 2), DAY_ONLY).reason_code == decide.AUTO_OFF
+    assert follow(at(3), DAY_ONLY).connected is False
+    assert follow(at(4, 57), DAY_ONLY).connected is False
+    assert follow(at(4, 58), DAY_ONLY).connected is True
+
+
+def test_the_reason_names_when_the_recorder_comes_back():
+    assert "04:58" in follow(at(23), DAY_ONLY).reason
+
+
+def test_the_recorder_stays_on_while_a_camera_runs():
+    assert follow(at(12), DAY_ONLY).connected is True
+
+
+def test_the_recorder_stays_on_when_the_cameras_are_off_for_no_more_than_the_gap():
+    short = (camera(22 * 60 + 30, 21 * 60), camera(22 * 60 + 35, 21 * 60))
+    assert follow(at(21, 30), short).connected is True
+    exact = (camera(23 * 60, 21 * 60), camera(23 * 60, 21 * 60))
+    assert follow(at(22), exact).connected is True
+
+
+def test_the_recorder_does_nothing_unless_the_box_is_ticked():
+    off = {"auto_off": {}}
+    assert follow(at(23), DAY_ONLY, off).connected is True
+
+
+def test_an_operator_force_on_keeps_the_recorder_up_through_the_stretch():
+    forced = {"loads": {"recorder": {"force": "on",
+                                     "expires_epoch": at(23).timestamp() + 3600}}}
+    assert follow(at(23), DAY_ONLY, forced).connected is True
+
+
+def test_a_camera_held_off_by_an_operator_lengthens_the_stretch():
+    held = {"loads": {"cameras_near": {"force": "off",
+                                       "expires_epoch": at(8).timestamp()},
+                      "cameras_far": {"force": "off",
+                                      "expires_epoch": at(8).timestamp()}}}
+    assert follow(at(6), DAY_ONLY, held).connected is False
+    assert "07:58" in follow(at(6), DAY_ONLY, held).reason
+    assert follow(at(7, 58), DAY_ONLY, held).connected is True
+
+
+def test_cameras_that_never_come_back_keep_the_recorder_off():
+    never = dict(SPEC, shed_ladder=dict(LADDER, tiers=[
+        {"below_pct": 50.0, "schedule": {"type": "never"}}]))
+    decision = follow(at(12), (never, never))
+    assert decision.connected is False
+    assert "come back" in decision.reason
+
+
+def test_the_recorder_is_not_kept_off_when_the_battery_is_above_every_step():
+    assert follow(at(23), DAY_ONLY, soc=90.0).connected is True
+
+
+def test_an_untrusted_clock_leaves_the_recorder_up():
+    specs = {"cameras_near": DAY_ONLY[0], "cameras_far": DAY_ONLY[1],
+             "recorder": FOLLOWER}
+    switches = {"shedding_enabled": True, "loads": {},
+                "auto_off": {"recorder": True}}
+    decisions, _ = decide.decide(at(23), 0.0, False, reading(40.0, 3.30),
+                                 switches, specs, {}, [])
+    assert decisions["recorder"].connected is True

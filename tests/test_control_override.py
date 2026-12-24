@@ -306,3 +306,19 @@ def test_a_node_with_no_limit_keeps_any_expiry():
 def test_a_length_that_is_not_whole_is_given_in_two_units():
     _, note = override.shorten(3 * 86400.0 + 5400.0, 0.0, 3600.0, True)
     assert "You asked for 3 days 1 hour," in note
+
+
+def test_auto_off_is_stored_and_survives_forces_and_clearing(tmp_path):
+    path = str(tmp_path / "switches.json")
+    override.set_auto_off("nvr", True, path=path)
+    override.force("cameras", "on", 1000.0, path=path)
+    override.clear_all(path=path)
+    assert read(path)["auto_off"] == {"nvr": True}
+    override.set_auto_off("nvr", False, path=path)
+    assert read(path)["auto_off"] == {}
+
+
+def test_auto_off_is_refused_for_a_load_that_cannot_have_it(tmp_path):
+    with pytest.raises(override.OverrideError):
+        override.set_auto_off("pump", True, path=str(tmp_path / "s.json"),
+                              known={"nvr"})

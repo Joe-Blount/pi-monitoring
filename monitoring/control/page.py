@@ -161,6 +161,9 @@ class View:
         #: The levels an operator can hold each sheddable load at, by relay
         #: name, as (level, words).
         self.levels = {}
+        #: The loads that can go off with others, which the page offers a box
+        #: for.
+        self.auto_off = {}
         #: The low-battery guard's settings, or None when the node has none.
         self.guard = None
         #: Loads the node file declares but turns off, shown without buttons.
@@ -173,6 +176,8 @@ class View:
             for load in self.loads.values():
                 for output, _, _ in spec.outputs(load):
                     self.row_load[output] = load
+                    if load.get("auto_off"):
+                        self.auto_off[output] = load["auto_off"]
                     if load["type"] != "sequenced_ac":
                         self.rows[output] = "plain"
                         if load.get("shed_ladder"):
@@ -495,6 +500,21 @@ def render(view, message=None, notice=None):
         else:
             parts.append("<div><b>%s</b></div>" % esc(lines.mode))
         parts.append("<div class=muted>%s</div>" % esc(plan))
+        if name in view.auto_off:
+            rule = view.auto_off[name]
+            parts.append(
+                "<form method=post action=/auto-off><input type=hidden "
+                "name=load value='%s'><label><input type=checkbox name=state "
+                "value=on%s onchange='this.form.submit()'> Auto off</label>"
+                "<noscript> <button>Save</button></noscript>"
+                "<div class=muted>Off while %s are off for more than %s, from "
+                "%s after the last goes off to %s before the first returns."
+                "</div></form>"
+                % (esc(name, quote=True),
+                   " checked" if view.switches["auto_off"].get(name) else "",
+                   esc(" and ".join(rule["follows"])),
+                   esc(override._span(rule["min_gap"])), esc(override._span(rule["lead"])),
+                   esc(override._span(rule["lead"]))))
         if lines.why:
             parts.append("<div class=muted>Why: %s</div>" % esc(lines.why))
         if kind == "run":
@@ -645,6 +665,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                          % name)
         if action == "/clear":
             override.clear(name, path=path)
+            return
+        if action == "/auto-off":
+            override.set_auto_off(name, field("state") == "on", path=path,
+                                  known=set(view.auto_off))
             return
         if action == "/clear-lockout":
             if view.rows[name] != "run":

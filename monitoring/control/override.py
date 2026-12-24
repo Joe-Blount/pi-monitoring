@@ -263,6 +263,26 @@ def set_shedding(enabled, path=None):
                                         shedding_enabled=bool(enabled)))
 
 
+def set_auto_off(name, enabled, path=None, known=None):
+    """Keep a load off while the loads it follows are off for long, or stop.
+
+    `known` is the set of loads that can do it. A name outside it is refused,
+    so a typo cannot write a setting that no load ever reads.
+    """
+    if known is not None and name not in known:
+        raise OverrideError("%r has no auto off; the loads that have it are %s"
+                            % (name, ", ".join(sorted(known)) or "none"))
+
+    def change(switches):
+        names = dict(switches.get("auto_off") or {})
+        if enabled:
+            names[name] = True
+        else:
+            names.pop(name, None)
+        return dict(switches, auto_off=names)
+    _change(path, change)
+
+
 def expiry_for(text, now, what="the duration"):
     """The wall time a duration such as 15m from `now` reaches."""
     try:

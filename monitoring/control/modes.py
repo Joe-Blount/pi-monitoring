@@ -89,6 +89,8 @@ def _ladder(load, own, readings, shedding):
     if code == decide.FLOOR or own.get("floor_latched"):
         return Mode("Off: battery at its floor", plan, _why(own),
                     beats_force=True)
+    if code == decide.AUTO_OFF:
+        return Mode("Off: auto off", plan, _why(own, always=True))
     if not shedding:
         mode = "Always on: shedding paused"
     elif level is None:

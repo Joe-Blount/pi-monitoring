@@ -44,7 +44,12 @@ SOLAR_EVENTS = ("sunrise", "sunset")
 #: exists to prevent: the line sits in the file looking like it is in force.
 #: They go back in alongside the code that honours them.
 LOAD_KEYS = {"type", "enabled", "control_pin", "polarity",
-             "shed_ladder", "min_run", "min_off"}
+             "shed_ladder", "min_run", "min_off", "auto_off"}
+
+#: Keys of a load's auto_off block: the loads it follows, how long they must
+#: stay off for it to act, and how long after they go off and before they
+#: return it switches.
+AUTO_OFF_KEYS = {"follows", "min_gap", "lead"}
 
 #: Keys a CPU fan may carry. Its own set, because it shares nothing with a
 #: ladder but the relay and the timers.
@@ -968,7 +973,28 @@ def load_spec(name, raw, devices):
         _fail(where, "needs a shed_ladder")
     out["shed_ladder"] = _ladder(where + " shed_ladder", raw["shed_ladder"],
                                  devices)
+    if "auto_off" in raw:
+        out["auto_off"] = _auto_off(where, name, raw["auto_off"])
     return out
+
+
+def _auto_off(where, name, raw):
+    where = where + " auto_off"
+    if not isinstance(raw, dict):
+        _fail(where, "expected a mapping, found %s" % type(raw).__name__)
+    _only(where, raw, AUTO_OFF_KEYS)
+    follows = raw.get("follows")
+    if (not isinstance(follows, list) or not follows
+            or not all(isinstance(item, str) for item in follows)):
+        _fail(where, "follows must list the loads it goes off with")
+    if name in follows:
+        _fail(where, "a load cannot follow itself")
+    return {
+        "follows": list(follows),
+        "min_gap": _duration(where, raw.get("min_gap", "2h"), "min_gap",
+                             allow_zero=False),
+        "lead": _duration(where, raw.get("lead", "2m"), "lead"),
+    }
 
 
 def load_control(node):
@@ -1005,6 +1031,12 @@ def load_control(node):
                                                trigger))
         for spec in loads.values():
             spec["trigger"] = trigger
+    for name, spec in loads.items():
+        for followed in (spec.get("auto_off") or {}).get("follows", ()):
+            if "shed_ladder" not in loads.get(followed, {}):
+                _fail("load %s auto_off" % name,
+                      "follows %r, which is not an enabled load with a shed "
+                      "ladder" % followed)
     return loads
 
 

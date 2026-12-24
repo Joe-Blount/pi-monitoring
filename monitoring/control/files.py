@@ -314,9 +314,12 @@ def read_switches(path=None):
     parsed = read_json(SWITCHES if path is None else path)
     record = parsed or {}
     loads = record.get("loads")
+    auto_off = record.get("auto_off")
     return {
         "shedding_enabled": record.get("shedding_enabled", True) is not False,
         "loads": loads if isinstance(loads, dict) else {},
+        "auto_off": ({name: True for name, on in auto_off.items()
+                      if on is True} if isinstance(auto_off, dict) else {}),
         "readable": parsed is not None,
     }
 
@@ -327,4 +330,5 @@ def write_switches(switches, path=None):
     write_json(SWITCHES if path is None else path, {
         "shedding_enabled": bool(switches.get("shedding_enabled", True)),
         "loads": switches.get("loads") or {},
+        "auto_off": switches.get("auto_off") or {},
     }, mode=0o644)

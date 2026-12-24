@@ -674,6 +674,25 @@ def cmd_clear_lockout(args):
     return 0
 
 
+def cmd_auto_off(args):
+    try:
+        node = config.load(args.node, known_drivers=driver_registry.names())
+        loads = {name for name, load in spec.load_control(node).items()
+                 if load.get("auto_off")}
+    except (config.ConfigError, spec.SpecError) as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 2
+    if args.load not in loads:
+        sys.stderr.write("%r has no auto off on this node; those that do "
+                         "are: %s\n" % (args.load,
+                                        ", ".join(sorted(loads)) or "none"))
+        return 2
+    override.set_auto_off(args.load, args.state == "on",
+                          path=_switches_path())
+    sys.stdout.write("%s: auto off %s\n" % (args.load, args.state))
+    return 0
+
+
 def cmd_shedding(args):
     switches = _read_switches()
 
@@ -690,6 +709,8 @@ def cmd_shedding(args):
             "no override and shedding enabled\n")
     sys.stdout.write("shedding: %s\n"
                      % ("on" if switches["shedding_enabled"] else "off"))
+    for name in sorted(switches.get("auto_off") or {}):
+        sys.stdout.write("auto off: %s\n" % name)
 
     # Absent rather than fatal. Printing whether shedding is on is the job
     # here, and it has to work on a machine where no controller could start.
@@ -790,6 +811,13 @@ def build_parser():
     lockout_p.add_argument("load", help="the irrigation load's name")
     _add_node_argument(lockout_p)
 
+    auto_p = subparsers.add_parser(
+        "auto-off", help="keep a load off while the loads it follows are "
+                         "off for long")
+    auto_p.add_argument("load", help="the load's name")
+    auto_p.add_argument("state", choices=("on", "off"))
+    _add_node_argument(auto_p)
+
     shedding_p = subparsers.add_parser(
         "shedding", help="enable, disable, or report the shedding switch")
     shedding_sub = shedding_p.add_subparsers(
@@ -818,6 +846,8 @@ def main(argv=None):
         return cmd_override(args, args.override_parser)
     if args.command == "shedding":
         return cmd_shedding(args)
+    if args.command == "auto-off":
+        return cmd_auto_off(args)
     if args.command == "clear-lockout":
         return cmd_clear_lockout(args)
     parser.error("unknown command %r" % args.command)  # pragma: no cover

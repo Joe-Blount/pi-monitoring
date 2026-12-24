@@ -11,7 +11,7 @@ import urllib.parse
 import pytest
 
 from monitoring.control import files, page
-from tests.test_control_cli import BOOT, controlled_node, location_file
+from tests.test_control_cli import BOOT, LADDER, controlled_node, location_file
 
 
 @pytest.fixture
@@ -685,3 +685,56 @@ def test_the_preview_baseline_is_every_hour_while_shedding_is_off(guarded):
     publish_guard(paths, 1)
     _, text = request(server, "GET", "/")
     assert "data-tier='2'" in text
+
+
+RECORDER = """\
+    recorder:
+      type: dc_branch
+      control_pin: 10
+      polarity: energize_to_shed
+      auto_off:
+        follows: [cameras]
+""" + LADDER
+
+
+@pytest.fixture
+def following(tmp_path, monkeypatch):
+    monkeypatch.setenv("MONITORING_LOCATION", str(location_file(tmp_path)))
+    paths = page.Paths(
+        str(controlled_node(tmp_path, ladder=LADDER + RECORDER)),
+        switches=str(tmp_path / "switches.json"),
+        published=str(tmp_path / "control.json"),
+        readings=str(tmp_path / "readings"), boot=BOOT)
+    server = page.Server(("127.0.0.1", 0), page.handler_for(paths))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server, paths
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_load_with_auto_off_has_a_box_and_the_others_have_none(following):
+    server, _ = following
+    _, text = request(server, "GET", "/")
+    assert text.count("Auto off") == 1
+    assert "name=state value=on onchange" in text
+    assert "off for more than 2 hours" in text
+
+
+def test_ticking_the_box_stores_the_setting_and_clearing_it_removes_it(following):
+    server, paths = following
+    assert request(server, "POST", "/auto-off",
+                   {"load": "recorder", "state": "on"})[0] == 303
+    assert switches(paths)["auto_off"] == {"recorder": True}
+    _, text = request(server, "GET", "/")
+    assert "value=on checked" in text
+    assert request(server, "POST", "/auto-off", {"load": "recorder"})[0] == 303
+    assert switches(paths)["auto_off"] == {}
+
+
+def test_auto_off_is_refused_for_a_load_without_it(following):
+    server, paths = following
+    status, _ = request(server, "POST", "/auto-off",
+                        {"load": "cameras", "state": "on"})
+    assert status == 400
+    assert files.read_switches(paths.switches)["auto_off"] == {}
