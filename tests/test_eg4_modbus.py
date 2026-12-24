@@ -280,3 +280,24 @@ def test_a_missing_register_refuses_rather_than_skipping_the_check():
     with pytest.raises(DriverError) as raised:
         eg4_modbus.parse(registers)
     assert "pv_watts" in str(raised.value)
+
+
+def test_the_port_is_opened_exclusively(monkeypatch):
+    """Two readers on one port take each other's replies, which looks like a
+    cable fault, so a second open must fail instead."""
+    import sys
+    import types
+
+    calls = []
+
+    def Serial(*args, **kwargs):
+        calls.append((args, kwargs))
+        return object()
+
+    monkeypatch.setitem(sys.modules, "serial",
+                        types.SimpleNamespace(Serial=Serial))
+    eg4_modbus._SerialTransport("/dev/x", 9600, 1.5)._open()
+    (args, kwargs), = calls
+    assert args[0] == "/dev/x"
+    assert kwargs["timeout"] == 1.5
+    assert kwargs["exclusive"] is True
