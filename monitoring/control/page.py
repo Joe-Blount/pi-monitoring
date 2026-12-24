@@ -31,8 +31,8 @@ import urllib.parse
 from monitoring import config, duration
 from monitoring import drivers as driver_registry
 from monitoring.control import guard as guard_zone
-from monitoring.control import (files, levels, location, modes, override,
-                                spec)
+from monitoring.control import (clock, files, levels, location, modes,
+                                override, spec)
 
 #: The durations the page offers. The page refuses any other, so what it can
 #: set stays as small as what it shows.
@@ -69,12 +69,13 @@ class Paths:
     """Where the page reads and writes. Each one can be moved for a test."""
 
     def __init__(self, node, switches=None, published=None, readings=None,
-                 boot=None):
+                 boot=None, high_water=None):
         self.node = node
         self.switches = switches
         self.published = published or files.PUBLISHED
         self.readings = readings
         self.boot = boot
+        self.high_water = high_water
 
 
 #: The client ranges the page answers: loopback, the private ranges of a
@@ -315,6 +316,19 @@ def _longest(view, adds, until_full=False):
     if adds:
         return override.LONGEST_ADDING
     return override.LONGEST_SHED if until_full else None
+
+
+def refuse_on_untrusted_clock(high_water_path=None):
+    """Refuse an override whose end time needs a clock this machine does not
+    trust. A force off and the shedding switch are never refused: shedding
+    load is the safe direction, and the controller holds a force off while
+    the clock is untrusted."""
+    trust = clock.assess_here(high_water_path)
+    if not trust:
+        raise override.OverrideError(
+            "The clock on this machine is not trusted (%s), so an end time "
+            "cannot be placed. Only a force off can be set until the clock "
+            "is trusted." % trust.reason)
 
 
 def _minutes(seconds):
@@ -704,6 +718,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise override.OverrideError(
                     "choose to pin, keep at least or limit")
             state, level = self._band(view, name, bound, field("level"))
+        if state != "off":
+            refuse_on_untrusted_clock(self.paths.high_water)
         offered = (RUN_DURATIONS if view.rows[name] == "run"
                    and state == "on" else DURATIONS)
         now = time.time()

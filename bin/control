@@ -49,7 +49,8 @@ sys.path.insert(
 from monitoring import config, duration                    # noqa: E402
 from monitoring import drivers as driver_registry           # noqa: E402
 from monitoring.control import (                            # noqa: E402
-    decide, files, levels, location, loop, override, relay, spec, sun)
+    clock, decide, files, levels, location, loop, override, relay, spec,
+    sun)
 
 DEFAULT_NODE = "/etc/monitoring/node.yaml"
 
@@ -524,6 +525,18 @@ def cmd_override(args, override_parser):
     except location.LocationError as exc:
         sys.stderr.write("%s\n" % exc)
         return 2
+
+    if state != "off":
+        # An end time read from a clock that is not trusted can be hours or
+        # years out. A force off is the safe direction, and the controller
+        # holds one while the clock is untrusted.
+        trust = clock.assess_here(os.environ.get(HIGH_WATER_VAR))
+        if not trust:
+            sys.stderr.write(
+                "the clock on this machine is not trusted (%s), so an end "
+                "time cannot be placed; only a force off can be set until "
+                "the clock is trusted\n" % trust.reason)
+            return 2
 
     if args.for_:
         try:

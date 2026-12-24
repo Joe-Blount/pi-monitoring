@@ -36,7 +36,8 @@ def main(argv=None):
         switches=os.environ.get("MONITORING_SWITCHES"),
         published=os.environ.get("MONITORING_PUBLISHED"),
         readings=os.environ.get("MONITORING_READINGS"),
-        boot=os.environ.get("MONITORING_BOOT_ID"))
+        boot=os.environ.get("MONITORING_BOOT_ID"),
+        high_water=os.environ.get("MONITORING_HIGH_WATER"))
     listening = page.inherited_socket()
     if listening is None:
         if not args.listen:

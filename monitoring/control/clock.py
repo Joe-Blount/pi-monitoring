@@ -40,6 +40,8 @@ time, or a fast wrong clock would poison it permanently.
 
 import os
 
+from monitoring.control import files
+
 #: Written by systemd's time synchronisation daemon once it has actually
 #: synchronised, and in /run so it cannot survive a reboot.
 SYNCHRONISED_MARKER = "/run/systemd/timesync/synchronized"
@@ -47,6 +49,12 @@ SYNCHRONISED_MARKER = "/run/systemd/timesync/synchronized"
 #: Seconds since the epoch according to the real-time clock hardware, where
 #: there is any.
 RTC_SINCE_EPOCH = "/sys/class/rtc/rtc0/since_epoch"
+
+#: Environment variables that move the marker and the clock hardware's file,
+#: for a machine laid out differently and for a test. Unset, the paths above
+#: are read.
+SYNCHRONISED_VAR = "MONITORING_TIME_SYNCED_MARKER"
+RTC_VAR = "MONITORING_RTC"
 
 
 class Trust:
@@ -95,3 +103,13 @@ def assess(high_water=None, marker=SYNCHRONISED_MARKER, rtc=RTC_SINCE_EPOCH):
                      "has been reset or restored")
 
     return Trust(True, "clock hardware answers and has not gone backwards")
+
+
+def assess_here(high_water_path=None):
+    """Judge the clock as the controller does, against the high-water mark
+    kept on the card. For a writer of the switches file, which must not
+    place an end time on a clock that cannot be trusted."""
+    return assess(files.read_high_water(high_water_path),
+                  marker=os.environ.get(SYNCHRONISED_VAR)
+                  or SYNCHRONISED_MARKER,
+                  rtc=os.environ.get(RTC_VAR) or RTC_SINCE_EPOCH)

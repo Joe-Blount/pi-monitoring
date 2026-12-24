@@ -131,6 +131,13 @@ Always give an end time. An override with no end time is treated as already
 expired, so it does nothing at all: write one even if it is generous, rather
 than none.
 
+While the machine does not trust its clock (`clock_synced` is `0.0`), the page
+and `control override` refuse every override except a force off, because an
+end time read from a wrong clock can be hours or years out. A force off and
+the shedding switch still work, since shedding load is the safe direction.
+Until the clock is trusted, the controller holds a force off whatever its end
+time says.
+
 ## Pin, keep at least, or limit a shed level
 
 A camera or recorder load sheds in levels, as the battery falls. The override

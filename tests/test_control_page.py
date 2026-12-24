@@ -197,6 +197,45 @@ def test_a_duration_the_page_does_not_offer_is_refused(served):
     assert status == 400
 
 
+@pytest.fixture
+def untrusted(tmp_path, monkeypatch):
+    monkeypatch.setenv("MONITORING_TIME_SYNCED_MARKER",
+                       str(tmp_path / "never-synced"))
+    monkeypatch.setenv("MONITORING_RTC", str(tmp_path / "no-clock-hardware"))
+
+
+@pytest.mark.parametrize("action, form", [
+    ("/force", {"state": "on", "for": "1h"}),
+    ("/band", {"mode": "at_most", "level": "1", "for": "1h"}),
+    ("/hold", {"level": "1", "for": "1h"})])
+def test_an_override_with_an_end_time_is_refused_on_an_untrusted_clock(
+        served, untrusted, action, form):
+    server, paths = served
+    status, text = request(server, "POST", action,
+                           dict(form, load="cameras"))
+    assert status == 400
+    assert "clock on this machine is not trusted" in text
+    assert not os.path.exists(paths.switches)
+
+
+@pytest.mark.parametrize("action, form", [
+    ("/force", {"state": "off", "for": "1h"}),
+    ("/band", {"mode": "exactly", "level": "off", "for": "1h"})])
+def test_a_force_off_is_taken_on_an_untrusted_clock(served, untrusted,
+                                                    action, form):
+    server, paths = served
+    status, _ = request(server, "POST", action, dict(form, load="cameras"))
+    assert status == 303
+    assert switches(paths)["loads"]["cameras"]["force"] == "off"
+
+
+def test_the_shedding_switch_is_taken_on_an_untrusted_clock(served,
+                                                           untrusted):
+    server, paths = served
+    assert request(server, "POST", "/shedding", {"state": "off"})[0] == 303
+    assert switches(paths)["shedding_enabled"] is False
+
+
 @pytest.mark.parametrize("address,allowed", [
     ("127.0.0.1", True), ("192.168.50.20", True), ("100.64.0.1", True),
     ("fd7a:115c:a1e0::1", True), ("::ffff:192.168.1.5", True),

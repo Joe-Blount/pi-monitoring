@@ -1158,3 +1158,45 @@ def test_a_force_off_has_no_limit_on_a_node_with_no_guard(tmp_path):
     expires = json.loads(switches_path(tmp_path).read_text())[
         "loads"]["cameras"]["expires_epoch"]
     assert expires > before + 29 * 86400
+
+
+def untrusted_clock(tmp_path):
+    """The environment of a machine whose clock is neither synchronised nor
+    read from clock hardware."""
+    return {"MONITORING_TIME_SYNCED_MARKER": str(tmp_path / "never-synced"),
+            "MONITORING_RTC": str(tmp_path / "no-clock-hardware")}
+
+
+def run_untrusted(tmp_path, *args):
+    controlled_node(tmp_path)
+    env = untrusted_clock(tmp_path)
+    env["MONITORING_SWITCHES"] = str(switches_path(tmp_path))
+    env["MONITORING_NODE"] = str(tmp_path / "node.yaml")
+    return run_control(tmp_path, *args, extra_env=env)
+
+
+@pytest.mark.parametrize("args", [
+    ("on", "--for", "1h"),
+    ("level", "--mode", "day only", "--for", "1h"),
+    ("level", "--mode", "day only", "--bound", "at-most", "--for", "1h")])
+def test_an_override_with_an_end_time_is_refused_on_an_untrusted_clock(
+        tmp_path, args):
+    result = run_untrusted(tmp_path, "override", "cameras", *args)
+    assert result.returncode == 2
+    assert "clock on this machine is not trusted" in result.stderr
+    assert not switches_path(tmp_path).exists()
+
+
+def test_a_force_off_is_taken_on_an_untrusted_clock(tmp_path):
+    result = run_untrusted(tmp_path, "override", "cameras", "off",
+                           "--for", "1h")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(switches_path(tmp_path).read_text())[
+        "loads"]["cameras"]["force"] == "off"
+
+
+def test_the_shedding_switch_is_taken_on_an_untrusted_clock(tmp_path):
+    result = run_untrusted(tmp_path, "shedding", "off")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(switches_path(tmp_path).read_text())[
+        "shedding_enabled"] is False
