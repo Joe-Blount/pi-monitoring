@@ -492,7 +492,8 @@ class QinlanDriver(Driver):
         reported and the poll goes on. An attempt is recorded, durably,
         before the frame is sent, and a write is not sent when that record
         cannot be kept, so a failure after the send cannot reopen the
-        twenty hours.
+        twenty hours. A write the transport refuses before taking the frame
+        takes the attempt back, and the request waits for a later poll.
         """
         try:
             return self._serve(live)
@@ -824,8 +825,10 @@ class _BleakTransport:
 
         The frame is built here, from a percent, so nothing but a state of
         charge write can reach the wire. A DriverError means the frame was
-        never sent. Once it has been sent this returns, True for an echo and
-        False for none, whatever goes wrong afterwards. `authorize`, when
+        never sent, which includes a write the transport refused with an
+        error. Once the frame has been handed over, or is in flight when the
+        deadline ends the call, this returns, True for an echo and False for
+        none, whatever goes wrong afterwards. `authorize`, when
         given, is asked once more after the link is up and before the frame
         goes out, and a false answer means nothing is sent.
         """
@@ -868,10 +871,23 @@ class _BleakTransport:
                     raise DriverError(
                         "the request was withdrawn while the link came up, "
                         "so nothing was sent")
-                # From here the frame may reach the device, whatever happens
-                # to the call, so a failure is no longer a failure to send.
+                # While the write is in flight the frame may reach the
+                # device, so a deadline or an abandoned thread from here on
+                # counts it as sent. A write the transport refuses with an
+                # error did not hand the frame over, and counts as not sent,
+                # so the request stays for a later poll rather than holding
+                # the next write off for twenty hours. Sending it again is
+                # safe: the frame sets an absolute count, and the next poll
+                # refuses a request the shunt already reads as met.
                 self._sent = True
-                await client.write_gatt_char(IO_UUID, frame, response=True)
+                try:
+                    await client.write_gatt_char(IO_UUID, frame,
+                                                 response=True)
+                except Exception as exc:
+                    self._sent = False
+                    raise DriverError("the write to %s was refused, so "
+                                      "nothing was sent: %s"
+                                      % (self.address, exc))
                 try:
                     gaps = 0
                     while (bytes(frame) not in bytes(buffer)
