@@ -82,7 +82,7 @@ def warn_if_exposed(path, mode, warn):
     A warning rather than a refusal. The repair is the one way back for
     everything behind the unit, and a mode is no reason to leave it off the
     network. Under the timer this lands in the journal on every check, so it
-    is seen and fixed.
+    is seen and put right.
     """
     if mode & 0o077:
         warn("%s has mode %03o, so users other than its owner can open it, "

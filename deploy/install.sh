@@ -513,7 +513,7 @@ install -d -m 0755 /etc/telegraf/telegraf.d
 #
 # One probe, captured with its status. A failing command substitution under
 # set -e ends the script with no word of why, and here that would leave the
-# old fragments removed, the new ones missing and telegraf not restarted. A
+# fragments removed, none put back in their place and telegraf not restarted. A
 # node file the loader refuses, a slow_poll_interval it cannot use included,
 # stops the install here with the loader's reason and telegraf's inputs
 # exactly as they were.
