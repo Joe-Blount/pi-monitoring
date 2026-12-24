@@ -34,6 +34,24 @@ def test_a_minimal_node_loads(tmp_path):
     assert node.devices[0].enabled is True
 
 
+@pytest.mark.parametrize("value", ["bogus", "0s", "-60s", "90.5s", "true",
+                                   "[60]"])
+def test_a_slow_poll_interval_telegraf_cannot_use_is_refused(tmp_path, value):
+    """The installer writes it into the slow collector as whole seconds, so
+    a value that is not one fails at load, naming the file and the key."""
+    path = write(tmp_path, MINIMAL + "slow_poll_interval: %s\n" % value)
+    with pytest.raises(config.ConfigError) as caught:
+        config.load(path, KNOWN)
+    assert "slow_poll_interval" in str(caught.value)
+    assert str(path) in str(caught.value)
+
+
+@pytest.mark.parametrize("value", ["60s", "2m", "90"])
+def test_a_usable_slow_poll_interval_loads(tmp_path, value):
+    config.load(write(tmp_path, MINIMAL + "slow_poll_interval: %s\n" % value),
+                KNOWN)
+
+
 def test_poll_devices_get_a_default_interval(tmp_path):
     node = config.load(write(tmp_path, MINIMAL), KNOWN)
     assert node.devices[0].interval == 30.0

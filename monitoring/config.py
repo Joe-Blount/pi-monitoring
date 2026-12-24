@@ -194,6 +194,19 @@ def load(path, known_drivers=None):
 
     node = Node(path, raw)
 
+    # Written into the slow collector's interval by the installer, as whole
+    # seconds. Refused here so a value telegraf cannot use stops the install
+    # with a sentence before any fragment changes, rather than partway.
+    slow = raw.get("slow_poll_interval")
+    if slow is not None:
+        try:
+            slow_seconds = duration.seconds(slow, "slow_poll_interval")
+        except duration.DurationError as exc:
+            _fail(path, str(exc))
+        if slow_seconds < 1 or slow_seconds != int(slow_seconds):
+            _fail(path, "slow_poll_interval must be a whole number of "
+                        "seconds, at least 1s, found %r" % (slow,))
+
     devices_raw = raw.get("devices")
     if devices_raw is None:
         devices_raw = []

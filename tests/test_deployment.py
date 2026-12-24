@@ -263,8 +263,97 @@ def test_the_slow_collector_runs_far_less_often():
 
 
 def test_the_slow_collector_is_installed_only_where_it_is_needed():
-    assert "has_slow_devices" in INSTALL
+    assert 'if [[ "$HAS_SLOW" == "yes" ]]; then' in INSTALL_CODE
     assert "monitoring-slow.conf" in INSTALL
+
+
+def _python3_on_path(tmp_path):
+    """A PATH whose python3 is the interpreter running the suite, so the
+    installer's probes find yaml and this repository the way a node does."""
+    bin_dir = tmp_path / "pybin"
+    bin_dir.mkdir()
+    # A wrapper rather than a link: a virtual environment is found from the
+    # path the interpreter was started by, and a link elsewhere loses it.
+    wrapper = bin_dir / "python3"
+    wrapper.write_text('#!/bin/sh\nexec "%s" "$@"\n' % sys.executable)
+    wrapper.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def _run_the_slow_plan(tmp_path, node_text):
+    """The installer's real slow-collector probe, run with bash against a
+    node file, followed by a line that marks whether the script went on."""
+    block = INSTALL[INSTALL.index("slow_status=0"):]
+    block = block[:block.index('<<<"$SLOW_PLAN"') + len('<<<"$SLOW_PLAN"')]
+    node = tmp_path / "node.yaml"
+    node.write_text(node_text)
+    script = tmp_path / "plan.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        "REPO='%s'\nNODE_FILE='%s'\n%s\n"
+        "echo \"REACHED $HAS_SLOW ${SLOW_INTERVAL:-none}\"\n"
+        % (REPO, node, block))
+    return node, subprocess.run(["bash", str(script)], capture_output=True,
+                                text=True, env=_python3_on_path(tmp_path),
+                                timeout=60)
+
+
+SLOW_NODE = """
+site: s
+node: n
+measurement: m
+devices:
+  - {name: host, driver: host, mode: poll}
+"""
+
+
+def test_a_slow_poll_interval_the_loader_refuses_stops_before_any_change(
+        tmp_path):
+    """A command substitution that fails under set -e ends the script with
+    no word of why. The probe must say which file and which key, and stop
+    before the fragments telegraf is running are removed."""
+    node, result = _run_the_slow_plan(
+        tmp_path, SLOW_NODE + "slow_poll_interval: soon\n")
+    assert result.returncode != 0
+    assert "REACHED" not in result.stdout
+    assert "slow_poll_interval" in result.stderr
+    assert str(node) in result.stderr
+    assert "Nothing under /etc/telegraf/telegraf.d was changed" in result.stderr
+
+
+def test_a_usable_slow_poll_interval_reaches_the_fragment(tmp_path):
+    _, result = _run_the_slow_plan(
+        tmp_path, SLOW_NODE + "slow_poll_interval: 1m\n")
+    assert result.returncode == 0, result.stderr
+    assert "REACHED no 60s" in result.stdout
+
+
+def test_a_node_without_a_slow_poll_interval_keeps_the_default(tmp_path):
+    _, result = _run_the_slow_plan(tmp_path, SLOW_NODE)
+    assert result.returncode == 0, result.stderr
+    assert "REACHED no none" in result.stdout
+
+
+def test_the_node_file_is_read_before_any_fragment_is_removed():
+    """Both reads that can refuse a node file run before the first removal,
+    so a refusal leaves telegraf's inputs exactly as they were."""
+    first_removal = INSTALL_CODE.index("rm -f /etc/telegraf/telegraf.d/")
+    assert INSTALL_CODE.index("SLOW_PLAN=$(") < first_removal
+    assert INSTALL_CODE.index("--list") < first_removal
+
+
+def test_a_failing_listing_is_reported_and_stops_the_install():
+    """Piped into sed under pipefail, a listing that fails ends the script
+    silently. It is captured, and a failure says so before it exits."""
+    section = INSTALL_CODE[INSTALL_CODE.index(
+        'echo "==> what this node expects to collect"'):]
+    section = section[:section.index('echo "==> telegraf inputs"')]
+    assert "--list | sed" not in section.replace("\\\n", " ")
+    assert "|| list_status=$?" in section
+    assert "exit 1" in section
+    assert "ERROR" in section
 
 
 def test_a_failing_device_is_visible_without_relying_on_stderr():
