@@ -546,7 +546,8 @@ import, as a query variable listing the node tag's values.
 Seven dashboards are kept as files and built by
 [docs/dashboards/build.py](dashboards/build.py). Import each in the InfluxDB
 web interface: Dashboards, Create Dashboard, Import Dashboard. Each import
-makes a dashboard of its own, so delete the old one first.
+makes a dashboard of its own, so delete the old one first. To put all of
+them into Cloud with one command, see "Deploy the built dashboards" below.
 
 - [blind1-energy.json](dashboards/blind1-energy.json): the blind's energy,
   described below.
@@ -596,6 +597,81 @@ makes a dashboard of its own, so delete the old one first.
 - [garage-charge-inverter.json](dashboards/garage-charge-inverter.json): the
   garage's inverter, with whether its newest poll got a reading and its
   newest error, with how long ago that was.
+
+### Deploy the built dashboards
+
+[docs/dashboards/deploy.py](dashboards/deploy.py) puts the built dashboards
+into InfluxDB Cloud. It never deploys a dashboard in docs/dashboards/cloud.
+It also skips a built dashboard that has the name of one of those. A deploy
+overwrites any edit made in Cloud to a built dashboard.
+
+The command reads its address and token from the environment only. Two files
+on the Pi hold them. Only root can read them:
+
+- `/etc/monitoring/dashboards.env` holds `INFLUX_HOST` and `INFLUX_ORG`.
+- `/etc/monitoring/dashboards-write.env` holds `INFLUX_WRITE_TOKEN`. This
+  token can change and delete dashboards. Keep the file owned by root, with
+  mode 600.
+
+Do a dry run first. It reads Cloud and asks Cloud what would change. It
+changes nothing:
+
+```
+cd /opt/monitoring
+sudo sh -c 'set -a; . /etc/monitoring/dashboards.env; . /etc/monitoring/dashboards-write.env; exec python3 docs/dashboards/deploy.py --dry-run'
+```
+
+Then run the same command without `--dry-run`. To deploy only some of the
+dashboards, put their file names at the end, for example
+`pi-health blind1-chins`.
+
+The command writes one line for each dashboard. The line tells what the
+command did, or why it skipped the dashboard. The exit status is 1 if the
+command skipped a dashboard or a step failed.
+
+For each dashboard, the command does these steps:
+
+- It finds the dashboard in Cloud by its name. If Cloud has no dashboard
+  with that name, or more than one, it skips the dashboard. Import a
+  dashboard by hand the first time, as above.
+- It asks Cloud for a dry run. The dry run must show this one dashboard and
+  no other change. If not, the command skips the dashboard.
+- Before it changes a dashboard, it exports the live dashboard to a backup
+  file. The files go in a directory under /tmp, or in the directory that
+  `--backup-dir` names. Only their owner can read them. The command prints
+  the directory.
+- It updates a dashboard in a stack in place. The address of the dashboard
+  does not change. The stack must hold only this dashboard, and it must know
+  the dashboard by the `metadata.name` in the file. If not, the command
+  skips the dashboard.
+- It replaces a dashboard in no stack. It applies the file as a second
+  dashboard, in a stack of its own. It deletes the first dashboard only when
+  the second holds every cell. If the cells do not agree, it keeps the first
+  dashboard. The address changes this one time. Later deploys update the
+  dashboard in place.
+
+The import by hand in the web interface also works. Delete the earlier copy
+first. If the import puts the dashboard in no stack, the next deploy
+replaces it once, as above.
+
+To make the write token, open Load Data, API Tokens in InfluxDB Cloud. Make
+a custom API token with these permissions:
+
+- read on the raw bucket. The command gets the organization's id from it.
+- read on organizations. Without it, Cloud refuses each change with
+  "read:orgs ... unauthorized". A dry run works without it.
+- read and write on dashboards, stacks and templates.
+
+Put the token into its file. This keeps the token off every command line and
+out of the shell history. The file has mode 600 before the token goes in:
+
+```
+read -s -p "paste dashboard write token: " T; echo
+T="${T//[[:space:]]/}"
+sudo install -m 600 -o root -g root /dev/null /etc/monitoring/dashboards-write.env
+printf 'INFLUX_WRITE_TOKEN=%s\n' "$T" | sudo tee /etc/monitoring/dashboards-write.env >/dev/null
+unset T
+```
 
 ## How much energy went into and out of the battery each day
 
