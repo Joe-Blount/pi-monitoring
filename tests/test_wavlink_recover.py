@@ -109,6 +109,55 @@ def test_the_address_matches_whatever_case_the_config_uses(tmp_path):
     assert wr.load_config(str(path))["factory_bssid"] == THE_UNIT
 
 
+def _exposure_case(tmp_path, config_mode, settings_mode):
+    settings = tmp_path / "settings.cfg"
+    settings.write_text("OperationMode=3\nSSID1=normal\nApCliEnable=1\n")
+    os.chmod(str(settings), settings_mode)
+    path = tmp_path / "c.yaml"
+    path.write_text(
+        "interface: wlan0\nfactory_ssid: W\nfactory_bssid: '02:00:00:00:00:01'\n"
+        "normal_ssid: n\nnormal_profile: n\nadmin_password: p\n"
+        "settings_file: '%s'\ngateway: g\n" % settings)
+    os.chmod(str(path), config_mode)
+    warnings = []
+    config = wr.load_config(str(path), warn=warnings.append)
+    return path, settings, config, warnings
+
+
+def test_files_only_their_owner_can_open_load_without_a_warning(tmp_path):
+    _, _, _, warnings = _exposure_case(tmp_path, 0o600, 0o600)
+    assert warnings == []
+
+
+def test_a_config_others_can_read_is_reported_and_still_loads(tmp_path):
+    """It holds the unit's password. A warning, not a refusal: the repair is
+    the one way back for everything behind the unit."""
+    path, _, config, warnings = _exposure_case(tmp_path, 0o644, 0o600)
+    assert config["admin_password"] == "p"
+    assert len(warnings) == 1
+    assert str(path) in warnings[0] and "644" in warnings[0]
+    assert "chmod 600" in warnings[0]
+
+
+def test_a_settings_file_the_group_can_read_is_reported(tmp_path):
+    _, settings, _, warnings = _exposure_case(tmp_path, 0o600, 0o640)
+    assert len(warnings) == 1
+    assert str(settings) in warnings[0] and "640" in warnings[0]
+
+
+def test_the_warning_goes_to_standard_error_for_the_journal(tmp_path, capsys):
+    path = tmp_path / "c.yaml"
+    path.write_text(
+        "interface: wlan0\nfactory_ssid: W\nfactory_bssid: '02:00:00:00:00:01'\n"
+        "normal_ssid: n\nnormal_profile: n\nadmin_password: p\n"
+        "settings_file: s\ngateway: g\n")
+    os.chmod(str(path), 0o604)
+    wr.load_config(str(path))
+    captured = capsys.readouterr()
+    assert "WARNING" in captured.err and str(path) in captured.err
+    assert captured.out == ""
+
+
 def test_a_config_missing_a_field_is_refused(tmp_path):
     path = tmp_path / "c.yaml"
     path.write_text("interface: wlan0\n")

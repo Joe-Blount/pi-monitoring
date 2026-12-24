@@ -24,6 +24,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -69,9 +70,30 @@ def normalize_bssid(value):
     return value.strip().replace("\\", "").lower()
 
 
-def load_config(path=CONFIG_PATH):
+def _warn_to_journal(message):
+    sys.stderr.write("wavlink-recover: WARNING: %s\n" % message)
+    sys.stderr.flush()
+
+
+def warn_if_exposed(path, mode, warn):
+    """Say so when a file holding the unit's password is open to anyone but
+    its owner.
+
+    A warning rather than a refusal. The repair is the one way back for
+    everything behind the unit, and a mode is no reason to leave it off the
+    network. Under the timer this lands in the journal on every check, so it
+    is seen and fixed.
+    """
+    if mode & 0o077:
+        warn("%s has mode %03o, so users other than its owner can open it, "
+             "and it holds the unit's password. Fix it with: "
+             "sudo chmod 600 %s" % (path, mode & 0o777, path))
+
+
+def load_config(path=CONFIG_PATH, warn=_warn_to_journal):
     try:
         with open(path) as f:
+            warn_if_exposed(path, os.fstat(f.fileno()).st_mode, warn)
             loaded = yaml.safe_load(f)
     except OSError as e:
         raise ConfigError("cannot read %s: %s" % (path, e))
@@ -83,6 +105,14 @@ def load_config(path=CONFIG_PATH):
     config = dict(DEFAULTS)
     config.update(loaded)
     config["factory_bssid"] = normalize_bssid(config["factory_bssid"])
+    # The saved settings carry the same password. A file that cannot be
+    # found is left to check_settings, which refuses it with a reason.
+    try:
+        settings_mode = os.stat(config["settings_file"]).st_mode
+    except (OSError, TypeError, ValueError):
+        pass
+    else:
+        warn_if_exposed(config["settings_file"], settings_mode, warn)
     return config
 
 
