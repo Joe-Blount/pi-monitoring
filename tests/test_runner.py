@@ -643,6 +643,26 @@ def test_a_streamed_point_goes_out_before_the_cache_is_written(
     assert order[:2] == ["point", "cache"], order
 
 
+class NanDriver(Driver):
+    description = "test double that reads a value the database refuses"
+
+    def read(self):
+        return {"value": float("nan"), "other": 1.0}
+
+
+def test_a_value_the_database_refuses_does_not_reach_load_control(
+        tmp_path, doubles, cache):
+    """The controller must act on the same numbers the database gets. A
+    reading the line protocol refuses is a failed read for both."""
+    REGISTRY["nan"] = ("tests.test_runner", "NanDriver")
+    node = controlling_node(
+        tmp_path, "  - {name: a, driver: nan, mode: poll}\n")
+    out = io.StringIO()
+    runner.poll(node, NOW, out, io.StringIO())
+    assert "ok=0.0" in out.getvalue()
+    assert cached(cache) == {}
+
+
 # -- when a reading was taken, and reading several at once ------------------
 
 class SlowDriver(Driver):

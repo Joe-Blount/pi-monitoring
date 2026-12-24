@@ -246,11 +246,13 @@ def read_device(node, device, now_ns=None, clock=None):
             # no value is a failed read.
             raise DriverError("the device returned no usable values")
         at = stamp()
+        # Rendered before the cache is written, so a value the database
+        # refuses, such as NaN, fails the read and reaches neither.
+        lines = [point(node, device, fields, at, tags)
+                 for tags, fields in series]
         if not isinstance(reading, Unchanged):
             _cache_series(node, device, series)
-        return Result(device, lines=[point(node, device, fields, at, tags)
-                                     for tags, fields in series],
-                      stamp=at)
+        return Result(device, lines=lines, stamp=at)
     except DriverError as exc:
         return Result(device, error=str(exc), stamp=stamp())
     except Exception as exc:  # a driver bug must not look like a dead sensor
@@ -430,8 +432,12 @@ def stream_device(node, device, out=None, err=None, max_readings=None,
         for reading in driver.stream():
             series = points(device, reading)
             at = int(clock() * 1e9)
-            for tags, fields in series:
-                out.write(point(node, device, fields, at, tags) + "\n")
+            # Every line rendered before any is written or cached, so a value
+            # the database refuses reaches neither the database nor the cache.
+            lines = [point(node, device, fields, at, tags)
+                     for tags, fields in series]
+            for one in lines:
+                out.write(one + "\n")
             out.flush()
             _cache_series(node, device, series)
             out.flush()
