@@ -131,7 +131,7 @@ def test_a_long_failure_reason_is_shortened_for_the_log_but_not_the_point(
 
     import monitoring.runner as mod
     original = mod.read_device
-    mod.read_device = lambda n, d, ns=None, clock=None: runner.Result(
+    mod.read_device = lambda n, d, ns=None, clock=None, trusted=None: runner.Result(
         d, error=long_reason, stamp=NOW)
     try:
         runner.poll(node, NOW, out, err)
@@ -1079,3 +1079,82 @@ def test_a_repeated_reading_reaches_the_database_and_not_the_readings_cache(
     assert result.ok
     assert "value=3" in result.lines[0]
     assert published == []
+
+
+# -- a wall clock that cannot be trusted -------------------------------------
+
+#: The real judgement, kept before the shared fixture replaces it.
+REAL_CLOCK_TRUSTED = runner.clock_trusted
+
+
+def test_every_line_is_marked_while_the_clock_is_not_trusted(
+        tmp_path, doubles, monkeypatch):
+    """telegraf stamps a line without a time from the same clock, so the
+    stamp stays and the line says it is suspect."""
+    monkeypatch.setattr(runner, "clock_trusted", lambda: False)
+    node = node_with(tmp_path, """  - {name: a, driver: good, mode: poll}
+  - {name: b, driver: bad, mode: poll}
+  - {name: c, driver: good, mode: poll, enabled: false}
+""")
+    out, err = io.StringIO(), io.StringIO()
+    runner.poll(node, NOW, out, err)
+    lines = out.getvalue().splitlines()
+    assert len(lines) == 3
+    for one in lines:
+        assert "clock_untrusted=1.0" in one, one
+        assert one.endswith(" %d" % NOW), one
+    assert "not trusted" in err.getvalue()
+
+
+def test_no_line_is_marked_while_the_clock_is_trusted(tmp_path, doubles):
+    node = node_with(tmp_path, """  - {name: a, driver: good, mode: poll}
+  - {name: b, driver: bad, mode: poll}
+""")
+    out, err = io.StringIO(), io.StringIO()
+    runner.poll(node, NOW, out, err)
+    assert "clock_untrusted" not in out.getvalue()
+    assert "not trusted" not in err.getvalue()
+
+
+def test_a_streamed_line_is_marked_while_the_clock_is_not_trusted(
+        tmp_path, stream_doubles):
+    node = node_with(tmp_path,
+                     "  - {name: a, driver: streamer, mode: resident}\n")
+    out = io.StringIO()
+    runner.stream_device(node, node.find("a"), out, io.StringIO(),
+                         max_readings=2, clock=frozen_clock,
+                         trusted=iter([False, True]).__next__)
+    first, second = out.getvalue().splitlines()
+    assert "clock_untrusted=1.0" in first
+    assert "clock_untrusted" not in second
+
+
+def test_the_mark_never_reaches_load_control(tmp_path, doubles, cache,
+                                             monkeypatch):
+    monkeypatch.setattr(runner, "clock_trusted", lambda: False)
+    node = controlling_node(tmp_path,
+                            "  - {name: a, driver: good, mode: poll}\n")
+    runner.poll(node, NOW, io.StringIO(), io.StringIO())
+    assert cached(cache)["a"]["fields"] == {"value": 2.0}
+
+
+def test_the_clock_is_judged_by_the_controllers_test_and_its_mark(
+        monkeypatch):
+    seen = []
+
+    def assess(high_water=None):
+        seen.append(high_water)
+        return runner.control_clock.Trust(False, "reset")
+
+    monkeypatch.setattr(runner.control_clock, "assess", assess)
+    monkeypatch.setattr(control_files, "read_high_water", lambda: 1234.0)
+    assert REAL_CLOCK_TRUSTED() is False
+    assert seen == [1234.0]
+
+
+def test_a_clock_test_that_cannot_be_made_counts_as_untrusted(monkeypatch):
+    def broken(high_water=None):
+        raise RuntimeError("no such file system")
+
+    monkeypatch.setattr(runner.control_clock, "assess", broken)
+    assert REAL_CLOCK_TRUSTED() is False

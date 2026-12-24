@@ -474,6 +474,39 @@ If that directory is owned by root because someone ran `collect` by hand
 with `sudo`, the service user can no longer write to it, and the controller
 is deciding from nothing.
 
+## Readings taken before the clock is trusted
+
+A Pi with no clock hardware comes up with the time it saved last, or with a
+reset time, and keeps it until the time synchronisation daemon reaches a time
+server. Every line a collector writes carries the time it was taken, and
+telegraf stamps a line that carries no time from the same clock, so nothing
+on the machine can place such a reading at its true time.
+
+The collectors use the controller's own test of the clock: the clock is
+trusted once the daemon has synchronised, or when the clock hardware reads no
+earlier than the latest time the controller has trusted. While it is not
+trusted, every line still goes out, stamped as before, and carries
+`clock_untrusted=1.0`. A trusted line does not carry the field. The poll
+collector also says so on standard error once per collection:
+
+```
+journalctl -u telegraf | grep "wall clock is not trusted"
+```
+
+A point that carries `clock_untrusted` can sit at the wrong time, often in
+the outage before the boot or over real readings from before it. Leave such
+points out of any figure that depends on when a reading was taken. To find
+them:
+
+```
+from(bucket: "<bucket>")
+  |> range(start: -30d)
+  |> filter(fn: (r) => r._field == "clock_untrusted")
+```
+
+The readings cache that load control reads is unaffected. It is stamped on
+the machine's monotonic clock, which a wrong wall clock does not move.
+
 ## Dashboards
 
 [docs/dashboards/cloud](dashboards/cloud) holds the dashboards made by hand
