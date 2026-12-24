@@ -254,7 +254,7 @@ lasts at most 12 hours (`max_duration`). One that only reduces load lasts at
 most 7 days (`max_shed_duration`). The page and the command line do not refuse
 a longer request. They cut it to the longest and say so: the page shows a
 notice, and the command prints a line on its error output. A level held
-exactly adds no load at the level the battery gives now, but it adds load once
+exactly adds no load at the level the battery gives, but it adds load once
 the battery sheds deeper, so the page and the command treat it as one that can
 add load for its length. The page options 1d and 7d are for overrides that
 reduce load. An override that adds load is cut to 12 hours whatever the page

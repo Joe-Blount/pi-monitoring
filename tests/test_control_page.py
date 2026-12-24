@@ -759,7 +759,7 @@ def test_a_force_on_lasts_at_most_twelve_hours_on_a_node_with_no_guard(
 
 def test_a_level_held_exactly_lasts_no_longer_than_an_override_that_adds_load(
         guarded):
-    """It adds no load at the level the battery gives now, and adds load once
+    """It adds no load at the level the battery gives, and adds load once
     the battery sheds deeper."""
     server, paths = guarded
     publish_guard(paths, 0)

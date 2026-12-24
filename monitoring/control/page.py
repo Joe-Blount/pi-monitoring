@@ -743,8 +743,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 and "resync" in view.node.control)
         choice = field("for")
         adds = self._adds_load(view, name, state, level, bound)
-        # A level held exactly that adds no load now adds load once the
-        # battery sheds deeper, so it lasts no longer than one that adds load.
+        # A level held exactly that adds no load at the battery's level adds
+        # load once the battery sheds deeper, so it lasts no longer than one
+        # that adds load.
         lasting = adds or (state == "level" and bound == "exactly")
         if full:
             # As long as any override of its kind may last, and the bank
