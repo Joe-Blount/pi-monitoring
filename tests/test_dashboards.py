@@ -369,6 +369,29 @@ def test_a_generator_run_counts_a_full_bank_held_up_with_no_solar():
     assert "r.elapsed > 30" in text
 
 
+def test_the_charge_controller_holding_a_full_bank_is_not_a_generator_run():
+    """In float under a small load the controller makes under 50 W with the
+    bank at 13.8 V, and all of the bank's charge is its own. Only charge
+    beyond what it made marks a charger holding the bank."""
+    for chart in _charts(GENERATOR):
+        for query in chart.get("queries", []):
+            text = query["query"]
+            if "running:" not in text:
+                continue
+            assert ("(watts > 0.0 and r.battery_watts < 50.0 and "
+                    "r.volts >= 13.8)") in text, chart["name"]
+
+
+def test_the_energy_in_range_sums_only_the_windows_that_count_as_running():
+    """Charge beyond solar outside a run is the two meters differing."""
+    chart = [c for c in _charts(GENERATOR)
+             if c["name"] == "Energy in range, at least"][0]
+    text = chart["queries"][0]["query"]
+    tail = text[text.rindex("\ncharge\n"):]
+    assert tail.index("filter(fn: (r) => r.running)") < tail.index(
+        'sum(column: "watts")')
+
+
 def test_the_balance_figure_needs_a_high_cell_and_a_small_spread():
     chart = [c for c in _charts(GENERATOR)
              if c["name"] == "Since the Chins was balanced at the top"][0]

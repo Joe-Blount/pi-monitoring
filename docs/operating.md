@@ -512,9 +512,14 @@ makes a dashboard of its own, so delete the old one first.
   ten-minute average, looked up over the last year). The table lists each
   run and splits its hours into charging with the cells under 3.45 V,
   balancing at the top and after the balance. The voltage graph also shows
-  the charge controller's reading. A window counts as running with 150 W or more of charge beyond solar,
-  or with the controller making under 50 W and the bank at 13.8 V or more,
-  which is a charger holding a full bank.
+  the charge controller's reading. A five-minute window counts as running
+  with 150 W or more of charge beyond solar. It also counts with the
+  controller making under 50 W and the bank at 13.8 V or more, which is a
+  charger holding a full bank, but only while some charge comes into the
+  bank beyond what the controller made. The controller holding a full bank
+  in float under a small load makes under 50 W at that voltage too, and then
+  all of the bank's charge is its own, so it is not counted. The energy in
+  range sums the charge beyond solar of the running windows only.
 - [blind1-chins.json](dashboards/blind1-chins.json): the Chins pack from its
   own battery management system. The top row is the newest reading in the
   last hour, so a pack that has stopped answering shows empty rather than an
