@@ -319,12 +319,13 @@ def protection(message):
 
 
 def temperatures(message):
-    """Celsius readings from the status message, as many as it declares.
+    """Celsius readings from the status message, by sensor number from 1.
 
     The count comes from the frame rather than from an assumption, so a pack
     with three sensors reports three. A reading outside a plausible range is
     dropped rather than published, on the same principle as everything else
-    here: a wrong number is worse than a missing one.
+    here: a wrong number is worse than a missing one. The others keep their
+    own numbers, so temp_2 is always the second sensor whichever one failed.
     """
     if not message or len(message) <= TEMP_OFFSET:
         return []
@@ -341,7 +342,7 @@ def temperatures(message):
             break
         celsius = int.from_bytes(raw, "little", signed=True)
         if TEMP_MIN_C <= celsius <= TEMP_MAX_C:
-            out.append(float(celsius))
+            out.append((index + 1, float(celsius)))
     return out
 
 
@@ -367,7 +368,7 @@ def parse(messages):
         elif value is not None:
             rejected.append("%s=%g" % (field.name, value))
 
-    for number, celsius in enumerate(temperatures(messages.get(0xF2)), start=1):
+    for number, celsius in temperatures(messages.get(0xF2)):
         out["temp_%d" % number] = round(celsius * 9.0 / 5.0 + 32.0, 1)
 
     # The pack's own protection states, as a number to alert on and a list
