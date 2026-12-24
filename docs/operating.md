@@ -1094,8 +1094,10 @@ charge and from whether a top balance is due.
 - The target changes at most once in six hours.
 - With no reading of the charge or of the balance, nothing changes.
 
-The manager has an off switch. A missing switch file reads as on. A damaged
-switch file reads as off.
+The manager has an off switch. It is set from the override page once the
+manager is wired into the controller. A missing switch file reads as on. A
+damaged switch file reads as off. Turning the manager off also removes the
+request file, so a request that waits is not carried out.
 
 **The limits in the collector.** The collector enforces these limits,
 whatever the request says.
@@ -1104,31 +1106,57 @@ whatever the request says.
   driver can build names that one register. A request that names anything
   else is refused.
 - The time must be from 1 to 10 hours. Any other time is refused.
-- It sends a Set only when its latest reading of the settings shows battery
-  type 255, which is user defined, and an absorption time at least 0.02
-  hours from the request. If not, it skips the request. Under a preset the
-  charger ignores a Set.
 - It sends at most one Set in ten minutes. It sends none in the first ten
   minutes after the collector starts. A request that comes in that time
-  waits. A later request replaces one that waits.
+  waits. A later request replaces one that waits. A request is withdrawn
+  when its file is removed.
+- When a request is due, the collector asks the charger for the battery
+  type and the absorption time, and decides only on those answers. The
+  settings it reads every ten minutes are not used for this, because they
+  can be up to half an hour old.
+- It sends the Set only for battery type 255, which is user defined, and an
+  absorption time at least 0.02 hours from the request. If not, it skips the
+  request. Under a preset the charger echoes a Set but does not apply it.
+- If the charger does not answer within two seconds, the request is
+  skipped.
+- Just before the Set, it reads the request file again. If the file holds
+  another request, the first is not sent, and the other is handled next. If
+  the file is more than an hour old, the request is skipped. A request does
+  not outlive the controller that wrote it.
 - After the Set, it checks the charger's echo and reads the register back.
-  A write that is not confirmed is failed. It is not sent again for the
-  same id.
-- It handles each id once, and only an id above the last one it handled.
-  The record keeps that id across a restart. If the record cannot be kept,
-  no Set is sent. If the record is damaged, the collector takes the request
-  that is there when it starts as handled.
+  Each has two seconds. A write that is not confirmed is failed. It is not
+  sent again for the same id.
+- It handles each id once, and only an id above the last one it handled. A
+  request with a lower or equal id is ignored, and the log says so once. A
+  refused request does not use up its id, so a corrected request can carry
+  the same one.
+- The record keeps the last id across a restart. If the record cannot be
+  kept, no Set is sent. If the record is damaged, the collector takes the
+  request that is there when it starts as handled.
 
 **See the result.** On the Victron dashboard, the "Charge settings" table
 shows "absorption h", which is `cfg_absorption_time_h` as the charger reads it
-back. "write id" is `cfg_write_id`, the id of the last request handled.
-"write result" is `cfg_write_result`: 1 written, 0 failed, -1 refused, -2
-skipped. The collector reads every setting every ten minutes, and again
-just after a write. It also writes one line for each request it handles to
-the telegraf log:
+back. "write id" is `cfg_write_id`, the id of the last request handled, or
+-1 for a request that named no usable id. "write result" is
+`cfg_write_result`: 1 written, 0 failed, -1 refused, -2 skipped. The
+collector reads every setting every ten minutes, and again just after a
+write. It also writes one line for each request it handles to the telegraf
+log:
 
 ```
 journalctl -u telegraf -n 50
+```
+
+**Clear the channel.** The collector reads its record when it starts. To
+clear the last id it handled, remove the record file and restart telegraf.
+The collector then takes the request in the file, if there is one, as not
+handled. It judges that request again under every rule above: it waits for
+the first ten minutes, it is skipped if its file is more than an hour old,
+and it is skipped if the charger already holds its time.
+
+```
+sudo rm /var/lib/monitoring/absorption-write.json
+sudo systemctl restart telegraf
 ```
 
 **Put the charger back on its preset.** Open the charger in VictronConnect.

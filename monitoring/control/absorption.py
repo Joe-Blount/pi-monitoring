@@ -26,6 +26,7 @@ the manager never guesses.
 import collections
 import json
 import math
+import os
 
 from ..drivers import vedirect
 from . import files
@@ -122,16 +123,25 @@ def decide(soc_pct, balance_due, now, last_change_time, settings=None,
     `soc_pct` is the pack's state of charge and `balance_due` whether a top
     balance is due, each None when there is no reading. `previous` is the
     target this returned last time, LONG, SHORT or None for none; anything
-    else counts as none. `now` and `last_change_time` are seconds on one
-    clock, and `last_change_time` is when the target last changed, or None
-    when no change is known. A change less than `min_change_seconds` after
-    the last one is held, and so is one where the clock reads earlier than
-    the last change.
+    else counts as none.
+
+    `now` and `last_change_time` are seconds on one clock, and
+    `last_change_time` is when the target last changed, or None when no
+    change is known. A change less than `min_change_seconds` after the last
+    one is held. A clock that reads earlier than the last change holds the
+    target too, until it passes the hold. So a caller that keeps the stamp
+    on a clock that starts again at each boot must drop it when the machine
+    boots again. A `now` or a stamp that is not a finite number changes
+    nothing.
     """
     spec = resolve_settings(settings)
     if previous not in (LONG, SHORT):
         previous = None
     hours = _hours(previous, spec)
+    if _number(now) is None or (last_change_time is not None
+                                and _number(last_change_time) is None):
+        return Decision(previous, hours, False,
+                        "the clock cannot be read, so no change")
     soc = _number(soc_pct)
     if soc is None or not 0.0 <= soc <= 100.0:
         return Decision(previous, hours, False,
@@ -196,7 +206,19 @@ def read_enabled(path):
     return isinstance(value, dict) and value.get("enabled") is True
 
 
-def write_enabled(path, enabled):
-    """Turn the manager on or off. Mode 0644, synced."""
-    files.write_json(path, {"enabled": bool(enabled)}, mode=0o644,
-                     durable=True)
+def write_enabled(path, enabled, request_file):
+    """Turn the manager on or off. Mode 0644, synced.
+
+    Turning it off also removes the request file, so a request left waiting
+    is withdrawn and not carried out later. The request goes first: the off
+    switch stops any further request, and the request is what the collector
+    would act on.
+    """
+    if not isinstance(enabled, bool):
+        raise TypeError("enabled must be True or False, found %r" % (enabled,))
+    if not enabled:
+        try:
+            os.remove(request_file)
+        except FileNotFoundError:
+            pass
+    files.write_json(path, {"enabled": enabled}, mode=0o644, durable=True)

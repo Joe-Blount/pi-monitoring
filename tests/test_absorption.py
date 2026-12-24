@@ -99,6 +99,15 @@ def test_a_change_with_no_last_change_known_is_not_held():
     assert decide(99.0, previous=LONG, last=None).change is True
 
 
+@pytest.mark.parametrize("now,last", [
+    (float("nan"), None), (float("inf"), None), (None, None), ("1", None),
+    (NOW, float("nan")), (NOW, float("-inf")), (NOW, "0")])
+def test_a_clock_that_cannot_be_read_changes_nothing(now, last):
+    decision = decide(99.0, previous=LONG, last=last, now=now)
+    assert (decision.target, decision.change) == (LONG, False)
+    assert "clock" in decision.reason
+
+
 def _run(socs, step, previous=None):
     """Feed one reading every `step` seconds. Returns when the target
     changed, and the target at the end."""
@@ -198,9 +207,31 @@ def test_a_missing_switch_file_is_enabled(tmp_path):
 @pytest.mark.parametrize("enabled", [True, False])
 def test_the_switch_reads_back_what_was_written(tmp_path, enabled):
     path = tmp_path / "absorption.json"
-    absorption.write_enabled(str(path), enabled)
+    absorption.write_enabled(str(path), enabled,
+                             str(tmp_path / "request.json"))
     assert absorption.read_enabled(str(path)) is enabled
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o644
+
+
+@pytest.mark.parametrize("enabled,kept", [(False, False), (True, True)])
+def test_turning_the_manager_off_withdraws_a_waiting_request(tmp_path,
+                                                             enabled, kept):
+    request = tmp_path / "request.json"
+    absorption.write_request(str(request), 8.0, 1)
+    absorption.write_enabled(str(tmp_path / "absorption.json"), enabled,
+                             str(request))
+    assert request.exists() is kept
+
+
+@pytest.mark.parametrize("enabled", [0, 1, None, "off", "false"])
+def test_the_switch_takes_only_true_or_false(tmp_path, enabled):
+    request = tmp_path / "request.json"
+    absorption.write_request(str(request), 8.0, 1)
+    path = tmp_path / "absorption.json"
+    with pytest.raises(TypeError):
+        absorption.write_enabled(str(path), enabled, str(request))
+    assert not path.exists()
+    assert request.exists()
 
 
 @pytest.mark.parametrize("text", ["", "{", "[]", "null", '{"enabled": 1}',
