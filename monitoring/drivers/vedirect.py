@@ -26,7 +26,9 @@ be used to measure consumption. Consumption needs a shunt.
 """
 
 import json
+import math
 import os
+import stat
 import sys
 import time
 
@@ -103,9 +105,9 @@ def hex_set_absorption_time(hundredths):
     """The one Set this driver can build: the absorption time limit.
 
     The register is written into this function and is not an argument, so
-    no other setting can be named. A value that is not a whole number of hundredths of an
-    hour from MIN_ABSORPTION_HOURS to MAX_ABSORPTION_HOURS is refused,
-    whatever the caller passes.
+    no other setting can be named. A value that is not a whole number of
+    hundredths of an hour from MIN_ABSORPTION_HOURS to MAX_ABSORPTION_HOURS
+    is refused, whatever the caller passes.
     """
     if (isinstance(hundredths, bool) or not isinstance(hundredths, int)
             or not MIN_ABSORPTION_HUNDREDTHS <= hundredths
@@ -195,21 +197,28 @@ SETTINGS = (
 # alone, so a change to the charger goes through a request file. The
 # controller writes {"id": <int>, "absorption_time_hours": <number>} to it,
 # by temp and rename. The stream looks at it about once a second, between
-# frames, and handles each id once, in the order the ids rise. Every rule
-# here is enforced by the driver, whatever the request says:
+# frames. Every rule here is enforced by the driver, whatever the request
+# says:
 #
 # - the absorption time limit is the only register a Set can name;
 # - the value is from MIN_ABSORPTION_HOURS to MAX_ABSORPTION_HOURS, or the
 #   request is refused;
-# - a Set is sent only while the newest settings show the user defined
-#   battery type and an absorption time at least MIN_ABSORPTION_CHANGE away
+# - a request is judged only on the battery type and the absorption time
+#   read from the charger after it fell due, and a Set is sent only for the
+#   user defined battery type and a time at least MIN_ABSORPTION_CHANGE away
 #   from the request;
+# - a request file older than MAX_REQUEST_AGE_SECONDS when its Set would go
+#   out is skipped;
 # - two Set frames are at least MIN_WRITE_GAP_SECONDS apart;
 # - the Set is echoed and then read back with a Get, and a write that is not
 #   confirmed is failed and never sent again for the same id.
+#
+# Each id is handled once, in the order the ids rise. A refused request does
+# not use up its id, so a request that corrects it can carry the same one.
 
 #: The battery type a charger reports when its settings are user defined.
-#: Under a preset the charger ignores a Set, so none is sent.
+#: Under a preset the charger echoes a Set and does not apply it, so none
+#: is sent.
 USER_DEFINED_BATTERY = 255
 
 #: A request closer than this to the charger's own setting is not written,
@@ -222,10 +231,19 @@ MIN_ABSORPTION_CHANGE = 2
 #: and a controller that asks too often must not wear it.
 MIN_WRITE_GAP_SECONDS = 600.0
 
-#: How long the echo of a Set and the readback after it have, counted from
-#: the Set. Nothing waits for them: frames go on being read and published,
-#: and the outcome is settled on the first frame after this has passed.
+#: How long the charger has to answer: counted from the first Get of the
+#: check before a Set, and again from the Set for its echo and readback.
+#: Nothing waits for it. Frames go on being read and published, and a
+#: missing answer is settled on the first frame after this has passed.
 WRITE_REPLY_SECONDS = 2.0
+
+#: The oldest a request file may be when its Set would go out. A request
+#: lives no longer than the intent that wrote it, so one left behind by a
+#: controller that stopped is skipped, not carried out later. A file stamped
+#: later than the clock by more than REQUEST_CLOCK_SLACK_SECONDS has an age
+#: nobody can tell, and is skipped too.
+MAX_REQUEST_AGE_SECONDS = 3600.0
+REQUEST_CLOCK_SLACK_SECONDS = 60.0
 
 #: How often the request file is looked at, and the most of it that is read.
 REQUEST_CHECK_SECONDS = 1.0
@@ -238,17 +256,65 @@ REQUEST_KEYS = frozenset(("id", "absorption_time_hours"))
 #: The highest id that can be published exactly as a float.
 MAX_REQUEST_ID = 2 ** 53
 
+#: The id published for a refused request that named no usable id.
+NO_REQUEST_ID = -1
+
 #: What cfg_write_result says about the request named by cfg_write_id.
 WRITE_OK = 1.0          # sent, echoed and read back as asked
 WRITE_FAILED = 0.0      # meant to be sent, and not confirmed
 WRITE_REFUSED = -1.0    # the request breaks a rule
-WRITE_SKIPPED = -2.0    # not user defined, the setting is not known, or it
-                        # already holds the value
+WRITE_SKIPPED = -2.0    # not user defined, not known, held already, or old
 WRITE_WORDS = {WRITE_OK: "written", WRITE_FAILED: "failed",
                WRITE_REFUSED: "refused", WRITE_SKIPPED: "skipped"}
 
 #: The fields the write channel publishes, once a request was handled.
 WRITE_FIELDS = ("cfg_write_id", "cfg_write_result")
+
+#: The register each step of a write in flight waits for an answer from,
+#: and what that step is called in the log.
+AWAITED = {"battery": BATTERY_TYPE, "absorption": ABSORPTION_TIME_LIMIT,
+           "readback": ABSORPTION_TIME_LIMIT}
+STEP_WORDS = {"battery": "the Get of the battery type",
+              "absorption": "the Get of the absorption time",
+              "echo": "the Set", "readback": "the readback"}
+
+#: The most of a value quoted in the log. Quoted with repr, so nothing in a
+#: request can start a line of its own.
+QUOTE_LIMIT = 120
+
+
+def _unanswered(step):
+    """What a write in flight comes to when a step gets no good answer:
+    failed once the Set went out, skipped before it."""
+    return WRITE_FAILED if step in ("echo", "readback") else WRITE_SKIPPED
+
+
+def _quote(value):
+    text = repr(value)
+    return text if len(text) <= QUOTE_LIMIT else text[:QUOTE_LIMIT] + "..."
+
+
+def _say(text):
+    """Write one line to the log.
+
+    A log that cannot be written must not stop the stream, and must not
+    change what a write is recorded as.
+    """
+    try:
+        sys.stderr.write(text + "\n")
+    except Exception:
+        pass
+
+
+def _finite(value):
+    """A finite number as a float, or None for anything else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _request_id(value):
@@ -262,28 +328,26 @@ def _request_id(value):
 def parse_request(value):
     """Read a request: (id, hundredths of an hour, reason it is refused).
 
-    None for anything that names no usable id. It cannot be handled once
-    without one, so it is left alone. A request with an id and anything
-    wrong with it comes back with no value and the reason it is refused.
+    None for something that is not a request at all, such as a torn file. A
+    request without a usable id comes back with None for its id and the
+    reason it is refused. A request with anything else wrong comes back
+    with its id, no value and the reason.
     """
     if not isinstance(value, dict):
         return None
     request_id = _request_id(value.get("id"))
     if request_id is None:
-        return None
+        return None, None, ("the id %s is not a whole number from 0 to %d"
+                            % (_quote(value.get("id")), MAX_REQUEST_ID))
     extra = set(value) - REQUEST_KEYS
     if extra:
         return request_id, None, (
             "the request names %s, and the absorption time is the only "
-            "setting this driver writes" % ", ".join(sorted(map(str, extra))))
-    hours = value.get("absorption_time_hours")
-    if isinstance(hours, bool) or not isinstance(hours, (int, float)):
-        return request_id, None, "the absorption time is not a number"
-    try:
-        hours = float(hours)
-    except OverflowError:
-        return request_id, None, "the absorption time is not a number"
-    # A NaN fails both comparisons, so it is refused here too.
+            "setting this driver writes" % _quote(sorted(map(str, extra))))
+    hours = _finite(value.get("absorption_time_hours"))
+    if hours is None:
+        return request_id, None, "the absorption time %s is not a number" % (
+            _quote(value.get("absorption_time_hours")))
     if not MIN_ABSORPTION_HOURS <= hours <= MAX_ABSORPTION_HOURS:
         return request_id, None, (
             "an absorption time of %r h is outside %g to %g h"
@@ -291,45 +355,66 @@ def parse_request(value):
     return request_id, int(round(hours * 100)), None
 
 
+def _read_regular(path, limit):
+    """The text of a regular file of at most `limit` bytes.
+
+    Opened without blocking, so a pipe planted at the path cannot hang the
+    stream. Raises OSError, FileNotFoundError among them, and ValueError for
+    something that is not a regular file, is too big or is not text.
+    """
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("%s is not a regular file" % path)
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("%s is over %d bytes" % (path, limit))
+    return data.decode("utf-8")
+
+
 def _load_request(path):
     """The parsed request file, or None if it is missing, torn or too big."""
     try:
-        with open(path) as handle:
-            text = handle.read(MAX_REQUEST_BYTES + 1)
-        if len(text) > MAX_REQUEST_BYTES:
-            return None
-        return json.loads(text)
+        return json.loads(_read_regular(path, MAX_REQUEST_BYTES))
     except (OSError, ValueError, RecursionError):
         return None
 
 
 class RecordDamaged(ValueError):
-    """A record of the last request handled that cannot be read."""
+    """A record of the requests handled that cannot be read."""
 
 
 def read_record(path):
-    """The id and result of the request last handled: (None, None) when
-    there is no record. Raises RecordDamaged when one is there and cannot be
-    read, since it then cannot say which id was handled."""
+    """What the record holds: (the id last handled, (id, result) of the last
+    outcome). (None, None) when there is no record.
+
+    Raises RecordDamaged when a record is there and cannot be read, since it
+    then cannot say which id was handled.
+    """
     try:
-        with open(path) as handle:
-            value = json.load(handle)
+        value = json.loads(_read_regular(path, MAX_REQUEST_BYTES))
     except FileNotFoundError:
         return None, None
     except (OSError, ValueError, RecursionError) as exc:
         raise RecordDamaged(str(exc))
     if not isinstance(value, dict):
         raise RecordDamaged("the record is not an object")
-    request_id = _request_id(value.get("id"))
-    result = value.get("result")
-    if (request_id is None or isinstance(result, bool)
-            or result not in WRITE_WORDS):
-        raise RecordDamaged("the record does not hold an id and a result")
-    return request_id, float(result)
+    handled = value.get("handled")
+    shown = value.get("id")
+    result = _finite(value.get("result"))
+    if handled is not None and _request_id(handled) is None:
+        raise RecordDamaged("the record's handled id is not an id")
+    if _request_id(shown) is None and not (
+            isinstance(shown, int) and not isinstance(shown, bool)
+            and shown == NO_REQUEST_ID):
+        raise RecordDamaged("the record's id is not an id")
+    if result is None or result not in WRITE_WORDS:
+        raise RecordDamaged("the record's result is not a result")
+    return handled, (shown, result)
 
 
-def write_record(path, request_id, result):
-    """Keep the id and result of the request last handled, by temp and rename.
+def write_record(path, handled, request_id, result):
+    """Keep the id last handled and the last outcome, by temp and rename.
 
     Synced, the directory too, so the id handled survives a power cut. The
     temp file is made fresh and the open refuses to follow a link, so a link
@@ -345,7 +430,8 @@ def write_record(path, request_id, result):
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                              | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "w") as handle:
-            json.dump({"id": request_id, "result": result}, handle)
+            json.dump({"handled": handled, "id": request_id,
+                       "result": result}, handle)
             os.fchmod(handle.fileno(), 0o644)
             handle.flush()
             os.fsync(handle.fileno())
@@ -588,12 +674,8 @@ class VedirectDriver(Driver):
             raise DriverError(
                 "device %r needs request_file and record_file together, or "
                 "neither" % name)
-        if self.request_file and not self.settings_every:
-            raise DriverError(
-                "device %r: a write is decided on the charger's own settings, "
-                "so request_file needs settings_every above zero" % name)
         self._handled_id = None
-        self._result = None
+        self._outcome = None
         self._pending = None
         self._in_flight = None
         self._request_seen = None
@@ -602,7 +684,7 @@ class VedirectDriver(Driver):
 
     def _heard(self, line):
         """Keep the value from one HEX reply to a Get, if it is a setting,
-        and take the echo and the readback of a write in flight."""
+        and give a write in flight the answer it waits for."""
         try:
             command, payload = hex_parse(line)
         except HexError:
@@ -614,32 +696,42 @@ class VedirectDriver(Driver):
             register, flags, value = hex_get_reply(command, payload)
         except HexError:
             return
+        if not flags:
+            for field, reg, size, divisor, signed in SETTINGS:
+                if reg == register and len(value) == size:
+                    number = int.from_bytes(value, "little", signed=signed)
+                    self._settings[field] = (number / divisor,
+                                             time.monotonic())
         flight = self._in_flight
-        readback = (flight is not None and flight["stage"] == "readback"
-                    and register == ABSORPTION_TIME_LIMIT)
-        if flags:
-            if readback:
-                self._finish(WRITE_FAILED, "the readback carried flags %#04x"
-                             % flags)
+        if flight is not None and register == AWAITED.get(flight["step"]):
+            self._heard_awaited(flight, flags, value)
+
+    def _heard_awaited(self, flight, flags, value):
+        """Take the answer to a Get that a write in flight waits for."""
+        step = flight["step"]
+        size = 1 if step == "battery" else 2
+        if flags or len(value) != size:
+            self._finish(_unanswered(step), "%s was answered with %s" % (
+                STEP_WORDS[step], "flags %#04x" % flags if flags
+                else "%d bytes" % len(value)))
             return
-        for field, reg, size, divisor, signed in SETTINGS:
-            if reg == register and len(value) == size:
-                number = int.from_bytes(value, "little", signed=signed)
-                self._settings[field] = (number / divisor, time.monotonic())
-        if readback:
-            if len(value) == 2 and hex_unsigned(value) == flight["hundredths"]:
-                self._finish(WRITE_OK, "read back as %.2f h"
-                             % (flight["hundredths"] / 100.0))
-            else:
-                self._finish(WRITE_FAILED, "read back as %s, not %.2f h" % (
-                    "%.2f h" % (hex_unsigned(value) / 100.0)
-                    if len(value) == 2 else "a value of the wrong size",
-                    flight["hundredths"] / 100.0))
+        number = hex_unsigned(value)
+        if step == "battery":
+            flight["battery"] = number
+            flight["step"] = "absorption"
+            self._flight_ask(ABSORPTION_TIME_LIMIT)
+        elif step == "absorption":
+            self._judge(flight, number)
+        elif number == flight["hundredths"]:
+            self._finish(WRITE_OK, "read back as %.2f h" % (number / 100.0))
+        else:
+            self._finish(WRITE_FAILED, "read back as %.2f h, not %.2f h" % (
+                number / 100.0, flight["hundredths"] / 100.0))
 
     def _heard_set(self, payload):
         """Take the echo of the Set in flight, and ask for the readback."""
         flight = self._in_flight
-        if flight is None or flight["stage"] != "echo":
+        if flight is None or flight["step"] != "echo":
             return
         try:
             register, flags, value = hex_set_reply(SET, payload)
@@ -653,12 +745,8 @@ class VedirectDriver(Driver):
         if len(value) != 2 or hex_unsigned(value) != flight["hundredths"]:
             self._finish(WRITE_FAILED, "the echo carried another value")
             return
-        flight["stage"] = "readback"
-        try:
-            self._serial.write(hex_get(ABSORPTION_TIME_LIMIT))
-        except Exception as exc:
-            self._finish(WRITE_FAILED, "the readback could not be asked for: "
-                         "%s" % exc)
+        flight["step"] = "readback"
+        self._flight_ask(ABSORPTION_TIME_LIMIT)
 
     # -- the write channel --------------------------------------------------
 
@@ -667,52 +755,51 @@ class VedirectDriver(Driver):
         whole gap, and the id last handled from the record."""
         self._write_after = now + MIN_WRITE_GAP_SECONDS
         try:
-            self._handled_id, self._result = read_record(self.record_file)
+            self._handled_id, self._outcome = read_record(self.record_file)
         except RecordDamaged as exc:
             # A damaged record cannot say which id was handled. The request
             # waiting at the start is taken as handled, so it is never sent a
             # second time, and the next id is handled as usual.
             parsed = parse_request(_load_request(self.request_file))
             self._handled_id = parsed[0] if parsed else None
-            self._result = None
-            sys.stderr.write(
-                "absorption time record %s cannot be read, so the request "
-                "waiting at the start is not acted on: %s\n"
-                % (self.record_file, exc))
+            self._outcome = None
+            _say("absorption time record %s cannot be read, so the request "
+                 "waiting at the start is not acted on: %s"
+                 % (self.record_file, _quote(str(exc))))
 
     def _write_fields(self):
-        if self._handled_id is None or self._result is None:
+        if self._outcome is None:
             return {}
-        return {"cfg_write_id": float(self._handled_id),
-                "cfg_write_result": self._result}
+        shown, result = self._outcome
+        return {"cfg_write_id": float(shown), "cfg_write_result": result}
 
     def _serve_write(self, now):
         """Take the write channel one step, on a good frame.
 
         Returns whether a write is in flight. No Get from the settings round
-        goes out meanwhile, so the reply that settles the write is the
-        readback and nothing else.
+        goes out meanwhile, so the answers that settle the write are the
+        ones it asked for.
         """
         if not self.request_file:
             return False
         flight = self._in_flight
         if flight is not None:
-            if now - flight["sent"] <= WRITE_REPLY_SECONDS:
+            if now - flight["since"] <= WRITE_REPLY_SECONDS:
                 return True
-            self._finish(WRITE_FAILED, "no echo" if flight["stage"] == "echo"
-                         else "no readback")
+            self._finish(_unanswered(flight["step"]),
+                         "no answer to %s" % STEP_WORDS[flight["step"]])
         if now >= self._next_look:
             self._next_look = now + REQUEST_CHECK_SECONDS
             self._look()
-        if self._pending is not None:
-            self._consider(now)
+        if self._pending is not None and now >= self._write_after:
+            self._begin(now)
         return self._in_flight is not None
 
     def _look(self):
         """Read the request file, if it changed since it was last read.
 
         A missing file withdraws a request still waiting. A torn, damaged or
-        oversized one is left alone until it changes.
+        oversized one is reported once and left alone until it changes.
         """
         try:
             info = os.stat(self.request_file)
@@ -727,86 +814,147 @@ class VedirectDriver(Driver):
             return
         self._request_seen = seen
         self._pending = None
-        parsed = parse_request(_load_request(self.request_file))
+        content = _load_request(self.request_file)
+        parsed = parse_request(content)
         if parsed is None:
+            _say("absorption time request file %s does not hold a request, "
+                 "so it is ignored" % self.request_file)
             return
         request_id, hundredths, refusal = parsed
-        if self._handled_id is not None and request_id <= self._handled_id:
+        if (request_id is not None and self._handled_id is not None
+                and request_id <= self._handled_id):
+            _say("absorption time request %d is ignored: the last id handled "
+                 "is %d, and only a higher id is taken: %s"
+                 % (request_id, self._handled_id, _quote(content)))
             return
         if refusal is not None:
-            self._conclude(request_id, WRITE_REFUSED, refusal)
+            # A refusal does not use up the id, so a corrected request can
+            # carry it, and a request with a wild id cannot lock the channel.
+            self._conclude(request_id, WRITE_REFUSED, refusal, consume=False)
             return
         self._pending = (request_id, hundredths)
 
-    def _consider(self, now):
-        """Skip the waiting request, wait, or send its Set."""
+    def _begin(self, now):
+        """Start the check before a Set: the battery type and then the
+        absorption time, both asked for afresh, since a setting read before
+        the request fell due may no longer hold."""
         request_id, hundredths = self._pending
-        settings = self._settings_now(now)
-        battery = settings.get("cfg_battery_type")
-        current = settings.get("cfg_absorption_time_h")
-        if battery is not None and battery != USER_DEFINED_BATTERY:
-            self._conclude(request_id, WRITE_SKIPPED,
-                           "the battery type is %g, not user defined" % battery)
+        self._pending = None
+        problem = self._request_problem(request_id, hundredths)
+        if problem is not None:
+            result, why = problem
+            if result is None:
+                _say("absorption time request %d withdrawn: %s"
+                     % (request_id, why))
+            else:
+                self._conclude(request_id, result, why)
             return
-        if (current is not None and abs(int(round(current * 100))
-                                        - hundredths) < MIN_ABSORPTION_CHANGE):
-            self._conclude(request_id, WRITE_SKIPPED,
-                           "the charger holds %.2f h already" % current)
-            return
-        if now < self._write_after:
-            return
-        if battery is None or current is None:
-            self._conclude(request_id, WRITE_SKIPPED,
-                           "the battery type or the absorption time is not "
-                           "known")
-            return
-        self._send(request_id, hundredths, now)
+        self._in_flight = {"id": request_id, "hundredths": hundredths,
+                           "step": "battery", "since": now, "battery": None}
+        self._flight_ask(BATTERY_TYPE)
 
-    def _send(self, request_id, hundredths, now):
-        frame = hex_set_absorption_time(hundredths)
+    def _request_problem(self, request_id, hundredths):
+        """Why the request may not go ahead as the file stands, as (result,
+        reason), or None. A result of None means the request was withdrawn:
+        the file is gone or holds another request, which the next look
+        takes up."""
+        try:
+            info = os.stat(self.request_file)
+        except OSError:
+            return None, "the request file is gone"
+        parsed = parse_request(_load_request(self.request_file))
+        if parsed is None or parsed[:2] != (request_id, hundredths):
+            return None, "the request file holds another request"
+        age = time.time() - info.st_mtime
+        if not (-REQUEST_CLOCK_SLACK_SECONDS <= age
+                <= MAX_REQUEST_AGE_SECONDS):
+            return WRITE_SKIPPED, (
+                "the request file is %.0f s old, and a request is carried "
+                "out only within %.0f s of being written"
+                % (age, MAX_REQUEST_AGE_SECONDS))
+        return None
+
+    def _flight_ask(self, register):
+        """Ask for a register a write in flight waits for. A Get that cannot
+        be sent settles the write."""
+        try:
+            self._serial.write(hex_get(register))
+        except Exception as exc:
+            step = self._in_flight["step"]
+            self._finish(_unanswered(step), "%s could not be sent: %s"
+                         % (STEP_WORDS[step], _quote(str(exc))))
+
+    def _judge(self, flight, current):
+        """Skip the request or send its Set, on the answers just read."""
+        request_id, hundredths = flight["id"], flight["hundredths"]
+        if flight["battery"] != USER_DEFINED_BATTERY:
+            self._finish(WRITE_SKIPPED, "the battery type is %d, not user "
+                         "defined" % flight["battery"])
+            return
+        if abs(current - hundredths) < MIN_ABSORPTION_CHANGE:
+            self._finish(WRITE_SKIPPED, "the charger holds %.2f h already"
+                         % (current / 100.0))
+            return
+        problem = self._request_problem(request_id, hundredths)
+        if problem is not None:
+            result, why = problem
+            if result is None:
+                self._in_flight = None
+                _say("absorption time request %d withdrawn: %s"
+                     % (request_id, why))
+            else:
+                self._finish(result, why)
+            return
+        self._send(flight, time.monotonic())
+
+    def _send(self, flight, now):
+        frame = hex_set_absorption_time(flight["hundredths"])
         # Kept before the Set goes out, so a driver that stops before the
         # outcome is known holds the id as handled and never sends it again.
         try:
-            write_record(self.record_file, request_id, WRITE_FAILED)
+            write_record(self.record_file, flight["id"], flight["id"],
+                         WRITE_FAILED)
         except OSError as exc:
-            self._conclude(request_id, WRITE_FAILED,
-                           "nothing was sent, because the record cannot be "
-                           "kept: %s" % exc, keep=False)
+            self._finish(WRITE_FAILED, "nothing was sent, because the record "
+                         "cannot be kept: %s" % _quote(str(exc)), keep=False)
             return
-        self._pending = None
         # Counted from the attempt: a write that raises may still have put
         # bytes on the line.
         self._write_after = now + MIN_WRITE_GAP_SECONDS
+        flight["step"] = "echo"
+        flight["since"] = now
         try:
             self._serial.write(frame)
         except Exception as exc:
-            self._conclude(request_id, WRITE_FAILED,
-                           "the Set could not be sent: %s" % exc)
-            return
-        self._in_flight = {"id": request_id, "hundredths": hundredths,
-                           "sent": now, "stage": "echo"}
+            self._finish(WRITE_FAILED, "the Set could not be sent: %s"
+                         % _quote(str(exc)))
 
-    def _finish(self, result, why):
-        """Settle the write in flight, and read every setting again soon, so
-        what the charger holds afterward is published whatever happened."""
+    def _finish(self, result, why, keep=True):
+        """Settle the write in flight. After a Set, every setting is read
+        again soon, so what the charger holds is published whatever
+        happened."""
         flight, self._in_flight = self._in_flight, None
-        self._to_ask = []
-        self._next_round = 0.0
-        self._conclude(flight["id"], result, why)
+        if flight["step"] in ("echo", "readback"):
+            self._to_ask = []
+            self._next_round = 0.0
+        self._conclude(flight["id"], result, why, keep=keep)
 
-    def _conclude(self, request_id, result, why, keep=True):
+    def _conclude(self, request_id, result, why, keep=True, consume=True):
+        """Record an outcome, then log it. The record comes first, so a log
+        that cannot be written changes nothing about it."""
         self._pending = None
-        self._handled_id = request_id
-        self._result = result
-        sys.stderr.write("absorption time request %d %s: %s\n"
-                         % (request_id, WRITE_WORDS[result], why))
-        if not keep:
-            return
-        try:
-            write_record(self.record_file, request_id, result)
-        except OSError as exc:
-            sys.stderr.write("absorption time record %s cannot be kept: %s\n"
-                             % (self.record_file, exc))
+        if consume:
+            self._handled_id = request_id
+        shown = NO_REQUEST_ID if request_id is None else request_id
+        self._outcome = (shown, result)
+        if keep:
+            try:
+                write_record(self.record_file, self._handled_id, shown, result)
+            except OSError as exc:
+                _say("absorption time record %s cannot be kept: %s"
+                     % (self.record_file, _quote(str(exc))))
+        _say("absorption time request %d %s: %s"
+             % (shown, WRITE_WORDS[result], why))
 
     def _ask_next(self, now):
         """Send one Get, a second apart, until every setting was asked for."""

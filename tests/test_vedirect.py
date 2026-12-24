@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import time
 
 import inspect
 
@@ -626,10 +627,10 @@ def test_only_one_set_can_be_built_and_only_gets_and_it_are_written():
             written.add((owner, argument.func.id))
     assert built == {("hex_get", "GET"), ("hex_ping", "PING"),
                      ("hex_set_absorption_time", "SET")}
-    assert written == {("_ask_next", "hex_get"), ("_heard_set", "hex_get"),
+    assert written == {("_ask_next", "hex_get"), ("_flight_ask", "hex_get"),
                        ("_send", "frame")}
     send = inspect.getsource(vedirect.VedirectDriver._send)
-    assert "frame = hex_set_absorption_time(hundredths)" in send
+    assert 'frame = hex_set_absorption_time(flight["hundredths"])' in send
     assert [name for name in dir(vedirect) if name.startswith("hex_set")] == [
         "hex_set_absorption_time", "hex_set_reply"]
 
@@ -651,18 +652,23 @@ def clock(monkeypatch):
 class Charger:
     """The charger at the far end of the cable.
 
-    It sends a text frame every `step` seconds of the test's clock and, at
-    the next gap between frames, the HEX replies to what was written to it.
-    Its registers answer Gets; a Set of the absorption time is taken while
-    the battery type is user defined, as the real one does.
+    It sends a text frame every `step` seconds of the test's clock and, in a
+    gap between frames, the HEX replies to what was written to it. A reply
+    comes in the next gap, or that many frames later for a delay. Its
+    registers answer Gets. A Set of the absorption time is echoed always and
+    applied only while the battery type is user defined, as the real one
+    does. `fine_from` is the frame from which frames come every half second,
+    for a test that times the replies to a write.
     """
 
     def __init__(self, clock, frames=200, step=5.0, battery=255,
                  absorption=200, answers=True, echo=True, echo_flags=0,
-                 echo_value=None, takes=True, on_frame=None):
+                 echo_value=None, takes=True, on_frame=None, fine_from=None,
+                 get_delay=0, echo_delay=0, readback_delay=0, on_write=None):
         self.clock = clock
         self.left = frames
         self.step = step
+        self.fine_from = fine_from
         self.frame_index = 0
         self.registers = {reg: 0 for _, reg, _, _, _ in vedirect.SETTINGS}
         self.sizes = {reg: size for _, reg, size, _, _ in vedirect.SETTINGS}
@@ -674,6 +680,11 @@ class Charger:
         self.echo_value = echo_value
         self.takes = takes
         self.on_frame = on_frame
+        self.on_write = on_write
+        self.get_delay = get_delay
+        self.echo_delay = echo_delay
+        self.readback_delay = readback_delay
+        self.after_set = False
         self.buffer = bytearray()
         self.replies = []
         self.sent = []
@@ -682,13 +693,17 @@ class Charger:
 
     def read(self, n):
         if not self.buffer:
-            if self.replies:
-                self.buffer += b"".join(self.replies)
-                self.replies = []
+            due = [data for at, data in self.replies if at <= self.frame_index]
+            if due:
+                self.replies = [(at, data) for at, data in self.replies
+                                if at > self.frame_index]
+                self.buffer += b"".join(due)
             elif self.left > 0:
                 self.left -= 1
                 self.frame_index += 1
-                self.clock.now += self.step
+                fine = (self.fine_from is not None
+                        and self.frame_index > self.fine_from)
+                self.clock.now += 0.5 if fine else self.step
                 if self.on_frame is not None:
                     self.on_frame(self.frame_index, self.clock.now)
                 self.buffer += fx.frame(fx.SUNNY)
@@ -703,21 +718,29 @@ class Charger:
     def write(self, data):
         self.sent.append(bytes(data))
         self.log.append((self.clock.now, bytes(data)))
+        if self.on_write is not None:
+            self.on_write(self, bytes(data))
         command, payload = vedirect.hex_parse(data)
         register = int.from_bytes(payload[0:2], "little")
         if command == vedirect.GET and self.answers:
-            self.replies.append(reply(register, self.registers[register],
-                                      self.sizes[register]))
+            delay = self.get_delay
+            if self.after_set and register == vedirect.ABSORPTION_TIME_LIMIT:
+                delay, self.after_set = self.readback_delay, False
+            self.replies.append((self.frame_index + delay, reply(
+                register, self.registers[register], self.sizes[register])))
         elif command == vedirect.SET:
             value = int.from_bytes(payload[3:], "little")
             self.sets.append((self.clock.now, value))
+            self.after_set = True
             if self.takes and self.registers[vedirect.BATTERY_TYPE] == 255:
                 self.registers[register] = value
             if self.echo:
                 echoed = value if self.echo_value is None else self.echo_value
-                self.replies.append(vedirect.hex_frame(
-                    vedirect.SET, payload[0:2] + bytes([self.echo_flags])
-                    + echoed.to_bytes(2, "little")))
+                self.replies.append((self.frame_index + self.echo_delay,
+                                     vedirect.hex_frame(
+                                         vedirect.SET, payload[0:2]
+                                         + bytes([self.echo_flags])
+                                         + echoed.to_bytes(2, "little"))))
 
     def close(self):
         pass
@@ -744,8 +767,18 @@ def record(tmp_path):
     return json.loads((tmp_path / "record.json").read_text())
 
 
+def kept(request_id, result, handled="same"):
+    """The record expected after an outcome."""
+    return {"handled": request_id if handled == "same" else handled,
+            "id": request_id, "result": result}
+
+
 def last_write(readings):
     return {key: readings[-1].get(key) for key in vedirect.WRITE_FIELDS}
+
+
+GET_BATTERY = vedirect.hex_get(vedirect.BATTERY_TYPE)
+GET_ABSORPTION = vedirect.hex_get(vedirect.ABSORPTION_TIME_LIMIT)
 
 
 def test_a_request_is_set_echoed_read_back_and_published(tmp_path, clock):
@@ -756,14 +789,15 @@ def test_a_request_is_set_echoed_read_back_and_published(tmp_path, clock):
     assert [value for _, value in charger.sets] == [800]
     at, _ = charger.sets[0]
     assert at - start >= vedirect.MIN_WRITE_GAP_SECONDS
-    # The readback is the next frame written after the Set.
-    after = charger.sent[charger.sent.index(
-        vedirect.hex_set_absorption_time(800)) + 1]
-    assert after == vedirect.hex_get(vedirect.ABSORPTION_TIME_LIMIT)
+    # The battery type and the absorption time are asked for just before
+    # the Set, and the readback is the next frame written after it.
+    index = charger.sent.index(vedirect.hex_set_absorption_time(800))
+    assert charger.sent[index - 2:index] == [GET_BATTERY, GET_ABSORPTION]
+    assert charger.sent[index + 1] == GET_ABSORPTION
     assert last_write(readings) == {"cfg_write_id": 1.0,
                                     "cfg_write_result": vedirect.WRITE_OK}
     assert readings[-1]["cfg_absorption_time_h"] == 8.0
-    assert record(tmp_path) == {"id": 1, "result": vedirect.WRITE_OK}
+    assert record(tmp_path) == kept(1, vedirect.WRITE_OK)
 
 
 def test_no_set_is_sent_in_the_first_ten_minutes_of_a_stream(tmp_path, clock):
@@ -819,7 +853,7 @@ def test_an_absorption_time_outside_one_to_ten_hours_is_refused(tmp_path,
     assert charger.sets == []
     assert last_write(readings) == {"cfg_write_id": 1.0,
                                     "cfg_write_result": vedirect.WRITE_REFUSED}
-    assert record(tmp_path) == {"id": 1, "result": vedirect.WRITE_REFUSED}
+    assert record(tmp_path) == kept(1, vedirect.WRITE_REFUSED, handled=None)
 
 
 @pytest.mark.parametrize("hours,hundredths", [(1.0, 100), (10.0, 1000),
@@ -851,13 +885,34 @@ def test_a_request_that_names_anything_else_is_refused(tmp_path, clock,
     {"id": True, "absorption_time_hours": 8.0},
     {"id": -1, "absorption_time_hours": 8.0},
     {"id": 2 ** 60, "absorption_time_hours": 8.0}])
-def test_a_request_without_a_usable_id_is_left_alone(tmp_path, clock, body):
+def test_a_request_without_a_usable_id_is_refused_and_uses_up_no_id(
+        tmp_path, clock, body):
+    def then_a_good_one(index, now):
+        if index == 20:
+            ask(tmp_path, 8.0, 1)
+
     (tmp_path / "request.json").write_text(json.dumps(body))
-    charger = Charger(clock)
+    charger = Charger(clock, on_frame=then_a_good_one)
     readings = drain(writing_driver(tmp_path, charger))
-    assert charger.sets == []
-    assert last_write(readings)["cfg_write_id"] is None
-    assert not (tmp_path / "record.json").exists()
+    assert last_write(readings[:10]) == {
+        "cfg_write_id": float(vedirect.NO_REQUEST_ID),
+        "cfg_write_result": vedirect.WRITE_REFUSED}
+    assert [value for _, value in charger.sets] == [800]
+    assert record(tmp_path) == kept(1, vedirect.WRITE_OK)
+
+
+def test_a_refused_request_does_not_use_up_its_id(tmp_path, clock):
+    def corrected(index, now):
+        if index == 20:
+            ask(tmp_path, 8.0, 5)
+
+    ask(tmp_path, 12.0, 5)
+    charger = Charger(clock, on_frame=corrected)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert last_write(readings[:10]) == {
+        "cfg_write_id": 5.0, "cfg_write_result": vedirect.WRITE_REFUSED}
+    assert [value for _, value in charger.sets] == [800]
+    assert record(tmp_path) == kept(5, vedirect.WRITE_OK)
 
 
 def test_a_preset_battery_type_is_skipped(tmp_path, clock):
@@ -881,11 +936,54 @@ def test_a_value_within_two_hundredths_of_the_setting_is_skipped(
         vedirect.WRITE_OK if sent else vedirect.WRITE_SKIPPED)
 
 
-def test_a_request_the_charger_already_holds_is_skipped_without_waiting(
-        tmp_path, clock):
+def test_a_request_the_charger_holds_is_judged_on_a_fresh_reading(tmp_path,
+                                                                  clock):
     ask(tmp_path, 2.0)
-    charger = Charger(clock, frames=40)              # 200 s, inside the gap
+    charger = Charger(clock)
     readings = drain(writing_driver(tmp_path, charger))
+    due = [frame for at, frame in charger.log
+           if at >= 1000.0 + vedirect.MIN_WRITE_GAP_SECONDS]
+    assert due[:2] == [GET_BATTERY, GET_ABSORPTION]
+    assert charger.sets == []
+    assert readings[-1]["cfg_write_result"] == vedirect.WRITE_SKIPPED
+
+
+def test_a_battery_type_that_turns_to_a_preset_is_read_before_the_set(
+        tmp_path, clock):
+    """The settings round read user defined; the charger was then put on a
+    preset. The check just before the Set reads it again and skips."""
+    def preset(index, now):
+        if index == 30:
+            charger.registers[vedirect.BATTERY_TYPE] = 8
+
+    ask(tmp_path, 8.0)
+    charger = Charger(clock, on_frame=preset)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert readings[25]["cfg_battery_type"] == 255.0
+    assert charger.sets == []
+    assert readings[-1]["cfg_write_result"] == vedirect.WRITE_SKIPPED
+
+
+def test_a_charger_that_stops_answering_is_not_written(tmp_path, clock):
+    """The settings round was answered, and the charger then went quiet. A
+    request is not judged on what the round read."""
+    def quiet(index, now):
+        if index == 30:
+            charger.answers = False
+
+    ask(tmp_path, 8.0)
+    charger = Charger(clock, on_frame=quiet)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert readings[25]["cfg_absorption_time_h"] == 2.0
+    assert charger.sets == []
+    assert readings[-1]["cfg_write_result"] == vedirect.WRITE_SKIPPED
+
+
+def test_a_check_answered_after_the_limit_is_skipped(tmp_path, clock):
+    ask(tmp_path, 8.0)
+    charger = Charger(clock, frames=300, fine_from=110, get_delay=6)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert charger.sets == []
     assert readings[-1]["cfg_write_result"] == vedirect.WRITE_SKIPPED
 
 
@@ -909,7 +1007,7 @@ def test_a_write_that_is_not_confirmed_is_failed_and_never_sent_again(
     assert len(charger.sets) == 1
     assert last_write(readings) == {"cfg_write_id": 1.0,
                                     "cfg_write_result": vedirect.WRITE_FAILED}
-    assert record(tmp_path) == {"id": 1, "result": vedirect.WRITE_FAILED}
+    assert record(tmp_path) == kept(1, vedirect.WRITE_FAILED)
 
 
 def test_a_readback_that_differs_publishes_what_the_charger_holds(tmp_path,
@@ -946,7 +1044,8 @@ def test_every_setting_is_read_again_after_a_write(tmp_path, clock):
     charger = Charger(clock, frames=200, echo=False)
     drain(writing_driver(tmp_path, charger))
     at = charger.sent.index(vedirect.hex_set_absorption_time(800))
-    asked = [vedirect.hex_parse(frame)[1][0:2] for frame in charger.sent[at + 1:]]
+    asked = [vedirect.hex_parse(frame)[1][0:2]
+             for frame in charger.sent[at + 1:]]
     registers = {int.from_bytes(reg, "little") for reg in asked}
     assert registers == {reg for _, reg, _, _, _ in vedirect.SETTINGS}
 
@@ -984,7 +1083,7 @@ def test_the_record_is_kept_before_the_set_goes_out(tmp_path, clock):
 
     ask(tmp_path, 8.0)
     drain(writing_driver(tmp_path, Watching(clock)))
-    assert seen == [{"id": 1, "result": vedirect.WRITE_FAILED}]
+    assert seen == [kept(1, vedirect.WRITE_FAILED)]
 
 
 def test_no_set_is_sent_when_the_record_cannot_be_kept(tmp_path, clock):
@@ -997,13 +1096,17 @@ def test_no_set_is_sent_when_the_record_cannot_be_kept(tmp_path, clock):
     assert readings[-1]["cfg_write_result"] == vedirect.WRITE_FAILED
 
 
-def test_a_damaged_record_takes_the_waiting_request_as_handled(tmp_path,
-                                                               clock):
+@pytest.mark.parametrize("damaged", [
+    "{", "[]", '{"handled": 1, "id": 1, "result": []}',
+    '{"handled": 1, "id": 1, "result": {}}',
+    '{"handled": 1, "id": 1, "result": "1"}'])
+def test_a_damaged_record_takes_the_waiting_request_as_handled(
+        tmp_path, clock, damaged):
     def later(index, now):
         if index == 150:
             ask(tmp_path, 6.0, 4)
 
-    (tmp_path / "record.json").write_text("{")
+    (tmp_path / "record.json").write_text(damaged)
     ask(tmp_path, 8.0, 3)
     charger = Charger(clock, frames=300, on_frame=later)
     readings = drain(writing_driver(tmp_path, charger))
@@ -1013,14 +1116,19 @@ def test_a_damaged_record_takes_the_waiting_request_as_handled(tmp_path,
 
 
 @pytest.mark.parametrize("held", [5, 6])
-def test_an_id_not_above_the_one_handled_is_ignored(tmp_path, clock, held):
-    vedirect.write_record(str(tmp_path / "record.json"), held,
+def test_an_id_not_above_the_one_handled_is_ignored_and_said_once(
+        tmp_path, clock, capsys, held):
+    vedirect.write_record(str(tmp_path / "record.json"), held, held,
                           vedirect.WRITE_OK)
     ask(tmp_path, 8.0, 5)
     charger = Charger(clock)
     readings = drain(writing_driver(tmp_path, charger))
     assert charger.sets == []
     assert readings[-1]["cfg_write_id"] == float(held)
+    said = [line for line in capsys.readouterr().err.splitlines()
+            if "only a higher id is taken" in line]
+    assert len(said) == 1
+    assert "'absorption_time_hours': 8.0" in said[0]
 
 
 @pytest.mark.parametrize("text", ["", "{", "[1, 2]", "null", "8",
@@ -1082,14 +1190,188 @@ def test_the_request_file_is_read_about_once_a_second(tmp_path, clock,
     assert 20 <= len(looks) <= 30
 
 
-def test_a_write_channel_needs_its_record_file_and_the_settings():
+def test_a_write_channel_needs_its_record_file():
     with pytest.raises(DriverError, match="together"):
         vedirect.VedirectDriver("mppt", {"port": "/dev/fake",
                                          "request_file": "/x/request.json"}, {})
-    with pytest.raises(DriverError, match="settings_every"):
-        vedirect.VedirectDriver("mppt", {
-            "port": "/dev/fake", "request_file": "/x/request.json",
-            "record_file": "/x/record.json", "settings_every": 0}, {})
+    with pytest.raises(DriverError, match="together"):
+        vedirect.VedirectDriver("mppt", {"port": "/dev/fake",
+                                         "record_file": "/x/record.json"}, {})
+
+
+@pytest.mark.parametrize("age,sent", [(600, True), (3700, False),
+                                      (7 * 86400, False), (-3600, False)])
+def test_a_request_file_too_old_when_its_set_would_go_out_is_skipped(
+        tmp_path, clock, age, sent):
+    """A request lives no longer than the intent that wrote it. A file
+    stamped in the future has no age that can be told."""
+    ask(tmp_path, 8.0)
+    stamp = time.time() - age
+    os.utime(tmp_path / "request.json", (stamp, stamp))
+    charger = Charger(clock)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert bool(charger.sets) is sent
+    assert readings[-1]["cfg_write_result"] == (
+        vedirect.WRITE_OK if sent else vedirect.WRITE_SKIPPED)
+
+
+def test_a_request_replaced_during_its_check_is_not_sent(tmp_path, clock):
+    """The file is read again just before the Set, so a request the
+    controller has replaced is never carried out."""
+    def replace_on_check(charger, data):
+        due = clock.now >= 1000.0 + vedirect.MIN_WRITE_GAP_SECONDS
+        if due and data == GET_ABSORPTION and not replaced:
+            replaced.append(True)
+            ask(tmp_path, 6.0, 2)
+
+    replaced = []
+    ask(tmp_path, 8.0, 1)
+    charger = Charger(clock, on_write=replace_on_check)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert replaced
+    assert [value for _, value in charger.sets] == [600]
+    assert last_write(readings) == {"cfg_write_id": 2.0,
+                                    "cfg_write_result": vedirect.WRITE_OK}
+
+
+def test_removing_the_record_has_the_waiting_request_judged_again(tmp_path,
+                                                                  clock):
+    ask(tmp_path, 8.0)
+    drain(writing_driver(tmp_path, Charger(clock)))
+    os.remove(tmp_path / "record.json")
+    again = Charger(clock, absorption=800)
+    readings = drain(writing_driver(tmp_path, again))
+    assert again.sets == []
+    assert readings[-1]["cfg_write_result"] == vedirect.WRITE_SKIPPED
+    assert record(tmp_path) == kept(1, vedirect.WRITE_SKIPPED)
+
+
+def test_a_pipe_at_the_request_path_does_not_hang_the_stream(tmp_path,
+                                                             clock):
+    """Run on a thread with a deadline, so a stream that blocks on the pipe
+    fails here and does not hold the suite."""
+    import threading
+    os.mkfifo(tmp_path / "request.json")
+    charger = Charger(clock)
+    readings = []
+    worker = threading.Thread(target=lambda: readings.extend(
+        drain(writing_driver(tmp_path, charger))), daemon=True)
+    worker.start()
+    worker.join(20)
+    assert not worker.is_alive(), "the stream blocked on the pipe"
+    assert len(readings) == 200
+    assert charger.sets == []
+
+
+@pytest.mark.parametrize("late,result", [
+    ({"echo_delay": 2}, vedirect.WRITE_OK),
+    ({"readback_delay": 2}, vedirect.WRITE_OK),
+    ({"echo_delay": 6}, vedirect.WRITE_FAILED),
+    ({"readback_delay": 6}, vedirect.WRITE_FAILED)])
+def test_a_reply_counts_only_within_the_limit(tmp_path, clock, late, result):
+    """Frames come every half second around the write: two frames late is
+    one second, inside the limit, and six is three, past it. A reply past
+    the limit settles nothing and starts nothing."""
+    ask(tmp_path, 8.0)
+    charger = Charger(clock, frames=400, fine_from=110, **late)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert len(charger.sets) == 1
+    assert last_write(readings) == {"cfg_write_id": 1.0,
+                                    "cfg_write_result": result}
+    assert record(tmp_path) == kept(1, result)
+    if "echo_delay" in late and result == vedirect.WRITE_FAILED:
+        # The late echo asks for no readback: what follows the Set is the
+        # fresh round after the write, in its own order.
+        index = charger.sent.index(vedirect.hex_set_absorption_time(800))
+        assert charger.sent[index + 1] == vedirect.hex_get(
+            vedirect.SETTINGS[0][1])
+        assert charger.sent[index + 1:].count(GET_ABSORPTION) == 1
+
+
+@pytest.mark.parametrize("call", ["read", "check", "raw"])
+def test_the_poll_paths_write_nothing_with_a_request_file(tmp_path, call):
+    ask(tmp_path, 8.0)
+    driver = vedirect.VedirectDriver("mppt", {
+        "port": "/dev/fake", "frame_timeout": UNBOUNDED,
+        "request_file": str(tmp_path / "request.json"),
+        "record_file": str(tmp_path / "record.json")}, {})
+    driver._serial = ReplayPort(fx.frame(fx.SUNNY) * 3)
+    getattr(driver, call)()
+    assert driver._serial.sent == []
+    assert not (tmp_path / "record.json").exists()
+
+
+@pytest.mark.parametrize("body", [
+    {"handled": 1, "id": 1, "result": []},
+    {"handled": 1, "id": 1, "result": {}},
+    {"handled": 1, "id": 1, "result": "1"},
+    {"handled": 1, "id": 1, "result": True},
+    {"handled": 1, "id": 1, "result": float("nan")},
+    {"handled": 1, "id": 1, "result": 10 ** 400},
+    {"handled": 1, "id": 1, "result": 0.5},
+    {"handled": 1, "id": 1},
+    {"handled": "1", "id": 1, "result": 1.0},
+    {"handled": True, "id": 1, "result": 1.0},
+    {"handled": 1, "id": [1], "result": 1.0},
+    {"handled": 1, "id": True, "result": 1.0},
+    {"handled": 1, "id": -2, "result": 1.0},
+    {"handled": 1, "id": -1.0, "result": 1.0},
+    [1, 1.0], "x"])
+def test_a_record_of_the_wrong_shape_is_damaged(tmp_path, body):
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps(body))
+    with pytest.raises(vedirect.RecordDamaged):
+        vedirect.read_record(str(path))
+
+
+@pytest.mark.parametrize("body,expected", [
+    ({"handled": 4, "id": 4, "result": 1.0}, (4, (4, 1.0))),
+    ({"handled": 4, "id": 5, "result": -1}, (4, (5, -1.0))),
+    ({"handled": None, "id": -1, "result": -1.0}, (None, (-1, -1.0)))])
+def test_a_record_reads_back_what_was_kept(tmp_path, body, expected):
+    path = tmp_path / "record.json"
+    vedirect.write_record(str(path), body["handled"], body["id"],
+                          body["result"])
+    assert vedirect.read_record(str(path)) == expected
+
+
+class BrokenLog:
+    def write(self, text):
+        raise OSError("the log cannot be written")
+
+    def flush(self):
+        raise OSError("the log cannot be written")
+
+
+def test_a_log_that_cannot_be_written_changes_no_outcome(tmp_path, clock,
+                                                         monkeypatch):
+    monkeypatch.setattr(vedirect.sys, "stderr", BrokenLog())
+    ask(tmp_path, 8.0)
+    charger = Charger(clock)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert len(readings) == 200
+    assert record(tmp_path) == kept(1, vedirect.WRITE_OK)
+
+
+def test_a_refusal_is_recorded_when_the_log_cannot_be_written(tmp_path, clock,
+                                                              monkeypatch):
+    monkeypatch.setattr(vedirect.sys, "stderr", BrokenLog())
+    ask(tmp_path, 12.0)
+    readings = drain(writing_driver(tmp_path, Charger(clock)))
+    assert len(readings) == 200
+    assert record(tmp_path) == kept(1, vedirect.WRITE_REFUSED, handled=None)
+
+
+def test_what_a_request_names_is_quoted_in_the_log(tmp_path, clock, capsys):
+    """A key with a line break in it cannot forge a line of its own."""
+    ask(tmp_path, 8.0, **{"x\nabsorption time request 9 written": 1})
+    drain(writing_driver(tmp_path, Charger(clock, frames=20)))
+    lines = capsys.readouterr().err.splitlines()
+    assert lines and all(line.startswith("absorption time ")
+                         for line in lines)
+    assert "'x\\nabsorption time request 9 written'" in lines[0]
+    assert not any("request 9 written" in line and "refused" not in line
+                   for line in lines)
 
 
 def test_only_gets_and_the_absorption_set_are_ever_written(tmp_path, clock):
