@@ -152,7 +152,10 @@ Always on or a minimum of Off changes nothing, and the page refuses them.
 The page shows what the choice comes to before you apply it. It also offers
 "until the bank reads full" as a length, which ends the override when the
 shunt reset check has seen the bank full. This is the way to hold the cameras
-back so the bank reaches 100 percent for a shunt reset.
+back so the bank reaches 100 percent for a shunt reset. If the bank does not
+read full first, the override ends at the longest its kind may last: 7 days
+for one that only reduces load, 12 hours for one that can add load (see "Low
+battery: overrides that add load stop").
 
 On the command line, give the same words, or the start of them when the start
 names one level only, such as "day only":

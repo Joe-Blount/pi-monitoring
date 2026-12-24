@@ -35,6 +35,12 @@ BOUNDS = ("exactly", "at_least", "at_most")
 #: the one a browser's date and time field sends.
 LOCAL_TIME_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M")
 
+#: The longest an override that can add load may last, and the longest one
+#: that only reduces load may last, in seconds, where the node file sets no
+#: guard. The same as the guard's own defaults.
+LONGEST_ADDING = 12 * 3600
+LONGEST_SHED = 7 * 86400
+
 
 class OverrideError(ValueError):
     """A change to the switches that is refused, with the reason."""

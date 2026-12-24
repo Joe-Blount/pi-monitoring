@@ -504,20 +504,41 @@ GUARDED = ("  guard:\n    sources:\n      pack_soc: "
            "    max_duration: 2h\n")
 
 
-@pytest.fixture
-def guarded(tmp_path, monkeypatch):
-    from tests.test_control_cli import controlled_node
+def serve_node(tmp_path, monkeypatch, extra_control):
+    """A page served for a node with `extra_control` in its control block.
+    Yields the server and its paths, and stops the server."""
     monkeypatch.setenv("MONITORING_LOCATION", str(location_file(tmp_path)))
-    paths = page.Paths(str(controlled_node(tmp_path, extra_control=GUARDED)),
-                       switches=str(tmp_path / "switches.json"),
-                       published=str(tmp_path / "control.json"),
-                       readings=str(tmp_path / "readings"), boot=BOOT)
+    paths = page.Paths(
+        str(controlled_node(tmp_path, extra_control=extra_control)),
+        switches=str(tmp_path / "switches.json"),
+        published=str(tmp_path / "control.json"),
+        readings=str(tmp_path / "readings"), boot=BOOT)
     server = page.Server(("127.0.0.1", 0), page.handler_for(paths))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield server, paths
     server.shutdown()
     server.server_close()
+
+
+@pytest.fixture
+def guarded(tmp_path, monkeypatch):
+    yield from serve_node(tmp_path, monkeypatch, GUARDED)
+
+
+#: The page offers "until the bank reads full" on a node with a resync
+#: block, and reads nothing else from it.
+RESYNC = "  resync: {}\n"
+
+
+@pytest.fixture
+def full_guarded(tmp_path, monkeypatch):
+    yield from serve_node(tmp_path, monkeypatch, GUARDED + RESYNC)
+
+
+@pytest.fixture
+def full_unguarded(tmp_path, monkeypatch):
+    yield from serve_node(tmp_path, monkeypatch, RESYNC)
 
 
 def publish_guard(paths, zone, **fields):
@@ -634,6 +655,39 @@ def test_an_override_that_only_reduces_load_is_cut_to_a_week_and_says_so(
         r"An override that only reduces load can last at most 7 days\. "
         r"You asked for (29 days \d+ hours?|30 days( \d+ hours?)?), so it "
         r"was shortened to 7 days\.", text)
+
+
+def test_a_limit_until_the_bank_reads_full_lasts_as_long_as_a_limit_may(
+        full_guarded):
+    server, paths = full_guarded
+    publish_guard(paths, 0)
+    before = time.time()
+    assert band(server, mode="at_most", **{"for": "full"})[0] == 303
+    entry = switches(paths)["loads"]["cameras"]
+    assert entry["until_full"] is True
+    assert (before + 7 * 86400 - 10 < entry["expires_epoch"]
+            < time.time() + 7 * 86400 + 10)
+
+
+def test_a_minimum_until_the_bank_reads_full_lasts_as_long_as_one_that_adds_load(
+        full_guarded):
+    server, paths = full_guarded
+    publish_guard(paths, 0)
+    before = time.time()
+    assert band(server, mode="at_least", **{"for": "full"})[0] == 303
+    entry = switches(paths)["loads"]["cameras"]
+    assert entry["until_full"] is True
+    assert before + 7190 < entry["expires_epoch"] < time.time() + 7210
+
+
+def test_a_limit_until_the_bank_reads_full_lasts_a_week_with_no_guard(
+        full_unguarded):
+    server, paths = full_unguarded
+    before = time.time()
+    assert band(server, mode="at_most", **{"for": "full"})[0] == 303
+    entry = switches(paths)["loads"]["cameras"]
+    assert (before + 7 * 86400 - 10 < entry["expires_epoch"]
+            < time.time() + 7 * 86400 + 10)
 
 
 def test_the_page_tells_what_the_guard_allows(guarded):
