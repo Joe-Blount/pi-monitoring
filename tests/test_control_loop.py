@@ -318,6 +318,16 @@ def test_a_latch_for_a_step_the_ladder_no_longer_has_is_not_restored(
     assert machine.state["cameras"]["latched"] == {"0": True}
 
 
+def test_a_latch_key_that_is_not_a_plain_step_number_is_not_restored(
+        tmp_path):
+    latches = tmp_path / "latches.json"
+    latches.write_text(json.dumps({"cameras": {
+        "latched": {"00": True, "\u00b2": True, "0": True},
+        "floor_latched": False, "floor_latched_by": None}}))
+    machine, _, _, _ = build(tmp_path, latch_path=str(latches))
+    assert machine.state["cameras"]["latched"] == {"0": True}
+
+
 def test_a_floor_latch_with_no_owner_is_not_restored(tmp_path):
     latches = tmp_path / "latches.json"
     latches.write_text(json.dumps({"cameras": {

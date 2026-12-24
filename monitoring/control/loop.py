@@ -424,8 +424,8 @@ class Loop:
                 # was taken out of the node file could never be cleared.
                 held["latched"] = {
                     str(key): True for key, value in tiers.items()
-                    if value is True and str(key).isdigit()
-                    and int(key) < steps}
+                    if value is True and str(key).isdecimal()
+                    and int(key) < steps and str(int(key)) == str(key)}
             owner = record.get("floor_latched_by")
             if record.get("floor_latched") is True and isinstance(owner, str):
                 held["floor_latched"] = True

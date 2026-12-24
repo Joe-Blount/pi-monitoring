@@ -3266,6 +3266,22 @@ def test_a_gap_in_the_charge_readings_does_not_cycle_a_load_with_shedding_off():
         assert decision.connected, "the gap shed a load that shedding was off for"
 
 
+def test_a_gap_does_not_undo_a_guard_that_was_reading_shedding_as_on():
+    off = {"shedding_enabled": False, "loads": {}}
+    _, state = settle(18.0, spec=TIMED, now=at(23), switches=off)
+    # A fresh low reading: the guard reads the stored off as on, and sheds.
+    shed, state = run(18.0, now=at(23), state=state, spec=TIMED,
+                      switches=off, mono=1000.0, blocked=True)
+    assert not shed.connected
+    assert decide.SHEDDING_SWITCH in state["cameras"]["override_ignored"]
+    for step in range(1, 6):
+        decision, state = run(None, cell=None, now=at(23), state=state,
+                              spec=TIMED, switches=off,
+                              mono=1000.0 + step * 60.0, blocked=True,
+                              charge_known=False)
+        assert not decision.connected, "a gap started a load the guard shed"
+
+
 def test_a_fresh_low_charge_still_drops_a_force_on_past_the_minimum_run():
     forced, state = forced_on_at_night()
     decision, state = run(12.0, now=at(23), state=state, spec=TIMED,

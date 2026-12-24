@@ -13,8 +13,9 @@ and says what overrides are allowed:
   fresh. No override that adds load is allowed.
 
 The shedding switch counts as an override that adds load when it is off. While
-the guard blocks, the decision reads shedding as on, and the loop writes it
-back on once a fresh reading is at or under the limit.
+the guard blocks on a charge reading, the decision reads shedding as on, and
+the loop writes it back on once a fresh reading is at or under the limit.
+While no charge reading is fresh, the switch is left as it was in effect.
 
 An override is removed from the switches file only on a fresh reading at or
 under the limit. While the charge is unknown, or the limit is held between

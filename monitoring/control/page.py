@@ -424,8 +424,9 @@ def render(view, message=None, notice=None):
     shedding = view.switches["shedding_enabled"]
     if not shedding and view.guard_state() != guard_zone.OPEN:
         parts.append("<p class=error>The switch says shedding is off, but the "
-                     "controller reads it as on while the battery is low or "
-                     "its charge is unknown.</p>")
+                     "controller reads it as on while the battery is low. "
+                     "While no charge reading is fresh, it keeps the switch "
+                     "as it was.</p>")
     parts.append(
         "<form method=post action=/shedding><p>Shedding is <b>%s</b>. "
         "<button name=state value=%s>Turn shedding %s</button></p></form>"

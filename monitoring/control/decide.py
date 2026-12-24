@@ -951,8 +951,10 @@ def _followed_switches(switches, follows, states, blocked, charge_known):
         return switches
     for name in follows:
         held = states.get(name) or {}
-        if not charge_known and held.get("commanded") is True:
-            # Kept as it was through a gap in the charge readings.
+        if (not charge_known and held.get("commanded") is True
+                and not held.get("override_ignored")):
+            # Kept as it was through a gap in the charge readings, when its
+            # override was in effect before the gap.
             continue
         switches, _ = _strip_expanding(switches, [name],
                                        _depth(held.get("latched") or {}))
@@ -1361,7 +1363,13 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
     # A gap in the readings leaves the shedding switch as it was, for the
     # same reason a running load keeps its override: no reading is not a low
     # battery.
-    shedding_blocked = (blocked and charge_known
+    # Only a switch that was in effect is left alone. If the guard was
+    # already reading it as on, a gap does not turn it back off.
+    was_read_as_on = any(
+        SHEDDING_SWITCH in ((state.get(name) or {}).get("override_ignored")
+                            or ())
+        for name in specs)
+    shedding_blocked = (blocked and (charge_known or was_read_as_on)
                         and not all_switches.get("shedding_enabled", True))
     if shedding_blocked:
         # Switching shedding off adds load, so it reads as on while blocked.

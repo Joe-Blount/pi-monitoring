@@ -421,10 +421,11 @@ echo "==> service environment"
 # The leading dash makes a missing file no error. A machine whose token is
 # in /etc/default/telegraf, or written into its output file, starts as it
 # did: that file is named again after this one, and the later file wins for a
-# name both define. A token set another way, with Environment= or an
-# EnvironmentFile= in another drop-in, loses to an influx.env that defines
-# the same name, because systemd ranks an environment file above a setting.
-# Remove or correct a stale influx.env on such a machine.
+# name both define. A token set with Environment= loses to an influx.env
+# that defines the same name, because systemd ranks an environment file above
+# a setting. A token in an EnvironmentFile= of another drop-in wins or loses
+# by the order of the drop-in names. Remove or correct a stale influx.env on
+# such a machine.
 install -d -m 0755 /etc/systemd/system/telegraf.service.d
 cat > /etc/systemd/system/telegraf.service.d/pi-monitoring.conf <<'UNIT'
 # Written by pi-monitoring's install script.
@@ -723,6 +724,10 @@ WANTS
         # check below that exists to report it as non-fatal, so the one
         # outcome this whole block is written to handle could never be
         # reached.
+        # A unit waiting to restart after a crash keeps its restart count
+        # through an explicit restart. Clearing it first lets the check below
+        # tell a controller that runs from one that is still crashing.
+        systemctl reset-failed monitoring-control >/dev/null 2>&1 || true
         systemctl restart monitoring-control || true
         # Running means active at the last of ten checks a second apart, and
         # the same run as at the first check that found it active: the same

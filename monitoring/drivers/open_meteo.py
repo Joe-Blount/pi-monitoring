@@ -23,9 +23,9 @@ same zone. That is right while the answer follows the zone's rules through a
 change of clocks. If the service applies one offset to the whole answer
 instead, the stamps after a change read an hour out until the next fetch
 after it. No fixture covers a change, so which of the two the service does is
-not established here. The last day of the answer may hold fewer than 24
-hours and is summed as it stands; a day inside the answer that holds fewer
-than 24 is left out of the daily totals.
+not established here. The last day of the answer is accepted with 23 or 24
+hours. Any other day that does not hold 24 fails the whole read, and no field
+is published for that fetch.
 
 The position
 ------------

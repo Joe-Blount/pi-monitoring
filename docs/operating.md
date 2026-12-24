@@ -134,7 +134,8 @@ than none.
 While the machine does not trust its clock (`clock_synced` is `0.0`), the page
 and `control override` refuse every override except a force off, because an
 end time read from a wrong clock can be hours or years out. A force off and
-the shedding switch still work, since neither carries an end time.
+the shedding switch still work. A force off is taken whatever its end time
+says, and the shedding switch has none.
 Until the clock is trusted, the controller holds a force off whatever its end
 time says.
 
