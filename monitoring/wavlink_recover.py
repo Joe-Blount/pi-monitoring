@@ -90,7 +90,18 @@ def warn_if_exposed(path, mode, warn):
              "sudo chmod 600 %s" % (path, mode & 0o777, path))
 
 
+def _quiet(warn):
+    """A warning that cannot be written must not stop the repair."""
+    def safe(message):
+        try:
+            warn(message)
+        except Exception:
+            pass
+    return safe
+
+
 def load_config(path=CONFIG_PATH, warn=_warn_to_journal):
+    warn = _quiet(warn)
     try:
         with open(path) as f:
             warn_if_exposed(path, os.fstat(f.fileno()).st_mode, warn)

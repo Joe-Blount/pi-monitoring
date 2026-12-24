@@ -219,7 +219,8 @@ def unanswered_commands(wanted, sent, replies):
     that asks for its identifier and has not had one yet. So a reply that
     comes after the settle gap goes to the command it answers, never to the
     one that happened to be waiting, and a message two commands both return,
-    such as the status message, goes to each of them in turn.
+    such as the status message, goes to each of them in turn. A message that
+    two commands return does not on its own show either was answered.
     """
     got = [set() for _ in wanted]
     for index, identifier in enumerate(replies):
@@ -228,7 +229,20 @@ def unanswered_commands(wanted, sent, replies):
                     and identifier not in got[number]):
                 got[number].add(identifier)
                 break
-    return [code for (code, _), have in zip(wanted, got) if not have]
+    # A message two commands return proves neither of them was heard, since
+    # either could have been the one that was silent. A command is answered
+    # when every message that only it returns has come, or, with none of its
+    # own, when any of its messages has.
+    unanswered = []
+    for number, (code, ids) in enumerate(wanted):
+        others = set()
+        for other, (_, other_ids) in enumerate(wanted):
+            if other != number:
+                others.update(other_ids)
+        own = set(ids) - others
+        if (own and not own <= got[number]) or not got[number]:
+            unanswered.append(code)
+    return unanswered
 
 
 def collect(messages, frame):

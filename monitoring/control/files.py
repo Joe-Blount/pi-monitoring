@@ -16,8 +16,7 @@ JSON. Separate files written by temp-and-rename are atomic within a directory,
 so a reader sees either the old reading or the new one and never half of each.
 
 **Loop state**, in ``/run``. The latch set, the floor, the transition stamps.
-Losing it on reboot costs the stamps and counts only, because the loop takes
-no action before a reading arrives. The floor and tier latches themselves are
+Losing it on reboot costs the stamps and counts only. The floor and tier latches themselves are
 also kept on the card, written only when one changes, and come back with the
 loop.
 

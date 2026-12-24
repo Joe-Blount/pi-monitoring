@@ -7,11 +7,14 @@ testable without waiting for real time to pass or owning a relay.
 
 What it will not do
 -------------------
-**It does not drive a relay before a reading justifies it.** Starting up, the
-loop touches nothing. Every load's de-energized state is its fail-safe, which
-is the state the machine already sits in while the controller is not running,
-so acting ahead of information buys nothing and costs a recorder cycle on
-every restart. The first pass with a reading in hand acts, once.
+**It does not drive a relay to a state that only a reading can justify.**
+Starting up, the loop touches nothing until it has something to act on. Every
+load's de-energized state is its fail-safe, which is the state the machine
+already sits in while the controller is not running, so acting ahead of
+information buys nothing and costs a recorder cycle on every restart. A shed
+that rests on no reading is carried out at once: an operator's force off, the
+recorder's follow rule, and a latch kept from before the restart. The first
+pass with a reading in hand acts on everything else, once.
 
 **It does not advance the clock's high-water mark from an untrusted clock.**
 One fast wrong reading recorded there would be a bound no real clock could
@@ -415,14 +418,18 @@ class Loop:
             if "latched" in held or "floor_latched" in held:
                 continue
             tiers = record.get("latched")
+            steps = len(load["shed_ladder"]["tiers"])
             if isinstance(tiers, dict):
-                held["latched"] = {str(key): True for key, value
-                                   in tiers.items() if value is True}
-            if record.get("floor_latched") is True:
+                # Only the steps the ladder has: a latch for a step that
+                # was taken out of the node file could never be cleared.
+                held["latched"] = {
+                    str(key): True for key, value in tiers.items()
+                    if value is True and str(key).isdigit()
+                    and int(key) < steps}
+            owner = record.get("floor_latched_by")
+            if record.get("floor_latched") is True and isinstance(owner, str):
                 held["floor_latched"] = True
-                owner = record.get("floor_latched_by")
-                held["floor_latched_by"] = (owner if isinstance(owner, str)
-                                            else None)
+                held["floor_latched_by"] = owner
         return saved
 
     def _save_latches(self):
@@ -732,12 +739,12 @@ class Loop:
     def _apply(self, decisions, driven):
         """Drive each pin, and record the level that actually went out.
 
-        Nothing is driven for a load until some reading has informed a
-        decision about it. Until then the pin is left alone, which leaves the
-        load in its de-energized fail-safe, which is the state the machine
-        was already in while the controller was not running. Acting ahead of
-        information buys nothing and costs a recorder power cycle on every
-        start.
+        A load that would be connected is not driven until some reading has
+        informed a decision about it. Until then the pin is left alone, which
+        leaves the load in its de-energized fail-safe, which is the state the
+        machine was already in while the controller was not running. Acting
+        ahead of information buys nothing and costs a recorder power cycle
+        on every start. A shed that rests on no reading is driven at once.
 
         After the first time a load has been driven, every pass drives it,
         including a pass that is only holding. That is deliberate: within one
@@ -786,13 +793,15 @@ class Loop:
 
     @staticmethod
     def _needs_no_reading(decision):
-        """A shed that the operator or the recorder's follow rule asked for
-        rests on no battery reading, so it is carried out without one.
+        """A shed that rests on no battery reading is carried out without
+        one: an operator's force off, the recorder's follow rule, and a latch
+        kept from before a restart that no reading has yet released.
         Waiting would leave the load running on a normally closed branch
         while the page says it is off."""
         return (not decision.connected
                 and decision.reason_code in (decide.OVERRIDE,
-                                             decide.AUTO_OFF))
+                                             decide.AUTO_OFF, decide.FLOOR,
+                                             decide.HOLDING_STALE))
 
     def _save_pins(self, prior, driven):
         """Record the pins a failed pass did drive, and nothing else of it.

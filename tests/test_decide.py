@@ -3240,6 +3240,32 @@ def test_a_gap_in_the_charge_readings_does_not_start_a_forced_load_that_is_off()
     assert not decision.connected
 
 
+def test_a_gap_does_not_start_an_override_the_guard_was_already_dropping():
+    forced = {"shedding_enabled": True,
+              "loads": {"cameras": {"force": "on", "expires_epoch": LATER}}}
+    _, state = settle(80.0, spec=TIMED, now=at(12))
+    # Running by its own schedule, with the force on dropped by a low charge.
+    dropped, state = run(12.0, now=at(12), state=state, spec=TIMED,
+                         switches=forced, mono=1000.0, blocked=True)
+    assert state["cameras"].get("override_ignored")
+    decision, _ = run(None, cell=None, now=at(12), state=state, spec=TIMED,
+                      switches=forced, mono=1060.0, blocked=True,
+                      charge_known=False)
+    assert decision.reason_code != decide.OVERRIDE, (
+        "a gap in the readings applied an override that was never in effect")
+
+
+def test_a_gap_in_the_charge_readings_does_not_cycle_a_load_with_shedding_off():
+    off = {"shedding_enabled": False, "loads": {}}
+    decision, state = settle(40.0, spec=TIMED, now=at(23), switches=off)
+    assert decision.connected
+    for step in range(1, 5):
+        decision, state = run(None, cell=None, now=at(23), state=state,
+                              spec=TIMED, switches=off, mono=step * 60.0,
+                              blocked=True, charge_known=False)
+        assert decision.connected, "the gap shed a load that shedding was off for"
+
+
 def test_a_fresh_low_charge_still_drops_a_force_on_past_the_minimum_run():
     forced, state = forced_on_at_night()
     decision, state = run(12.0, now=at(23), state=state, spec=TIMED,

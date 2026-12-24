@@ -265,6 +265,67 @@ def test_a_tier_latch_survives_a_reboot_until_the_charge_clears_its_margin(
     assert pin.levels[-1] is False
 
 
+def test_a_restored_floor_latch_is_driven_before_any_reading(tmp_path):
+    latches = str(tmp_path / "latches.json")
+    machine, pin, _, _ = build(tmp_path, readings=reading(cell=3.10),
+                               latch_path=latches)
+    machine.once()
+
+    machine, pin, published, _ = build(tmp_path, readings={},
+                                       boot="another-boot",
+                                       latch_path=latches)
+    machine.once()
+    assert pin.levels == [True], "a restored latch left the load running"
+    assert published["loads"]["cameras"]["powered"] == 0.0
+
+
+def test_a_restored_floor_latch_holds_while_its_source_is_silent(tmp_path):
+    latches = str(tmp_path / "latches.json")
+    machine, _, _, _ = build(tmp_path, readings=reading(cell=3.10),
+                             latch_path=latches)
+    machine.once()
+
+    silent = {"bms": {"fields": {"state_of_charge_pct": 80.0},
+                      "age_seconds": 1.0}}
+    machine, pin, _, state = build(tmp_path, readings=silent,
+                                   boot="another-boot", latch_path=latches)
+    for step in range(3):
+        state["mono"] = step * 100.0
+        machine.once()
+    assert pin.levels == [True, True, True]
+
+
+def test_a_restored_tier_latch_is_driven_before_any_reading(tmp_path):
+    latches = str(tmp_path / "latches.json")
+    at_night = datetime.datetime(2026, 6, 21, 23, tzinfo=ZONE)
+    machine, _, _, _ = build(tmp_path, readings=reading(soc=40.0),
+                             at=at_night, latch_path=latches)
+    machine.once()
+
+    machine, pin, _, _ = build(tmp_path, readings={}, at=at_night,
+                               boot="another-boot", latch_path=latches)
+    machine.once()
+    assert pin.levels == [True]
+
+
+def test_a_latch_for_a_step_the_ladder_no_longer_has_is_not_restored(
+        tmp_path):
+    latches = tmp_path / "latches.json"
+    latches.write_text(json.dumps({"cameras": {
+        "latched": {"0": True, "7": True}, "floor_latched": False,
+        "floor_latched_by": None}}))
+    machine, _, _, _ = build(tmp_path, latch_path=str(latches))
+    assert machine.state["cameras"]["latched"] == {"0": True}
+
+
+def test_a_floor_latch_with_no_owner_is_not_restored(tmp_path):
+    latches = tmp_path / "latches.json"
+    latches.write_text(json.dumps({"cameras": {
+        "latched": {}, "floor_latched": True, "floor_latched_by": None}}))
+    machine, _, _, _ = build(tmp_path, latch_path=str(latches))
+    assert not machine.state["cameras"].get("floor_latched")
+
+
 def test_latches_are_written_only_when_they_change(tmp_path):
     latches = tmp_path / "latches.json"
     machine, _, _, state = build(tmp_path, readings=reading(cell=3.10),

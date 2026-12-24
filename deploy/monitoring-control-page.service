@@ -27,8 +27,10 @@ ReadWritePaths=/var/lib/monitoring
 PrivateTmp=true
 
 # The page reads the node file, the published decision and the readings. It
-# never needs the database token, so the token is hidden from it. The dash
-# makes a machine without the file no error.
+# never needs the database token, so the credentials file is hidden from it.
+# The page runs as the same user as telegraf, so it can still read the
+# token from telegraf's process environment. The hiding is a layer, not a
+# wall. The dash makes a machine without the file no error.
 InaccessiblePaths=-/etc/monitoring/influx.env
 
 # The page drives no pin and opens no radio. A private /dev hides the GPIO

@@ -418,12 +418,13 @@ echo "==> service environment"
 # deploy/telegraf.d/influxdb-output.conf.example. systemd reads the file
 # itself, as root, before telegraf starts.
 #
-# The leading dash makes a missing file no error, so a machine that carries
-# its token some other way starts exactly as it did. /etc/default/telegraf is
-# named again after it, and the later file wins for a name both define, so a
-# machine whose working token lives there keeps using it even when an older
-# influx.env sits beside it. The package's own unit already reads that file;
-# reading it a second time changes nothing else.
+# The leading dash makes a missing file no error. A machine whose token is
+# in /etc/default/telegraf, or written into its output file, starts as it
+# did: that file is named again after this one, and the later file wins for a
+# name both define. A token set another way, with Environment= or an
+# EnvironmentFile= in another drop-in, loses to an influx.env that defines
+# the same name, because systemd ranks an environment file above a setting.
+# Remove or correct a stale influx.env on such a machine.
 install -d -m 0755 /etc/systemd/system/telegraf.service.d
 cat > /etc/systemd/system/telegraf.service.d/pi-monitoring.conf <<'UNIT'
 # Written by pi-monitoring's install script.
@@ -487,7 +488,7 @@ echo "==> what this node expects to collect"
 # Captured, then printed. Piped straight into sed under pipefail, a listing
 # that fails ends the script with no word of why. It runs before anything
 # under telegraf.d is touched, so a node file the collector refuses stops the
-# install with telegraf's inputs exactly as they were.
+# install with the files under telegraf.d exactly as they were.
 list_status=0
 EXPECTED=$(as_telegraf /opt/monitoring/bin/collect \
     --node /etc/monitoring/node.yaml --list) || list_status=$?
@@ -587,8 +588,10 @@ if [[ -d "$REPO/sites/$SITE/telegraf.d" ]]; then
 fi
 echo "    1 poll fragment and $resident resident fragment(s) installed"
 echo "    (inputs only; the output on this machine is left exactly as it was)"
-# Read only. The output is never written here, but a machine with none
-# collects everything and sends it nowhere, and nothing else says so.
+# Read only. The output is never written here. A machine with none has
+# nothing to send to, and telegraf may refuse to start. This reads only the
+# main file and the *.conf fragments, so an output kept in another place is
+# not seen and the warning is then wrong; it is a hint and not a check.
 if ! grep -Eqs '^[[:space:]]*\[\[outputs\.' /etc/telegraf/telegraf.conf \
         /etc/telegraf/telegraf.d/*.conf; then
     echo "    WARNING: telegraf has no output on this machine, so nothing it" >&2
@@ -742,7 +745,10 @@ WANTS
                     active=no
                 fi
             done
-            [[ "$active" == "yes" && "$state" == "$first" ]]
+            # After an explicit restart the count is zero. Any automatic
+            # restart since then means the controller died at least once.
+            [[ "$active" == "yes" && "$state" == "$first" \
+                && "$state" == *NRestarts=0* ]]
         }
         if controller_settled; then
             echo "    monitoring-control is running"

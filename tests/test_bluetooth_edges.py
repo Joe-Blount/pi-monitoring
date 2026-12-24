@@ -130,3 +130,19 @@ def test_a_late_abc_reply_does_not_answer_the_command_that_was_waiting():
     assert client.writes == [0xC1, 0xC2, 0xC4]
     assert 0xF2 in messages
     assert messages[abc_bms.UNANSWERED] == [0xC2]
+
+
+def test_a_silent_first_command_is_reported_when_the_second_answers():
+    from monitoring.drivers import abc_bms
+    replies = [0xF0, 0xF3, 0xF4, 0xF4, 0xF9]
+    unanswered = abc_bms.unanswered_commands(
+        abc_bms.READ_COMMANDS, [0, 0, 4], replies)
+    assert unanswered == [0xC1]
+
+
+def test_a_normal_exchange_leaves_no_command_unanswered():
+    from monitoring.drivers import abc_bms
+    replies = [0xF0, 0xF2, 0xF0, 0xF3, 0xF4, 0xF9]
+    unanswered = abc_bms.unanswered_commands(
+        abc_bms.READ_COMMANDS, [0, 2, 5], replies)
+    assert unanswered == []

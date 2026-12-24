@@ -160,6 +160,7 @@ def run_control(tmp_path, *args, extra_env=None, timeout=30):
     env["MONITORING_STATE"] = str(tmp_path / "state.json")
     env["MONITORING_PUBLISHED"] = str(tmp_path / "published.json")
     env["MONITORING_HIGH_WATER"] = str(tmp_path / "hw.json")
+    env["MONITORING_LATCHES"] = str(tmp_path / "latches.json")
     env["MONITORING_BOOT_ID"] = BOOT
     # As on a kernel that frees outputs, whatever the machine running this
     # reports. A test about the other kind passes a file of its own.
@@ -437,6 +438,7 @@ def _start_run(tmp_path, node, extra_env=None):
     env["MONITORING_STATE"] = str(tmp_path / "state.json")
     env["MONITORING_PUBLISHED"] = str(tmp_path / "published.json")
     env["MONITORING_HIGH_WATER"] = str(tmp_path / "hw.json")
+    env["MONITORING_LATCHES"] = str(tmp_path / "latches.json")
     env["MONITORING_BOOT_ID"] = BOOT
     # As on a kernel that frees outputs, whatever the machine running this
     # reports. A test about the other kind passes a file of its own.

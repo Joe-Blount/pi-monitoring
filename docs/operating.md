@@ -134,7 +134,7 @@ than none.
 While the machine does not trust its clock (`clock_synced` is `0.0`), the page
 and `control override` refuse every override except a force off, because an
 end time read from a wrong clock can be hours or years out. A force off and
-the shedding switch still work, since shedding load is the safe direction.
+the shedding switch still work, since neither carries an end time.
 Until the clock is trusted, the controller holds a force off whatever its end
 time says.
 
@@ -507,12 +507,12 @@ The collectors use the controller's own test of the clock: the clock is
 trusted once the daemon has synchronised, or when the clock hardware reads no
 earlier than the latest time the controller has trusted. While it is not
 trusted, every line still goes out, stamped as before, and carries
-`clock_untrusted=1.0`. A trusted line does not carry the field. The poll
-collector also says so on standard error once per collection:
-
-```
-journalctl -u telegraf | grep "wall clock is not trusted"
-```
+`clock_untrusted=1.0`. A trusted line does not carry the field. The field is
+the only sign: the collector writes a note to standard error, but telegraf
+discards standard error from a collector that exits cleanly, so the journal
+does not hold it. A node with no clock hardware needs the time synchronisation
+daemon's marker file, `/run/systemd/timesync/synchronized`, or every line it
+writes carries the field. Check it on each node after an install.
 
 A point that carries `clock_untrusted` can sit at the wrong time, often in
 the outage before the boot or over real readings from before it. Leave such
@@ -932,8 +932,11 @@ on the wrong one:
 ls -l /etc/monitoring/influx.env
 ```
 
-Expect `root:telegraf`, mode `640`. Anything else and telegraf starts,
-logs one permission line, and sends nothing.
+Expect `root:telegraf`, mode `640`. The telegraf unit reads the file as
+root, so a file that is `root:root` with mode `600` also works for the
+environment path. Another reader of the file needs the group and the mode.
+A telegraf that reads a configuration file it cannot open logs one
+permission line and sends nothing.
 
 ## When the blind's Wavlink has lost its settings
 
@@ -1078,7 +1081,7 @@ the node file needs no panel edited.
 | `schedule_suspended` | `1.0` if a latched tier's schedule could not be judged because the clock is not trusted. |
 | `floor_latched` | `1.0` while a voltage floor holds this load off. It stays `1.0` after the reading has climbed back above the shedding bound, until it clears the restoring bound. `0.0` otherwise, including on a load with no floor. |
 | `floor_latched_by` | Which source holds the floor, as `device.field`, such as `bms.cell_min_volts`. Only that source can release it, so this is the number to watch. The one exception: a source marked `fallback` speaks only while the primary sources cannot be read, and once a primary reads again it judges a shed a fallback took. Absent while `floor_latched` is `0.0`. |
-| `level_changes` | How many times the level on this load's pin has changed since the machine booted. A counter, not a state: two changes are one cycle of the load, so "how many times did the recorder cycle today" is half the difference between its values at the two ends of the day. It is kept in tmpfs with the rest of the controller's state, so it survives a restart of the service and starts again at zero on every boot; a reboot inside the day shows as the count dropping back to zero. A drive that energizes the relay counts, and so does one that releases it. A restart of the service while the relay was energized counts twice, because the relay drops when the service stops and is energized again when it starts. A decision that never reached the pin does not count. Not to be confused with a battery's `cycles`, which counts charge cycles. |
+| `level_changes` | How many times the level on this load's pin has changed since the machine booted. A counter, not a state: two changes are one cycle of the load, so "how many times did the recorder cycle today" is half the difference between its values at the two ends of the day. It is kept in tmpfs with the rest of the controller's state, so it survives a restart of the service and starts again at zero on every boot; a reboot inside the day shows as the count dropping back to zero. A drive that energizes the relay counts, and so does one that releases it. A restart of the service while the relay was energized counts twice, because the relay drops when the service stops and is energized again when it starts. A decision that never reached the pin does not count. A force off set and cleared before any reading reached the controller counts, because it was driven. Not to be confused with a battery's `cycles`, which counts charge cycles. |
 
 An irrigation load is two points: `load=irrigation` for the pump and the run,
 and `load=irrigation.inverter` for the inverter. The first also carries:

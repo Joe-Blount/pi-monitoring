@@ -1238,6 +1238,13 @@ def test_a_controller_slow_to_come_up_is_still_found_running(tmp_path):
     assert "monitoring-control is running" in result.stdout
 
 
+def test_a_controller_that_died_and_was_restarted_is_not_running(tmp_path):
+    checks = [("no", 1, "-")] * 9 + [("yes", 1, "t2")]
+    result = _controller_report(tmp_path, checks)
+    assert "monitoring-control is running" not in result.stdout
+    assert "did NOT start" in result.stderr
+
+
 def test_the_install_script_writes_a_location_template_and_never_values():
     """A guessed location produces a schedule wrong in a way nothing
     downstream can detect, showing up months later as cameras keeping hours

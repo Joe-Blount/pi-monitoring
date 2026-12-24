@@ -139,6 +139,22 @@ def test_a_config_others_can_read_is_reported_and_still_loads(tmp_path):
     assert "chmod 600" in warnings[0]
 
 
+def test_a_warning_that_cannot_be_written_does_not_stop_the_load(tmp_path):
+    def broken(_message):
+        raise ValueError("I/O operation on closed file")
+
+    settings = tmp_path / "settings.cfg"
+    settings.write_text("OperationMode=3\n")
+    os.chmod(str(settings), 0o644)
+    path = tmp_path / "c.yaml"
+    path.write_text(
+        "interface: wlan0\nfactory_ssid: W\nfactory_bssid: '02:00:00:00:00:01'\n"
+        "normal_ssid: n\nnormal_profile: n\nadmin_password: p\n"
+        "settings_file: '%s'\ngateway: g\n" % settings)
+    os.chmod(str(path), 0o644)
+    assert wr.load_config(str(path), warn=broken)["admin_password"] == "p"
+
+
 def test_a_settings_file_the_group_can_read_is_reported(tmp_path):
     _, settings, _, warnings = _exposure_case(tmp_path, 0o600, 0o640)
     assert len(warnings) == 1

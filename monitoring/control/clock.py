@@ -51,8 +51,9 @@ SYNCHRONISED_MARKER = "/run/systemd/timesync/synchronized"
 RTC_SINCE_EPOCH = "/sys/class/rtc/rtc0/since_epoch"
 
 #: Environment variables that move the marker and the clock hardware's file,
-#: for a machine laid out differently and for a test. Unset, the paths above
-#: are read.
+#: for a test. The page and the command line read them. The controller does
+#: not, so on a machine laid out differently the writers and the controller
+#: would judge the clock differently. Unset, the paths above are read.
 SYNCHRONISED_VAR = "MONITORING_TIME_SYNCED_MARKER"
 RTC_VAR = "MONITORING_RTC"
 

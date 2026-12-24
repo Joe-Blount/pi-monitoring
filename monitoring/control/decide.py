@@ -1358,8 +1358,11 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
     new_state = {}
     all_switches = _within_longest(switches, local_now, clock_trusted,
                                    longest, longest_shed)
-    shedding_blocked = blocked and not all_switches.get("shedding_enabled",
-                                                        True)
+    # A gap in the readings leaves the shedding switch as it was, for the
+    # same reason a running load keeps its override: no reading is not a low
+    # battery.
+    shedding_blocked = (blocked and charge_known
+                        and not all_switches.get("shedding_enabled", True))
     if shedding_blocked:
         # Switching shedding off adds load, so it reads as on while blocked.
         all_switches = dict(all_switches, shedding_enabled=True)
@@ -1372,7 +1375,10 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
         was_running = prior.get("commanded") is True
         # An irrigation run stops on its own when its shunt reading is not
         # fresh, so it is not held through a gap.
+        # Only an override that was in effect is held. One the guard was
+        # already dropping was never applied, so a gap does not start it.
         holds = (blocked and not charge_known and was_running
+                 and not prior.get("override_ignored")
                  and spec["type"] not in SEQUENCED_TYPES)
         if blocked:
             names = [name]

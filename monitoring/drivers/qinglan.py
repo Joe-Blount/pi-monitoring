@@ -874,11 +874,13 @@ class _BleakTransport:
                 # While the write is in flight the frame may reach the
                 # device, so a deadline or an abandoned thread from here on
                 # counts it as sent. A write the transport refuses with an
-                # error did not hand the frame over, and counts as not sent,
-                # so the request stays for a later poll rather than holding
-                # the next write off for twenty hours. Sending it again is
-                # safe: the frame sets an absolute count, and the next poll
-                # refuses a request the shunt already reads as met.
+                # error is taken as not sent, although a link that drops after
+                # the frame arrived and before its response looks the same.
+                # The request then stays for a later poll rather than
+                # holding the next write off for twenty hours. Sending it
+                # again is safe: the frame sets an absolute count, and the
+                # next poll refuses a request the shunt already reads as
+                # met.
                 self._sent = True
                 try:
                     await client.write_gatt_char(IO_UUID, frame,
