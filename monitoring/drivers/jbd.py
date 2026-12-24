@@ -200,6 +200,14 @@ def parse_basic(body):
         if -40.0 <= celsius <= 90.0:
             out["temp_%d" % (index + 1)] = round(celsius * 9.0 / 5.0 + 32.0, 1)
 
+    # Bytes after the last temperature are not part of the standard reply.
+    # Some packs carry extra state there, such as a heater, so each byte is
+    # published as it came, to be matched against what the pack's own display
+    # shows. Byte 0 is the first one past the temperatures.
+    after = 23 + body[22] * 2
+    for index, value in enumerate(body[after:]):
+        out["extra_byte_%d" % index] = float(value)
+
     rejected = []
     for name, (low, high) in LIMITS.items():
         if name in out and not low <= out[name] <= high:

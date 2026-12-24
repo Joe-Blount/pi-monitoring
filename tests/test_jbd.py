@@ -182,6 +182,18 @@ def test_a_protection_fault_is_published_as_a_number():
     assert out["protection_flags"] == 32.0
 
 
+def test_bytes_past_the_temperatures_are_published_one_by_one():
+    out = jbd.parse(fx.real_messages())
+    extras = [out["extra_byte_%d" % i] for i in range(9)]
+    assert extras == [0.0, 0.0, 0.0, 125.0, 0.0, 66.0, 12.0, 0.0, 0.0]
+    assert "extra_byte_9" not in out
+
+
+def test_a_reply_that_ends_at_the_temperatures_has_no_extra_bytes():
+    out = jbd.parse({jbd.BASIC: jbd.payload(fx.basic_frame())})
+    assert not [name for name in out if name.startswith("extra_byte_")]
+
+
 def test_every_published_value_is_a_float():
     out = jbd.parse(fx.real_messages())
     numbers = [v for v in out.values() if not isinstance(v, str)]
