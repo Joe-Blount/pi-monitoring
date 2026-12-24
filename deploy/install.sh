@@ -699,8 +699,30 @@ WANTS
         # outcome this whole block is written to handle could never be
         # reached.
         systemctl restart monitoring-control || true
-        sleep 2
-        if systemctl is-active --quiet monitoring-control; then
+        # Running means active at the last of ten checks a second apart, and
+        # the same run as at the first check that found it active: the same
+        # restart count and the same moment it became active. A single look
+        # after a short pause calls a controller that fails a few seconds in,
+        # or one caught between two restarts, running.
+        controller_settled() {
+            local first="" state="" active=no _
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                sleep 1
+                if systemctl is-active --quiet monitoring-control; then
+                    active=yes
+                    state=$(systemctl show monitoring-control \
+                        -p NRestarts -p ActiveEnterTimestamp 2>/dev/null) \
+                        || state=""
+                    if [[ -z "$first" ]]; then
+                        first="$state"
+                    fi
+                else
+                    active=no
+                fi
+            done
+            [[ "$active" == "yes" && "$state" == "$first" ]]
+        }
+        if controller_settled; then
             echo "    monitoring-control is running"
         else
             # Not fatal. A controller that will not start must not block a

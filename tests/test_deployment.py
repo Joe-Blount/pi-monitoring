@@ -1034,6 +1034,83 @@ def test_a_controller_that_will_not_start_does_not_fail_the_install():
         "a controller that will not start aborts the install")
 
 
+FAKE_SYSTEMCTL = r'''#!/usr/bin/env bash
+n=$(cat "$CHECK_COUNTER")
+line=$(sed -n "$((n + 1))p" "$CHECK_TABLE")
+read -r active restarts entered <<<"$line"
+if [[ "$1" == is-active ]]; then
+    if [[ "$active" != yes ]]; then
+        echo $((n + 1)) > "$CHECK_COUNTER"
+        exit 3
+    fi
+    exit 0
+fi
+if [[ "$1" == show ]]; then
+    echo $((n + 1)) > "$CHECK_COUNTER"
+    printf 'NRestarts=%s\nActiveEnterTimestamp=%s\n' "$restarts" "$entered"
+fi
+'''
+
+
+def _controller_report(tmp_path, checks):
+    """The installer's real start check for the controller, run with bash
+    against a fake systemctl.
+
+    `checks` is one (active, NRestarts, ActiveEnterTimestamp) entry per
+    check, in order. Waiting is replaced by nothing, so the test is quick.
+    """
+    block = INSTALL[INSTALL.index("        controller_settled() {"):]
+    block = block[:block.index("        # Restarted, not only enabled")]
+    counter = tmp_path / "count"
+    counter.write_text("0")
+    table = tmp_path / "checks"
+    table.write_text("".join("%s %s %s\n" % c for c in checks))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "systemctl"
+    fake.write_text(FAKE_SYSTEMCTL)
+    fake.chmod(0o755)
+    script = tmp_path / "check.sh"
+    script.write_text("#!/usr/bin/env bash\nset -euo pipefail\n"
+                      "sleep() { :; }\n" + block)
+    env = dict(os.environ)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    env["CHECK_COUNTER"] = str(counter)
+    env["CHECK_TABLE"] = str(table)
+    return subprocess.run(["bash", str(script)], capture_output=True,
+                          text=True, env=env, timeout=60)
+
+
+def test_a_controller_that_stays_up_is_reported_running(tmp_path):
+    result = _controller_report(tmp_path, [("yes", 0, "t1")] * 10)
+    assert result.returncode == 0, result.stderr
+    assert "monitoring-control is running" in result.stdout
+
+
+def test_a_controller_that_restarts_inside_the_window_is_not_running(
+        tmp_path):
+    """Active at both looks is not enough: a controller that died and came
+    back between them is a crash loop."""
+    checks = [("yes", 0, "t1")] * 5 + [("yes", 1, "t2")] * 5
+    result = _controller_report(tmp_path, checks)
+    assert result.returncode == 0, result.stderr
+    assert "monitoring-control is running" not in result.stdout
+    assert "did NOT start" in result.stderr
+
+
+def test_a_controller_that_fails_a_few_seconds_in_is_not_running(tmp_path):
+    checks = [("yes", 0, "t1")] * 4 + [("no", 0, "t1")] * 6
+    result = _controller_report(tmp_path, checks)
+    assert "monitoring-control is running" not in result.stdout
+    assert "did NOT start" in result.stderr
+
+
+def test_a_controller_slow_to_come_up_is_still_found_running(tmp_path):
+    checks = [("no", 0, "-")] * 3 + [("yes", 0, "t1")] * 7
+    result = _controller_report(tmp_path, checks)
+    assert "monitoring-control is running" in result.stdout
+
+
 def test_the_install_script_writes_a_location_template_and_never_values():
     """A guessed location produces a schedule wrong in a way nothing
     downstream can detect, showing up months later as cameras keeping hours
