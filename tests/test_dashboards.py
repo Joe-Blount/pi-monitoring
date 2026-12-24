@@ -317,6 +317,21 @@ def test_the_daily_query_keeps_exactly_the_tables_columns():
     assert kept.count('"') // 2 == len(build.TABLE_COLUMNS)
 
 
+def test_the_night_average_counts_only_the_seconds_whose_energy_it_counts():
+    """A step filed as charging adds no energy to the night's draw. Its time
+    in the divisor would pull the average down by however long a charger
+    ran in the dark."""
+    text = (REPO / "docs" / "queries" / "blind1-daily-energy.flux").read_text()
+    assert ("secs_out: if r.charging > 0.5 then 0.0 else float(v: r.elapsed)"
+            in text)
+    assert 'stat(name: "night_covered_s", col: "secs_out")' in text
+    night = _cell("Night draw, last 24 hours")["queries"][0]["query"]
+    assert ("secs: if r.charging > 0.5 then 0.0 else float(v: r.elapsed)"
+            in night)
+    assert "wh: if r.charging > 0.5 then 0.0 else r.cumulative_energy_wh" in (
+        night)
+
+
 def test_a_generator_day_leaves_its_measured_load_blank():
     text = (REPO / "docs" / "queries" / "blind1-daily-energy.flux").read_text()
     assert "generator_wh = 500.0" in text

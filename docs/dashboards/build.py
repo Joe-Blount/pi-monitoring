@@ -277,7 +277,8 @@ NIGHT = """\
 // the last 24 hours whatever the dashboard's range. Night is a five-minute
 // bin in which every controller reading shows no panel power, cut in UTC.
 // A shunt step longer than two and a half poll intervals spans a gap. It is
-// left out, and so is the time it covers.
+// left out, and so is the time it covers. A step filed as charging adds no
+// energy, so it adds no time either.
 
 import "date"
 import "timezone"
@@ -311,7 +312,7 @@ shunt = from(bucket: "raw")
             ({
                 bin: date.truncate(t: r._time, unit: bin, location: timezone.utc),
                 wh: if r.charging > 0.5 then 0.0 else r.cumulative_energy_wh,
-                secs: float(v: r.elapsed),
+                secs: if r.charging > 0.5 then 0.0 else float(v: r.elapsed),
             }),
     )
 

@@ -25,7 +25,8 @@
 //                     none
 //   night_load_wh     bank_out_wh while the controller produced nothing
 //   night_hours       how long the controller produced nothing
-//   night_avg_w       night_load_wh over the time its readings cover
+//   night_avg_w       night_load_wh over the time its discharge readings
+//                     cover. Charging steps are out of both
 //   solar_wh_check    the controller's output power, integrated
 //   shunt_coverage_pct  shunt readings received, of one a poll interval
 //                       in the day so far
@@ -151,6 +152,7 @@ steps = shunt
                 bin: date.truncate(t: r._time, unit: bin, location: timezone.utc),
                 wh_in: if r.charging > 0.5 then r.cumulative_energy_wh else 0.0,
                 wh_out: if r.charging > 0.5 then 0.0 else r.cumulative_energy_wh,
+                secs_out: if r.charging > 0.5 then 0.0 else float(v: r.elapsed),
             }),
     )
 
@@ -224,9 +226,10 @@ night_steps = join(
 
 night_load = night_steps |> stat(name: "night_load_wh", col: "wh_out")
 
-// The time the kept night steps cover. A gap is out of night_load_wh, so it
-// is out of the time the average is taken over too.
-night_covered = night_steps |> stat(name: "night_covered_s", col: "secs")
+// The time the kept night steps cover, counting only the steps whose energy
+// is in night_load_wh. A gap is out of night_load_wh, and so is a step filed
+// as charging, so both are out of the time the average is taken over too.
+night_covered = night_steps |> stat(name: "night_covered_s", col: "secs_out")
 
 days = union(
     tables: [

@@ -761,7 +761,7 @@ did, and the charge controller is needed to tell what the loads used.
 | `est_load_wh` | `load_wh` on an ordinary day. On a generator day, the mean `load_wh` of the ordinary days in the table, as an estimate. Today and any day with under 90% shunt coverage are left out of the mean. `NaN` when the table has no ordinary day. |
 | `night_load_wh` | Energy out of the bank while the controller produced nothing. A stretch with no shunt readings is left out, since it could hold daylight. |
 | `night_hours` | How long the controller produced nothing. An overcast day is not night. |
-| `night_avg_w` | `night_load_wh` over the time its readings cover: the load's average draw in the dark. A gap leaves out its energy and its time together, so it does not pull the average down. |
+| `night_avg_w` | `night_load_wh` over the time its readings cover: the load's average draw in the dark. A gap leaves out its energy and its time together, so it does not pull the average down. A step the shunt reads as charging, such as a charger running at night, is left out of both in the same way. |
 | `solar_wh_check` | The controller's output power, summed from its snapshots. It should land close to `solar_wh`. A large gap means missing controller readings. A controller outage across midnight puts its yield on the later day. |
 | `shunt_coverage_pct` | Shunt readings received, of one a minute in the day so far. Well under 100 means the day had a gap. The energy across a gap is kept, but all of it is filed in the direction of the reading that ends the gap, and on that reading's day. |
 
