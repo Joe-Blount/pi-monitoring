@@ -332,6 +332,30 @@ def test_the_night_average_counts_only_the_seconds_whose_energy_it_counts():
         night)
 
 
+NEXT_MIDNIGHT = "date.truncate(t: date.add(d: 25h, to: %s), unit: 1d)"
+
+
+def test_shunt_coverage_expects_the_real_length_of_the_local_day():
+    """A day the clocks change on has 23 or 25 hours. Expecting 24 reads the
+    short day as over 100 percent and the long one as a gap."""
+    text = (REPO / "docs" / "queries" / "blind1-daily-energy.flux").read_text()
+    coverage = text[text.index("coverage = shunt"):text.index("ah_net = shunt")]
+    assert "next = " + NEXT_MIDNIGHT % "day" in coverage
+    assert "date.add(d: 1d" not in coverage
+
+
+@pytest.mark.parametrize("path", BUILT, ids=lambda p: p.name)
+def test_every_day_wide_step_ends_at_its_own_next_midnight(path):
+    for chart in _charts(path):
+        for query in chart.get("queries", []):
+            assert "date.add(d: 1d" not in query["query"], chart["name"]
+
+
+def test_the_day_wide_steps_use_the_next_midnight():
+    text = BUILD.read_text()
+    assert text.count(NEXT_MIDNIGHT % "r.day") == 3
+
+
 def test_a_generator_day_leaves_its_measured_load_blank():
     text = (REPO / "docs" / "queries" / "blind1-daily-energy.flux").read_text()
     assert "generator_wh = 500.0" in text

@@ -264,7 +264,7 @@ union(
         daily
             |> map(
                 fn: (r) =>
-                    ({_time: date.sub(d: 1s, from: date.add(d: 1d, to: r.day)), _field: "Chins, by day", _value: r._value}),
+                    ({_time: date.sub(d: 1s, from: date.truncate(t: date.add(d: 25h, to: r.day), unit: 1d)), _field: "Chins, by day", _value: r._value}),
             ),
     ],
 )
@@ -498,6 +498,8 @@ def steps(pairs):
     Each day is drawn from its midnight to a second before the next, so
     adjacent days meet in a vertical step and read like bars. Ending a
     second early keeps a day's end ahead of the next day's start once sorted.
+    The next midnight is found by truncating 25 hours on, so a day of 23 or
+    25 hours, when the clocks change, ends at its own midnight.
     """
     series = ",\n        ".join(
         'daily |> map(fn: (r) => ({day: r.day, _field: "%s", _value: r.%s}))'
@@ -512,7 +514,7 @@ picked = union(
 union(
     tables: [
         picked |> map(fn: (r) => ({r with _time: r.day})),
-        picked |> map(fn: (r) => ({r with _time: date.sub(d: 1s, from: date.add(d: 1d, to: r.day))})),
+        picked |> map(fn: (r) => ({r with _time: date.sub(d: 1s, from: date.truncate(t: date.add(d: 25h, to: r.day), unit: 1d))})),
     ],
 )
     |> drop(columns: ["day"])
@@ -1280,7 +1282,7 @@ daily = from(bucket: "raw")
 union(
     tables: [
         daily |> map(fn: (r) => ({_time: r.day, _field: "yield", _value: r.kwh})),
-        daily |> map(fn: (r) => ({_time: date.sub(d: 1s, from: date.add(d: 1d, to: r.day)), _field: "yield", _value: r.kwh})),
+        daily |> map(fn: (r) => ({_time: date.sub(d: 1s, from: date.truncate(t: date.add(d: 25h, to: r.day), unit: 1d)), _field: "yield", _value: r.kwh})),
     ],
 )
     |> group(columns: ["_field"])

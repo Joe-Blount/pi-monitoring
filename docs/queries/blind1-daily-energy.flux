@@ -29,7 +29,8 @@
 //                     cover. Charging steps are out of both
 //   solar_wh_check    the controller's output power, integrated
 //   shunt_coverage_pct  shunt readings received, of one a poll interval
-//                       in the day so far
+//                       in the day so far. The day is the real local day,
+//                       23 or 25 hours when the clocks change
 //
 // A generator day is a day with more than generator_wh of other_charge_wh.
 // The generator's energy reaches the bank through the shunt and never through
@@ -164,7 +165,9 @@ coverage = shunt
     |> map(
         fn: (r) => {
             day = date.truncate(t: r._time, unit: 1d)
-            next = date.add(d: 1d, to: day)
+            // The next local midnight, found by truncating 25 hours on, so a
+            // day of 23 or 25 hours expects that many hours of readings.
+            next = date.truncate(t: date.add(d: 25h, to: day), unit: 1d)
             end = if next > now() then now() else next
             expected = float(v: int(v: end) - int(v: day)) / float(v: int(v: poll))
 
