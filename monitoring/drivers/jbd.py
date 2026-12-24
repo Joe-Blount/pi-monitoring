@@ -294,6 +294,12 @@ def corrected_charge(fields, capacity_ah, rated_ah):
     the next full charge. That is the safe direction for a charge figure that
     decides what to switch off.
 
+    The figure rests on one fixed capacity, `capacity_ah`, and nothing here
+    measures the cells again. It reads low after the pack counts up from its
+    low cutoff, until the pack next declares itself full. It can read high
+    when the pack is cold, because cold cells deliver fewer amp-hours than
+    the fixed capacity says.
+
     Returns (percent, offset, rating_changed), or (None, None, None) when the
     amp-hours or the rating are missing, so that a charge is never worked out
     from a number the pack did not give.
