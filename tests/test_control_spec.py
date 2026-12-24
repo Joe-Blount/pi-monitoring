@@ -721,12 +721,24 @@ def test_tags_for_the_published_decisions_are_refused_by_name():
 def test_a_restore_dwell_is_required_rather_than_defaulted():
     """Entry needs consecutive readings so one glitched sample cannot latch
     a tier. Release with no dwell lets one glitched sample clear every tier
-    at once, and the minimum run time then extends the mistake. A file that
-    wants none can say zero and mean it."""
+    at once, and the minimum run time then extends the mistake."""
     ladder = dict(LADDER)
     del ladder["restore_dwell"]
     assert "needs restore_dwell" in refused(shed_ladder=ladder)
-    assert with_ladder(restore_dwell=0)["shed_ladder"]["restore_dwell"] == 0.0
+
+
+@pytest.mark.parametrize("dwell", [0, "5m", "599s"])
+def test_a_restore_dwell_shorter_than_stale_after_is_refused(dwell):
+    """The dwell is timed between readings, so a dwell shorter than the time
+    a reading stays fresh lets one high sample release a tier."""
+    ladder = dict(LADDER, restore_dwell=dwell)
+    assert "restore_dwell" in refused(shed_ladder=ladder)
+    assert "stale_after" in refused(shed_ladder=ladder)
+
+
+def test_a_restore_dwell_equal_to_stale_after_is_accepted():
+    assert with_ladder(restore_dwell="10m")["shed_ladder"][
+        "restore_dwell"] == 600.0
 
 
 @pytest.mark.parametrize("value", ["0s", "-5m"])

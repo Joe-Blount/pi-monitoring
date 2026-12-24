@@ -412,8 +412,9 @@ def _ladder(where, raw, devices):
     # restore_dwell is required rather than defaulted to nothing. Entry
     # needs consecutive readings so one glitched sample cannot latch a tier;
     # release with no dwell lets one glitched sample clear every tier at
-    # once, and the minimum run time then extends the mistake. A file that
-    # wants no dwell can say zero and mean it.
+    # once, and the minimum run time then extends the mistake. The dwell is
+    # timed between readings too, so one shorter than stale_after lets a
+    # single high sample, held while it is still fresh, clear a tier.
     for key in ("source", "stale_after", "release_margin_pct", "tiers",
                 "restore_dwell"):
         if key not in raw:
@@ -456,14 +457,20 @@ def _ladder(where, raw, devices):
                           "schedule": _schedule(at + " schedule",
                                                 tier["schedule"])})
 
+    stale_after = _duration(where, raw["stale_after"], "stale_after",
+                            allow_zero=False)
+    dwell = _duration(where, raw["restore_dwell"], "restore_dwell")
+    if dwell < stale_after:
+        _fail(where, "restore_dwell (%gs) must be at least stale_after (%gs), "
+                     "or one high reading, held while it is fresh, releases a "
+                     "tier" % (dwell, stale_after))
+
     return {
         "source": _source(where + " source", raw["source"], devices),
-        "stale_after": _duration(where, raw["stale_after"], "stale_after",
-                                 allow_zero=False),
+        "stale_after": stale_after,
         "release_margin_pct": margin,
         "enter_after_readings": entered,
-        "restore_dwell": _duration(where, raw["restore_dwell"],
-                                   "restore_dwell"),
+        "restore_dwell": dwell,
         # A floor key present and empty is refused rather than read as no
         # floor: the likeliest cause is a half-deleted one, and silently
         # dropping the only rule with nothing above it is the wrong way to

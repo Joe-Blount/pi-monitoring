@@ -54,7 +54,7 @@ LADDER = {
     "stale_after": "10m",
     "release_margin_pct": 15,
     "enter_after_readings": 1,
-    "restore_dwell": 0,
+    "restore_dwell": "10m",
     "floor": {"sources": [
         {"device": "bms", "field": "cell_min_volts",
          "shed_below": 3.15, "restore_above": 3.25}]},
@@ -256,10 +256,13 @@ def test_a_tier_latch_survives_a_reboot_until_the_charge_clears_its_margin(
     machine.once()
     assert pin.levels == [True], "a reboot let the tier go"
 
-    machine, pin, _, _ = build(tmp_path, readings=reading(soc=70.0), at=at_night,
-                               boot="another-boot", latch_path=latches)
+    machine, pin, _, state = build(tmp_path, readings=reading(soc=70.0),
+                                   at=at_night, boot="another-boot",
+                                   latch_path=latches)
     machine.once()
-    assert pin.levels == [False]
+    state["mono"] = 600.0
+    machine.once()
+    assert pin.levels[-1] is False
 
 
 def test_latches_are_written_only_when_they_change(tmp_path):
@@ -525,13 +528,15 @@ def test_a_first_drive_that_energizes_the_relay_is_a_level_change(tmp_path):
 def test_each_change_of_the_driven_level_counts_and_a_hold_does_not(tmp_path):
     machine, pin, published, state = build(tmp_path)
     seen = []
-    for step, soc in enumerate((60.0, 5.0, 5.0, 60.0, 5.0)):
+    # The tier releases only once the charge has stayed clear for the
+    # restore dwell, so each step is a dwell apart.
+    for step, soc in enumerate((60.0, 5.0, 5.0, 60.0, 60.0, 5.0)):
         state["readings"] = reading(soc=soc)
-        state["mono"] = step * 100.0
+        state["mono"] = step * 600.0
         machine.once()
         seen.append(level_changes(published))
-    assert pin.levels == [False, True, True, False, True]
-    assert seen == [0.0, 1.0, 1.0, 2.0, 3.0]
+    assert pin.levels == [False, True, True, True, False, True]
+    assert seen == [0.0, 1.0, 1.0, 1.0, 2.0, 3.0]
 
 
 def test_a_force_off_that_is_cleared_before_any_reading_is_two_level_changes(
@@ -572,10 +577,12 @@ def test_the_count_survives_a_restart_within_a_boot_and_not_a_new_boot(
     state["readings"] = reading(soc=60.0)
     state["mono"] = 100.0
     machine.once()
+    state["mono"] = 700.0
+    machine.once()
     assert level_changes(published) == 2.0
 
     resumed, pin, published, _ = build(tmp_path, readings=reading(soc=60.0),
-                                       mono=200.0)
+                                       mono=800.0)
     resumed.once()
     assert pin.levels == [False], "put back where it was"
     assert level_changes(published) == 2.0
@@ -939,11 +946,12 @@ def test_the_node_trigger_reaches_the_pin_through_the_loop_own_relays(
     node = FakeNode({"cameras": CAMERAS})
     node.control["relay_trigger"] = trigger
     soc = {"value": 5.0}
+    mono = {"value": 0.0}
     published = {}
     machine = loop.Loop(
         node, LOCATION, ZONE,
         now=lambda: datetime.datetime(2026, 6, 21, 12, tzinfo=ZONE),
-        monotonic=lambda: 0.0,
+        monotonic=lambda: mono["value"],
         trust=lambda high_water=None: clock.Trust(True, "under test"),
         readings=lambda: reading(soc=soc["value"]),
         switches=lambda: {"shedding_enabled": True, "loads": {}},
@@ -959,6 +967,8 @@ def test_the_node_trigger_reaches_the_pin_through_the_loop_own_relays(
         assert published["loads"]["cameras"]["powered"] == 0.0
 
         soc["value"] = 90.0
+        machine.once()
+        mono["value"] = 600.0
         machine.once()
         assert mock_pins.pin(23).state is (not shed_voltage)
         assert published["loads"]["cameras"]["level"] == 0.0

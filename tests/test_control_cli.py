@@ -72,7 +72,7 @@ LADDER = """\
         stale_after: 10m
         release_margin_pct: 15
         enter_after_readings: 1
-        restore_dwell: 0
+        restore_dwell: 10m
         tiers:
           - below_pct: 50
             schedule: {type: clock, on_from: "05:00", on_to: "22:00"}
@@ -90,7 +90,7 @@ SOLAR_LADDER = """\
         stale_after: 10m
         release_margin_pct: 15
         enter_after_readings: 1
-        restore_dwell: 0
+        restore_dwell: 10m
         tiers:
           - below_pct: 25
             schedule:
