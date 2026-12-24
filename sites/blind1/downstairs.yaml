@@ -91,10 +91,12 @@ devices:
       rated_ah: 320
       # A total budget for the whole exchange: scanning, connecting,
       # every command and the disconnect, not only the connect step. A
-      # real read of this device takes about nine seconds, and the
-      # node's slow devices together must fit the collector's 120
-      # second timeout, counting five seconds of grace each.
-      timeout: 40s
+      # real read of this device takes about nine seconds. The node's
+      # slow devices together must fit the collector's 120 second
+      # timeout, counting five seconds of grace for each connection and
+      # five for start-up: this 30, the shunt's 25 twice when it writes,
+      # and the forecast's 10 come to 115.
+      timeout: 30s
       settle: 2s                      # quiet gap that marks the end of a reply
 
   # Polled from this node only, for the same reason as the pack.

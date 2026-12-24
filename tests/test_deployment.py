@@ -262,6 +262,46 @@ def test_the_slow_collector_runs_far_less_often():
     assert slow >= fast * 5
 
 
+#: What the slow collector spends before its first device: the interpreter,
+#: the imports and the node file.
+SLOW_STARTUP_SECONDS = 5.0
+
+
+def _slow_worst_case(node):
+    """The longest the slow collector can run on this node, in seconds.
+
+    Each Bluetooth exchange and each forecast fetch is abandoned at its
+    device's timeout plus the join grace. A shunt that serves write requests
+    makes a second connection of its own for a write, under the same
+    timeout.
+    """
+    from monitoring import runner
+    from monitoring.drivers import base
+
+    total = SLOW_STARTUP_SECONDS
+    for device in runner.poll_devices(node, "slow"):
+        if not device.enabled:
+            continue
+        driver = runner.build_driver(device)
+        calls = 1
+        if getattr(driver, "request_file", None):
+            calls += 1
+        total += calls * (driver.timeout + base.JOIN_GRACE_SECONDS)
+    return total
+
+
+@pytest.mark.parametrize("path", NODE_FILES,
+                         ids=lambda p: "%s/%s" % (p.parent.name, p.name))
+def test_the_slow_devices_fit_the_slow_collectors_timeout(path):
+    """telegraf kills the slow collector at its timeout, and a kill discards
+    every reading the process took, including the failure points."""
+    limit = float(re.search(r'timeout = "(\d+)s"', INSTALL_SLOW).group(1))
+    worst = _slow_worst_case(load(path))
+    assert worst <= limit, (
+        "the slow devices can take %gs against a limit of %gs"
+        % (worst, limit))
+
+
 def test_the_slow_collector_is_installed_only_where_it_is_needed():
     assert "has_slow_devices" in INSTALL
     assert "monitoring-slow.conf" in INSTALL
