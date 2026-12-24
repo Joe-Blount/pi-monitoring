@@ -1,0 +1,37 @@
+# An EXAMPLE telegraf output that writes to InfluxDB with the credentials in
+# /etc/monitoring/influx.env. The install script never installs it and never
+# touches an output that is already on a machine.
+#
+# Use it only on a machine that has no output yet. First look for one:
+#
+#   sudo grep -rn '^\s*\[\[outputs\.' /etc/telegraf/telegraf.conf /etc/telegraf/telegraf.d/
+#
+# If that prints a line, the machine already has an output. Leave it alone:
+# a second output sends every point a second time.
+#
+# If it prints nothing, install this one:
+#
+#   sudo install -m 0644 /opt/monitoring/deploy/telegraf.d/influxdb-output.conf.example \
+#       /etc/telegraf/telegraf.d/influxdb-output.conf
+#   sudo systemctl restart telegraf
+#
+# Keep the installed name. The install script removes pi-monitoring*.conf,
+# monitoring.conf and monitoring-*.conf from that directory on every run, so
+# an output under one of those names is deleted at the next update.
+#
+# The file holds no secret. telegraf replaces each ${NAME} below with the
+# variable of that name from its environment, and the drop-in the install
+# script writes for telegraf.service reads /etc/monitoring/influx.env into
+# that environment. See influx.env.example for how to install that file
+# without the token reaching a command line. A variable that is not set is
+# left as the literal text, and the writes then fail with an error in
+# journalctl -u telegraf.
+#
+# Then confirm points reach the database, as docs/bringup.md describes under
+# "Is it arriving?". telegraf being active proves only that it started.
+
+[[outputs.influxdb_v2]]
+  urls = ["${INFLUX_HOST}"]
+  token = "${INFLUX_TOKEN}"
+  organization = "${INFLUX_ORG}"
+  bucket = "${INFLUX_BUCKET}"

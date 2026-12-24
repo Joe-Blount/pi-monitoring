@@ -427,6 +427,80 @@ def test_the_installer_pins_the_gpio_backend():
     assert "GPIOZERO_PIN_FACTORY=lgpio" in INSTALL
 
 
+def _telegraf_drop_in():
+    start = INSTALL.index(
+        "cat > /etc/systemd/system/telegraf.service.d/pi-monitoring.conf <<'UNIT'")
+    body = INSTALL[start:]
+    return body[body.index("\n") + 1:body.index("\nUNIT\n")]
+
+
+def test_telegraf_gets_the_credentials_file_in_its_environment():
+    """An output that names ${INFLUX_TOKEN} needs the file in telegraf's
+    environment, and the dash keeps a machine without the file starting."""
+    lines = _telegraf_drop_in().splitlines()
+    assert "EnvironmentFile=-/etc/monitoring/influx.env" in lines
+
+
+def test_a_token_in_etc_default_telegraf_keeps_winning():
+    """A machine whose working token is in /etc/default/telegraf must keep
+    using it when an influx.env sits beside it. The later EnvironmentFile
+    wins for a name both define."""
+    lines = _telegraf_drop_in().splitlines()
+    ours = lines.index("EnvironmentFile=-/etc/monitoring/influx.env")
+    assert lines.index("EnvironmentFile=-/etc/default/telegraf") > ours
+    assert "EnvironmentFile=" not in lines, (
+        "an empty EnvironmentFile= drops the package unit's own files")
+
+
+OUTPUT_EXAMPLE = REPO / "deploy" / "telegraf.d" / "influxdb-output.conf.example"
+
+
+def test_the_output_example_reads_every_credential_from_the_environment():
+    text = OUTPUT_EXAMPLE.read_text()
+    code = _strip_comments(text)
+    assert "[[outputs.influxdb_v2]]" in code
+    for name in ("INFLUX_HOST", "INFLUX_TOKEN", "INFLUX_ORG", "INFLUX_BUCKET"):
+        assert "${%s}" % name in code, name
+        assert re.search(r"^%s=" % name,
+                         (REPO / "influx.env.example").read_text(),
+                         re.MULTILINE), name
+
+
+def test_the_installer_never_installs_or_overwrites_an_output():
+    """A machine's own output and its credentials are left exactly as they
+    are. The example is copied by hand, and only where there is none."""
+    assert "influxdb-output.conf" not in INSTALL_CODE.replace(
+        "influxdb-output.conf.example.", "")
+    assert "outputs." not in INSTALL_CODE.replace(
+        "'^[[:space:]]*\\[\\[outputs\\.'", "")
+
+
+def test_the_documented_output_name_survives_the_installer():
+    """The installer removes its own fragment names on every run, so an
+    output installed under one of them disappears at the next update."""
+    import fnmatch
+    removed = re.findall(r"rm -f /etc/telegraf/telegraf\.d/(\S+)", INSTALL_CODE)
+    assert removed
+    for doc in (OUTPUT_EXAMPLE.read_text(),
+                (REPO / "docs" / "bringup.md").read_text()):
+        assert "/etc/telegraf/telegraf.d/influxdb-output.conf\n" in doc
+    for pattern in removed:
+        assert not fnmatch.fnmatch("influxdb-output.conf", pattern), pattern
+
+
+def test_the_installer_warns_when_telegraf_has_no_output():
+    assert "telegraf has no output on this machine" in INSTALL_CODE
+
+
+def test_the_bringup_guide_confirms_points_reach_the_database():
+    """telegraf runs with no output and still reports active, so a guide
+    that stops at is-active passes a node that sends nothing."""
+    doc = (REPO / "docs" / "bringup.md").read_text()
+    confirm = doc[doc.index("## 5. Confirm it works"):doc.index("## 6.")]
+    assert "\\[\\[outputs\\." in confirm
+    assert "from(bucket:" in confirm and "range(start: -10m)" in confirm
+
+
 def test_the_credentials_file_is_readable_by_the_service_that_needs_it():
     """Owned root:root at mode 600 it is not, and telegraf does not fail
     loudly: it logs one permission line, starts anyway, and runs with no

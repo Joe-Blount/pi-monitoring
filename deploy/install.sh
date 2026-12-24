@@ -412,6 +412,18 @@ echo "==> service environment"
 # decides. So the backend is pinned here rather than left to a fallback
 # nobody would notice, and HOME is set so a driver that does read it sees the
 # same value the checks use.
+#
+# The credentials file reaches telegraf's environment here, so an output
+# that names ${INFLUX_TOKEN} and its neighbours can use it. See
+# deploy/telegraf.d/influxdb-output.conf.example. systemd reads the file
+# itself, as root, before telegraf starts.
+#
+# The leading dash makes a missing file no error, so a machine that carries
+# its token some other way starts exactly as it did. /etc/default/telegraf is
+# named again after it, and the later file wins for a name both define, so a
+# machine whose working token lives there keeps using it even when an older
+# influx.env sits beside it. The package's own unit already reads that file;
+# reading it a second time changes nothing else.
 install -d -m 0755 /etc/systemd/system/telegraf.service.d
 cat > /etc/systemd/system/telegraf.service.d/pi-monitoring.conf <<'UNIT'
 # Written by pi-monitoring's install script.
@@ -419,10 +431,12 @@ cat > /etc/systemd/system/telegraf.service.d/pi-monitoring.conf <<'UNIT'
 Environment=HOME=/var/lib/monitoring
 WorkingDirectory=/var/lib/monitoring
 Environment=GPIOZERO_PIN_FACTORY=lgpio
+EnvironmentFile=-/etc/monitoring/influx.env
+EnvironmentFile=-/etc/default/telegraf
 UNIT
 systemctl daemon-reload
-echo "    telegraf given a writable working directory and home, and the"
-echo "    lgpio pin backend"
+echo "    telegraf given a writable working directory and home, the lgpio"
+echo "    pin backend, and /etc/monitoring/influx.env if it exists"
 
 echo "==> group membership"
 # Reading a GPIO, an I2C bus or a serial port needs the group, and the failure
@@ -573,6 +587,14 @@ if [[ -d "$REPO/sites/$SITE/telegraf.d" ]]; then
 fi
 echo "    1 poll fragment and $resident resident fragment(s) installed"
 echo "    (inputs only; the output on this machine is left exactly as it was)"
+# Read only. The output is never written here, but a machine with none
+# collects everything and sends it nowhere, and nothing else says so.
+if ! grep -Eqs '^[[:space:]]*\[\[outputs\.' /etc/telegraf/telegraf.conf \
+        /etc/telegraf/telegraf.d/*.conf; then
+    echo "    WARNING: telegraf has no output on this machine, so nothing it" >&2
+    echo "    collects reaches a database. To add one, see" >&2
+    echo "    deploy/telegraf.d/influxdb-output.conf.example." >&2
+fi
 
 echo "==> checking devices"
 # telegraf's resident children hold the GPIO pins and serial ports. Probing
