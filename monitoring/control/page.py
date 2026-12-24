@@ -25,6 +25,7 @@ import json
 import math
 import os
 import socket
+import sys
 import time
 import urllib.parse
 
@@ -656,6 +657,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except LookupError:
             self._send(404, "text/plain", "not found\n")
             return
+        self._log_change(action, field)
         if note:
             # Saved, but not as asked: say so on the page rather than
             # redirecting past the explanation.
@@ -665,6 +667,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Location", "/")
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def _log_change(self, action, field):
+        """One line on the error output, which the journal keeps, for each
+        change saved: who asked and what. The form holds nothing secret."""
+        def clean(text):
+            return "".join(c if c.isprintable() and c != " " else "_"
+                           for c in text)[:40]
+        asked = " ".join("%s=%s" % (key, clean(field(key)))
+                         for key in ("load", "state", "mode", "level", "for",
+                                     "until")
+                         if field(key))
+        sys.stderr.write("control-page: %s %s %s\n" % (
+            self.client_address[0], action, asked))
+        sys.stderr.flush()
 
     def _apply(self, action, field):
         """Carry out a request. Returns a sentence when what was saved is

@@ -197,6 +197,21 @@ def test_a_duration_the_page_does_not_offer_is_refused(served):
     assert status == 400
 
 
+def test_a_change_from_the_page_is_logged_with_the_client_and_the_action(
+        served, capfd):
+    server, _ = served
+    request(server, "GET", "/")
+    assert request(server, "POST", "/force",
+                   {"load": "cameras", "state": "on", "for": "5m"})[0] == 303
+    assert request(server, "POST", "/shedding", {"state": "off"})[0] == 303
+    assert request(server, "POST", "/force",
+                   {"load": "nowhere", "state": "on", "for": "5m"})[0] == 400
+    lines = capfd.readouterr().err.splitlines()
+    assert lines == [
+        "control-page: 127.0.0.1 /force load=cameras state=on for=5m",
+        "control-page: 127.0.0.1 /shedding state=off"]
+
+
 @pytest.fixture
 def untrusted(tmp_path, monkeypatch):
     monkeypatch.setenv("MONITORING_TIME_SYNCED_MARKER",
