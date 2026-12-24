@@ -74,7 +74,9 @@
 // fold the repeated hour onto the first one. Chicago's offsets are whole
 // hours, so UTC bins line up with local ones.
 //
-// ah_net flattens wherever the shunt clamps at full or empty.
+// ah_net flattens wherever the shunt clamps at full or empty. A sync or a
+// clamp of the shunt's count moves the remaining capacity in one step, and
+// that step is in the day's ah_net like any other change.
 //
 // solar_wh_check holds each output-power snapshot, one every thirty
 // seconds, for the interval it ends, at most five minutes. It misses short

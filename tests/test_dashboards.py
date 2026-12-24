@@ -332,7 +332,17 @@ def test_the_night_average_counts_only_the_seconds_whose_energy_it_counts():
         night)
 
 
-NEXT_MIDNIGHT = "date.truncate(t: date.add(d: 25h, to: %s), unit: 1d)"
+def test_the_guide_says_a_shunt_sync_lands_in_that_days_ah_net():
+    """The query takes every change in the remaining capacity, and a sync or
+    clamp is one large change no charge crossed the shunt for."""
+    guide = (REPO / "docs" / "operating.md").read_text()
+    (row,) = [line for line in guide.splitlines()
+              if line.startswith("| `ah_net` |")]
+    assert "sync" in row and "clamp" in row
+    assert "in the day's `ah_net`" in row
+
+
+NEXT_MIDNIGHT ="date.truncate(t: date.add(d: 25h, to: %s), unit: 1d)"
 
 
 def test_shunt_coverage_expects_the_real_length_of_the_local_day():
