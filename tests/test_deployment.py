@@ -501,6 +501,19 @@ def test_the_bringup_guide_confirms_points_reach_the_database():
     assert "from(bucket:" in confirm and "range(start: -10m)" in confirm
 
 
+def test_the_bringup_guide_never_puts_a_git_token_on_a_command_line():
+    """A token in a clone URL is in the process list while git runs, in
+    shell history, and in .git/config, which anyone on the machine reads."""
+    doc = (REPO / "docs" / "bringup.md").read_text()
+    assert not re.search(r"https://[^\s/]*@", doc), (
+        "a URL in the guide carries credentials")
+    assert "<token>" not in doc
+    install = doc[doc.index("## 3. Install"):doc.index("## 4. Credentials")]
+    assert "read -s" in install
+    assert "git credential approve" in install
+    assert "/opt/monitoring/.git/config" in install
+
+
 def test_the_credentials_file_is_readable_by_the_service_that_needs_it():
     """Owned root:root at mode 600 it is not, and telegraf does not fail
     loudly: it logs one permission line, starts anyway, and runs with no

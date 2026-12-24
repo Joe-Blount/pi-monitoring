@@ -116,20 +116,46 @@ sudo /opt/monitoring/deploy/install.sh <site> <node>
 ```
 
 If the repository is private, a plain clone on the machine fails with an
-authentication prompt and no checkout. Two ways round it:
+authentication prompt and no checkout. Two ways round it.
+
+A read-only token, stored once for root's git and used by every later fetch.
+It is read from the terminal the same way the InfluxDB token is in step 4, so
+it never reaches a command line, a process list or shell history, and the
+clone URL carries no secret:
 
 ```
-# a read-only token, which also serves every later git pull
-sudo git clone https://<token>@github.com/<owner>/<repo> /opt/monitoring
+read -s -p "paste read-only git token: " T; echo
+T="${T//[[:space:]]/}"
+sudo git config --global credential.helper store
+printf 'protocol=https\nhost=github.com\nusername=x-access-token\npassword=%s\n\n' "$T" \
+    | sudo git credential approve
+unset T
+sudo chmod 600 /root/.git-credentials
+sudo git clone https://github.com/<owner>/<repo> /opt/monitoring
+```
 
-# or copy from a machine that already has it, needing no credentials and
-# no uplink
+`printf` is a shell builtin, so the token is not an argument of any process.
+The store helper keeps it in plain text in `/root/.git-credentials`, mode 600,
+readable by root alone. `/opt/monitoring/.git/config` then holds only the plain
+URL. It is mode 644 and anyone on the machine can read it, so a token must
+never be written into the remote URL there. Check with
+`sudo git -C /opt/monitoring remote -v`, which must show no token. If it shows
+one, store the token as above and then put the plain URL back:
+
+```
+sudo git -C /opt/monitoring remote set-url origin https://github.com/<owner>/<repo>
+```
+
+Or copy from a machine that already has it, needing no credentials and no
+uplink:
+
+```
 rsync -a ~/path/to/repo/ <user>@<machine>:/tmp/monitoring/
 ```
 
-A token scoped to one repository with read access to contents is enough. It is
-stored in plain text in the clone's config, which is why it should be read-only
-and scoped to one repository.
+A token scoped to one repository with read access to contents is enough. Keep
+it read-only and scoped to one repository, because it sits on the card in
+plain text.
 
 The script does not care where the files are. If it runs from anywhere other
 than `/opt/monitoring`, it symlinks its own location there, so a copy in a home
