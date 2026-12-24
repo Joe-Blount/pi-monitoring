@@ -20,7 +20,7 @@ import math
 import os
 
 from monitoring import duration
-from monitoring.control import files
+from monitoring.control import balance, files
 
 STATES = ("on", "off")
 
@@ -287,6 +287,65 @@ def set_auto_off(name, enabled, path=None, known=None):
             names.pop(name, None)
         return dict(switches, auto_off=names)
     _change(path, change)
+
+
+def start_push(started, longest, path=None, last_balance_time=None):
+    """Start a push to top balance at `started`, to last `longest` seconds
+    at most.
+
+    Returns the push in force afterwards. One already stored that still
+    runs is kept as it is, so asking twice does not move the end of the
+    first. One that has ended, at its end or at a top balance recorded at
+    `last_balance_time`, is replaced.
+
+    Only a caller that trusts its clock may ask: the end is a wall time.
+    """
+    for value in (started, longest):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value)):
+            raise OverrideError("a push must carry a finite start and length")
+    if longest <= 0:
+        raise OverrideError("a push must last some time")
+    kept = {}
+
+    def change(switches):
+        held = switches.get("balance_push")
+        state, _ = balance.push_status(held, last_balance_time, started,
+                                       True, longest)
+        if state != balance.RUNNING:
+            held = {"started_epoch": float(started),
+                    "expires_epoch": float(started) + float(longest)}
+        kept["push"] = held
+        return dict(switches, balance_push=held)
+    _change(path, change)
+    return kept["push"]
+
+
+def stop_push(path=None):
+    """End a push to top balance. Returns whether one was stored."""
+    kept = {}
+
+    def change(switches):
+        kept["push"] = switches.get("balance_push")
+        return dict(switches, balance_push=None)
+    _change(path, change)
+    return kept["push"] is not None
+
+
+def end_push_if_unchanged(seen, path=None):
+    """Remove the stored push only if the file still holds the one that was
+    read, so a push started again in between is kept.
+
+    Returns False when the file cannot be read, so the caller can try again,
+    and True otherwise."""
+    path = _path(path)
+    with _locked(path):
+        switches = files.read_switches(path)
+        if not switches["readable"]:
+            return False
+        if switches.get("balance_push") == seen:
+            files.write_switches(dict(switches, balance_push=None), path)
+        return True
 
 
 def expiry_for(text, now, what="the duration"):

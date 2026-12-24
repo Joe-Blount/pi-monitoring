@@ -1095,6 +1095,193 @@ def chins_status_table():
     return chart
 
 
+# Top balance, as the downstairs controller judges it from the Chins' cells.
+# See monitoring/control/balance.py and the balance block in
+# sites/blind1/downstairs.yaml. The figures are copied rather than read, and a
+# test holds them to the node file and to the controller.
+
+#: The highest cell must reach this many volts.
+CHINS_TOP_VOLTS = 3.50
+#: The spread between the highest and the lowest cell must be under this.
+CHINS_SPREAD_BELOW_MV = 10
+#: Both must hold this long, without a break.
+CHINS_HOLD_HOURS = 2
+#: A balance is due this many days after the last one.
+CHINS_BALANCE_DAYS = 15
+
+
+def chins_control(body):
+    """The downstairs controller's own fields, newest in the last ten
+    minutes, so a cell is empty once the controller stops publishing rather
+    than showing an old figure as current."""
+    return """\
+from(bucket: "raw")
+    |> range(start: -10m)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs" and r.device == "control",
+    )
+%s""" % body
+
+
+def chins_control_latest(field, scale=None):
+    convert = ("" if scale is None else
+               "    |> map(fn: (r) => ({r with _value: r._value * %s}))\n" % scale)
+    return chins_control("""\
+    |> filter(fn: (r) => r._field == "%s")
+    |> last()
+%s""" % (field, convert))
+
+
+CHINS_LAST_BALANCE = """\
+// When the Chins last reached top balance, in this browser's time. Empty when
+// none is recorded, or when the controller has not published for ten minutes.
+""" + chins_control("""\
+    |> filter(fn: (r) => r._field == "last_balance_time")
+    |> last()
+    |> map(fn: (r) => ({_time: time(v: int(v: r._value) * 1000000000), _value: r._value}))
+    |> keep(columns: ["_time"])
+""")
+
+CHINS_BALANCE_STATUS = """\
+// Top balance as the controller sees it, newest in the last ten minutes.
+// "due" is yes once the last top balance is more than %d days ago, or none is
+// recorded. "push" is on while the push to top balance runs, and "push left"
+// is the time before it ends on its own. "hold left" is the time the cells
+// still have to stay at the target, and "at target" says whether the newest
+// cell reading meets it. "read" is how long ago the controller published.
+
+import "math"
+
+ago = (t) => string(v: duration(v: (int(v: now()) - int(v: t)) / 1000000000 * 1000000000))
+
+latest = from(bucket: "raw")
+    |> range(start: -10m)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs" and r.device == "control"
+                and
+                (r._field == "balance_due" or r._field == "push_active"
+                    or
+                    r._field == "push_hours_left" or r._field == "hold_remaining_s"
+                    or
+                    r._field == "balance_target_met"),
+    )
+    |> last()
+
+states = latest
+    |> map(
+        fn: (r) =>
+            ({r with
+                _value:
+                    if r._field == "push_active" then
+                        if r._value > 0.5 then "on" else "off"
+                    else if r._field == "balance_due" or r._field == "balance_target_met" then
+                        if r._value > 0.5 then "yes" else "no"
+                    else if r._field == "push_hours_left" then
+                        string(v: math.round(x: r._value * 10.0) / 10.0) + " h"
+                    else
+                        string(v: int(v: math.ceil(x: r._value / 60.0))) + " min",
+            }),
+    )
+
+read = latest
+    |> group()
+    |> max(column: "_time")
+    |> map(fn: (r) => ({r with _field: "read", _value: ago(t: r._time) + " ago"}))
+
+union(tables: [states |> group(), read])
+    |> keep(columns: ["_measurement", "_field", "_value"])
+    |> pivot(rowKey: ["_measurement"], columnKey: ["_field"], valueColumn: "_value")
+""" % CHINS_BALANCE_DAYS
+
+CHINS_BALANCE_COLUMNS = [
+    ("read", "read"), ("balance_due", "due"), ("push_active", "push"),
+    ("push_hours_left", "push left"), ("hold_remaining_s", "hold left"),
+    ("balance_target_met", "at target"),
+]
+
+CHINS_HIGHEST_CELL = """\
+// The highest cell, from the pack, against the %.2f V top balance needs.
+
+cells = from(bucket: "raw")
+    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+    |> filter(fn: (r) => r._measurement == "blind1" and r.node == "downstairs" and r.device == "bms")
+    |> filter(fn: (r) => r._field == "cell_max_volts")
+    |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)
+
+highest = cells |> map(fn: (r) => ({r with _field: "highest cell"}))
+target = cells |> map(fn: (r) => ({r with _field: "target", _value: %.2f}))
+
+union(tables: [highest, target])
+    |> group(columns: ["_field"])
+    |> sort(columns: ["_time"])
+""" % (CHINS_TOP_VOLTS, CHINS_TOP_VOLTS)
+
+CHINS_HOLD = """\
+// The minutes the cells still have to hold at the top balance target, 0 while
+// no hold runs. A hold that starts again goes back up to %d hours.
+from(bucket: "raw")
+    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs" and r.device == "control"
+                and
+                r._field == "hold_remaining_s",
+    )
+    |> aggregateWindow(every: v.windowPeriod, fn: min, createEmpty: false)
+    |> map(fn: (r) => ({r with _value: r._value / 60.0, _field: "hold minutes left"}))
+""" % CHINS_HOLD_HOURS
+
+CHINS_PUSH = """\
+// 1 while the push to top balance ran for the whole window, and while the
+// cells met the top balance target for the whole window.
+from(bucket: "raw")
+    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)
+    |> filter(
+        fn: (r) =>
+            r._measurement == "blind1" and r.node == "downstairs" and r.device == "control"
+                and
+                (r._field == "push_active" or r._field == "balance_target_met"),
+    )
+    |> aggregateWindow(every: v.windowPeriod, fn: min, createEmpty: false)
+    |> map(fn: (r) => ({r with _field: if r._field == "push_active" then "push on" else "cells at target"}))
+    |> group(columns: ["_field"])
+    |> sort(columns: ["_time"])
+"""
+
+CHINS_BALANCE_NOTE = """\
+**Top balance** is the highest cell at %.2f V or more with the spread under
+%d mV, held for %d hours without a break. It is due %d days after the last
+one. An empty last top balance means none is recorded.
+
+The **push to top balance** holds load back until the pack gets there: the
+near cameras keep dawn and dusk only, the far cameras stay off, and the
+recorder goes off with the cameras. Start or stop it on the override page,
+or with `sudo control balance start`. It ends at top balance, or after five
+days.
+""" % (CHINS_TOP_VOLTS, CHINS_SPREAD_BELOW_MV, CHINS_HOLD_HOURS,
+       CHINS_BALANCE_DAYS)
+
+GREEN, AMBER, RED = "#34BB55", "#FFB94A", "#DC4E58"
+
+
+def text_threshold(below, at, value):
+    """Text colours: `below` under `value`, and `at` from it up."""
+    return [{"name": "base", "type": "text", "hex": below, "value": 0},
+            {"name": "c", "type": "text", "hex": at, "value": value}]
+
+
+def chins_last_balance_table():
+    chart = table("Last top balance", CHINS_LAST_BALANCE)
+    chart["timeFormat"] = "YYYY-MM-DD HH:mm"
+    chart["tableOptions"]["sortBy"] = "_time"
+    chart["fieldOptions"] = [{"fieldName": "_time",
+                              "displayName": "last top balance",
+                              "visible": True}]
+    return chart
+
+
 def build_chins():
     cells = [
         (0, 0, 2, 2, single("State of charge",
@@ -1119,6 +1306,29 @@ def build_chins():
         (0, 14, 6, 3, xy("Switches and protection", CHINS_SWITCHES, "")),
         (6, 14, 6, 3, xy("Current by pack (positive is charging)", PACK_CURRENT,
                          "A")),
+        (0, 17, 3, 2, chins_last_balance_table()),
+        (3, 17, 9, 2, status_table("Top balance", CHINS_BALANCE_STATUS, "read",
+                                   CHINS_BALANCE_COLUMNS)),
+        (0, 19, 3, 2, single(
+            "Days since top balance",
+            chins_control_latest("balance_days_since"), " days", 1,
+            colors=text_threshold(GREEN, RED, CHINS_BALANCE_DAYS))),
+        (3, 19, 3, 2, single(
+            "Highest cell (target %.2f V)" % CHINS_TOP_VOLTS,
+            chins_control_latest("balance_cell_max_volts"), " V", 3,
+            colors=text_threshold(AMBER, GREEN, CHINS_TOP_VOLTS))),
+        (6, 19, 3, 2, single(
+            "Cell spread (target under %d mV)" % CHINS_SPREAD_BELOW_MV,
+            chins_control_latest("balance_cell_spread_volts", "1000.0"), " mV",
+            colors=text_threshold(GREEN, AMBER, CHINS_SPREAD_BELOW_MV))),
+        (9, 19, 3, 2, single(
+            "Hold left (of %d h)" % CHINS_HOLD_HOURS,
+            chins_control_latest("hold_remaining_s", "(1.0 / 60.0)"), " min")),
+        (0, 21, 4, 3, xy("Highest cell against the top balance target",
+                         CHINS_HIGHEST_CELL, "V")),
+        (4, 21, 4, 3, xy("Top balance hold", CHINS_HOLD, "min")),
+        (8, 21, 4, 3, xy("Push to top balance", CHINS_PUSH, "")),
+        (0, 24, 12, 2, note("About top balance", CHINS_BALANCE_NOTE)),
     ]
     return dashboard(
         "blind1-chins", "Blind1 Chins",

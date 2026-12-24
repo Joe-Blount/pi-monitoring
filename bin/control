@@ -14,6 +14,9 @@
     control shedding off
     control shedding status
     control clear-lockout <load>
+    control balance start
+    control balance stop
+    control balance status
 
 `run` is the long-running service a systemd unit starts. `once` is a single
 pass of the same thing, for a person standing at the machine. `dry-run` is
@@ -49,8 +52,8 @@ sys.path.insert(
 from monitoring import config, duration                    # noqa: E402
 from monitoring import drivers as driver_registry           # noqa: E402
 from monitoring.control import (                            # noqa: E402
-    clock, decide, files, levels, location, loop, override, relay, spec,
-    sun)
+    balance, clock, decide, files, levels, location, loop, override, relay,
+    spec, sun)
 
 DEFAULT_NODE = "/etc/monitoring/node.yaml"
 
@@ -71,6 +74,7 @@ PUBLISHED_VAR = "MONITORING_PUBLISHED"
 HIGH_WATER_VAR = "MONITORING_HIGH_WATER"
 LATCHES_VAR = "MONITORING_LATCHES"
 SWITCHES_VAR = "MONITORING_SWITCHES"
+BALANCE_VAR = "MONITORING_BALANCE"
 
 #: The readings the controller acts on. Overridable for the same reason as
 #: the three above, and it is the one that makes a dry run worth running
@@ -180,6 +184,9 @@ def _build_machine(node, relays=None):
         published_path=os.environ.get(PUBLISHED_VAR),
         high_water_path=os.environ.get(HIGH_WATER_VAR),
         latch_path=os.environ.get(LATCHES_VAR) or files.LATCHES,
+        balance_path=_balance_path(),
+        end_push=lambda seen: override.end_push_if_unchanged(
+            seen, path=_switches_path()),
         boot=os.environ.get(BOOT_VAR))
 
 
@@ -449,6 +456,10 @@ def _switches_path():
     return os.environ.get(SWITCHES_VAR)
 
 
+def _balance_path():
+    return os.environ.get(BALANCE_VAR) or files.BALANCE
+
+
 def _expiry_text(expires, now, zone):
     """One override's expiry, written the way it was set.
 
@@ -645,16 +656,11 @@ def _pick_level(name, words, held):
         raise override.OverrideError(
             "%r has no levels to hold; the loads that do are %s"
             % (name, ", ".join(sorted(held)) or "none"))
-    wanted = " ".join(words.split()).lower()
-    for level, text in held[name]:
-        if text.lower() == wanted:
-            return level, text
     # The start of the words is enough when it names one level only, so
     # "day only" picks "Day only (on 05:00 to 22:00, off at night)".
-    starts = [(level, text) for level, text in held[name]
-              if wanted and text.lower().startswith(wanted)]
-    if len(starts) == 1:
-        return starts[0]
+    found = levels.find(words, held[name])
+    if found is not None:
+        return found
     raise override.OverrideError(
         "%r is not one of the levels for %s: %s" % (
             words, name, "; ".join(text for _, text in held[name])))
@@ -763,6 +769,112 @@ def cmd_shedding(args):
     return 0
 
 
+# -- top balance --------------------------------------------------------------
+
+def _balance_block(path):
+    """The node's top balance block, or None when it has none."""
+    node = config.load(path, known_drivers=driver_registry.names())
+    return spec.load_balance(node, spec.load_control(node))
+
+
+def _when(epoch, zone):
+    """A wall time in the site's zone, or as the epoch when the zone cannot
+    be read."""
+    if zone is None:
+        return "%.0f (epoch seconds; the location file cannot be read)" % epoch
+    return datetime.datetime.fromtimestamp(epoch, zone).strftime(
+        "%Y-%m-%d %H:%M")
+
+
+def cmd_balance(args):
+    if args.balance_action == "stop":
+        # Always allowed, and without the node file: ending a push only ever
+        # gives load back to the rules without it.
+        ended = override.stop_push(path=_switches_path())
+        sys.stdout.write("push to top balance: %s\n"
+                         % ("stopped" if ended else "none was running"))
+        return 0
+    try:
+        block = _balance_block(args.node)
+    except (config.ConfigError, spec.SpecError) as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 2
+    if block is None:
+        sys.stderr.write("%s has no balance block, so nothing tracks top "
+                         "balance here\n" % args.node)
+        return 2
+    pushing = block["push"]
+    try:
+        zone = location.read()["zone"]
+    except location.LocationError:
+        zone = None
+
+    if args.balance_action == "start":
+        if pushing is None:
+            sys.stderr.write("the balance block in %s has no push, so there is "
+                             "nothing to start\n" % args.node)
+            return 2
+        # The end is a wall time, and one read from a clock that is not
+        # trusted can be hours or years out.
+        trust = clock.assess_here(os.environ.get(HIGH_WATER_VAR))
+        if not trust:
+            sys.stderr.write(
+                "the clock on this machine is not trusted (%s), so the end of "
+                "a push cannot be placed; start it once the clock is "
+                "trusted\n" % trust.reason)
+            return 2
+        now = time.time()
+        held = override.start_push(
+            now, pushing["longest"], path=_switches_path(),
+            last_balance_time=files.read_balance(_balance_path())[
+                "last_balance_time"])
+        sys.stdout.write("push to top balance: running until %s\n" % _when(
+            min(held["expires_epoch"],
+                held["started_epoch"] + pushing["longest"]), zone))
+        for phrase in balance.describe(pushing):
+            sys.stdout.write("    %s\n" % phrase)
+        return 0
+
+    # status
+    now = time.time()
+    trusted = bool(clock.assess_here(os.environ.get(HIGH_WATER_VAR)))
+    last = files.read_balance(_balance_path())["last_balance_time"]
+    if last is None:
+        sys.stdout.write("last top balance: none recorded\n")
+    elif trusted:
+        sys.stdout.write("last top balance: %s, %.1f days ago\n" % (
+            _when(last, zone), max(0.0, (now - last) / 86400.0)))
+    else:
+        sys.stdout.write("last top balance: %s\n" % _when(last, zone))
+    if last is None or trusted:
+        sys.stdout.write("top balance: %s\n" % (
+            "due" if balance.balance_due(last, now) else "not due"))
+    else:
+        sys.stdout.write("top balance: cannot tell whether one is due; the "
+                         "clock is not trusted\n")
+    switches = _read_switches()
+    if pushing is None:
+        state, end = balance.NONE, None
+    else:
+        state, end = balance.push_status(switches.get("balance_push"), last,
+                                         now, trusted, pushing["longest"])
+    if state == balance.RUNNING:
+        sys.stdout.write("push to top balance: running until %s%s\n" % (
+            _when(end, zone),
+            ", %.1f hours left" % max(0.0, (end - now) / 3600.0) if trusted
+            else "; the clock is not trusted, so it holds until it is"))
+        for phrase in balance.describe(pushing):
+            sys.stdout.write("    %s\n" % phrase)
+    elif state == balance.REACHED:
+        sys.stdout.write("push to top balance: ended, top balance reached\n")
+    elif state == balance.EXPIRED:
+        sys.stdout.write("push to top balance: ended at %s, its longest\n"
+                         % _when(end, zone))
+    else:
+        sys.stdout.write("push to top balance: none\n")
+    return 0
+
+
 # -- argument parsing ---------------------------------------------------------
 
 def _add_node_argument(subparser):
@@ -845,6 +957,17 @@ def build_parser():
     shedding_sub.add_parser(
         "status", help="whether shedding is on and any override's expiry")
 
+    balance_p = subparsers.add_parser(
+        "balance", help="start, stop, or report the push to top balance")
+    balance_sub = balance_p.add_subparsers(
+        dest="balance_action", required=True)
+    for action, words in (
+            ("start", "hold load back until the pack reaches top balance"),
+            ("stop", "end the push to top balance"),
+            ("status", "when the pack last reached top balance, whether one "
+                       "is due, and the push")):
+        _add_node_argument(balance_sub.add_parser(action, help=words))
+
     return parser
 
 
@@ -866,6 +989,8 @@ def main(argv=None):
         return cmd_auto_off(args)
     if args.command == "clear-lockout":
         return cmd_clear_lockout(args)
+    if args.command == "balance":
+        return cmd_balance(args)
     parser.error("unknown command %r" % args.command)  # pragma: no cover
 
 

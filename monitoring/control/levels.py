@@ -133,6 +133,22 @@ def choices(ladder):
     return out
 
 
+def find(words, offered):
+    """The (level, words) of `offered` that a person's words name, or None.
+
+    Read as the words the page shows, ignoring case and runs of spaces. The
+    start of the words is enough when it names one level only, so "dawn and
+    dusk" names "Dawn and dusk only (...)".
+    """
+    wanted = " ".join(str(words).split()).lower()
+    for level, text in offered:
+        if text.lower() == wanted:
+            return level, text
+    starts = [(level, text) for level, text in offered
+              if wanted and text.lower().startswith(wanted)]
+    return starts[0] if len(starts) == 1 else None
+
+
 def valid(level, tiers):
     """Whether a stored level is one these steps have: a whole number from
     one to the count of steps. A boolean or a fraction is not."""

@@ -23,7 +23,9 @@ loop.
 **Switches**, on the card. An override and the shedding enable have to survive
 a reboot, or disabling shedding and then losing power would quietly re-enable
 it. Written only when an operator types a command, so a handful of writes a
-year.
+year. A push to top balance is kept here too.
+
+**The last top balance**, on the card, written only when a balance completes.
 
 Monotonic stamps and the boot identity
 --------------------------------------
@@ -42,6 +44,8 @@ kept beside it for the things that genuinely span boots.
 import json
 import os
 import time
+
+from monitoring.control import balance
 
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 
@@ -65,6 +69,9 @@ PERSIST_DIR = "/var/lib/monitoring"
 SWITCHES = os.path.join(PERSIST_DIR, "switches.json")
 HIGH_WATER = os.path.join(PERSIST_DIR, "clock-high-water.json")
 LATCHES = os.path.join(PERSIST_DIR, "control-latches.json")
+#: When the monitored pack last reached top balance. See
+#: monitoring/control/balance.py.
+BALANCE = os.path.join(PERSIST_DIR, "top-balance.json")
 
 
 #: Every path below is resolved when the function is called, never bound as a
@@ -280,6 +287,34 @@ def write_latches(latches, path=None):
                durable=True)
 
 
+# -- the last top balance -----------------------------------------------------
+
+def read_balance(path=None):
+    """When the monitored pack last reached top balance, as
+    {"last_balance_time": epoch seconds}, or None for that time when none is
+    recorded.
+
+    A missing file, a damaged one and one whose time is not a finite number
+    all read as none recorded. The caller then treats a balance as due,
+    which is the side to err on: a balance too soon costs a charge held at
+    the top, and one missed lets the cells drift.
+    """
+    record = read_json(BALANCE if path is None else path) or {}
+    value = record.get("last_balance_time")
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or value != value or value in (float("inf"), float("-inf"))):
+        value = None
+    return {"last_balance_time": None if value is None else float(value)}
+
+
+def write_balance(last_balance_time, path=None):
+    """Record the last top balance on the card. Readable by all, since the
+    page and the command line read it as well as the controller."""
+    write_json(BALANCE if path is None else path,
+               {"last_balance_time": float(last_balance_time)}, mode=0o644,
+               durable=True)
+
+
 # -- the clock's high-water mark --------------------------------------------
 
 def read_high_water(path=None):
@@ -343,11 +378,13 @@ def note_high_water(epoch, path=None):
 # -- switches ---------------------------------------------------------------
 
 def read_switches(path=None):
-    """The operator's overrides and the shedding enable.
+    """The operator's overrides, the shedding enable, the loads on auto off,
+    and a push to top balance, as `balance_push`, or None.
 
     An unreadable or damaged file reads as no override and shedding enabled,
     which is the state the system is in when nobody has touched it. Failing
-    closed here would let a corrupt file shed loads nobody asked to shed.
+    closed here would let a corrupt file shed loads nobody asked to shed. A
+    push that does not hold together reads as none, for the same reason.
     """
     parsed = read_json(SWITCHES if path is None else path)
     record = parsed or {}
@@ -358,15 +395,21 @@ def read_switches(path=None):
         "loads": loads if isinstance(loads, dict) else {},
         "auto_off": ({name: True for name, on in auto_off.items()
                       if on is True} if isinstance(auto_off, dict) else {}),
+        "balance_push": balance.push_entry(record.get("balance_push")),
         "readable": parsed is not None,
     }
 
 
 def write_switches(switches, path=None):
     # Readable by all: the command line writes as root, and the controller
-    # and the override page read as telegraf.
-    write_json(SWITCHES if path is None else path, {
+    # and the override page read as telegraf. Durable, because a push to top
+    # balance and a force off are both kept here across a power cut.
+    record = {
         "shedding_enabled": bool(switches.get("shedding_enabled", True)),
         "loads": switches.get("loads") or {},
         "auto_off": switches.get("auto_off") or {},
-    }, mode=0o644)
+    }
+    if switches.get("balance_push") is not None:
+        record["balance_push"] = switches["balance_push"]
+    write_json(SWITCHES if path is None else path, record, mode=0o644,
+               durable=True)

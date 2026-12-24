@@ -215,6 +215,119 @@ force off keeps it off as before. The battery floor and the low-battery guard wo
 as they do for any load. The reason code is 13 while auto off holds the
 recorder off, and the reason names the time it comes back.
 
+## Top balance for the Chins pack
+
+The Chins pack's BMS bleeds its high cells only while the pack sits at the top
+of its charge. The cells come back together only on a charge that holds the
+pack there. The controller watches for that charge and records it.
+
+Top balance is reached when two things hold for 2 hours without a break:
+
+- The highest cell is at 3.50 V or more.
+- The spread between the highest and the lowest cell is under 10 mV.
+
+A fresh reading that fails either test starts the 2 hours again. A missing or
+stale reading neither counts nor starts the hours again. A gap of more than 10
+minutes since the last passing reading starts them again. The hours are
+measured between the readings themselves, so a reading the controller sees on
+many passes counts once.
+
+When the 2 hours complete, the controller records the time as the last top
+balance. It keeps the time on the card, in /var/lib/monitoring/top-balance.json,
+and writes the file only when a balance completes. A missing or damaged file
+reads as none recorded. A reboot keeps the record. A reboot does not keep a
+hold under way: the 2 hours start again after it.
+
+A top balance is due when the last one is more than 15 days ago, or when none
+is recorded. Exactly 15 days is not yet due.
+
+While the clock is not trusted, the controller times nothing and records
+nothing. The record is a wall time, and a time read from a clock nobody trusts
+cannot be placed.
+
+The figures are in the balance block of the node file. The 15 days are set
+in monitoring/control/balance.py. The downstairs node has this block:
+
+```yaml
+balance:
+  sources:
+    cell_max: {device: bms, field: cell_max_volts}
+    cell_spread: {device: bms, field: cell_spread_volts}
+  top_volts: 3.50
+  spread_below: 0.010
+  hold: 2h
+  stale_after: 10m
+  push:
+    longest: 5d
+    limit:
+      cameras_near: dawn and dusk only
+      cameras_far: "off"
+    auto_off: [nvr]
+```
+
+### The push to top balance
+
+The push holds load back so that the pack charges to the top and stays there.
+Start it by hand, on the override page or on the command line:
+
+```
+sudo control balance start
+sudo control balance stop
+sudo control balance status
+```
+
+The page shows a Top balance box. It gives the last top balance, whether one
+is due, the highest cell and the spread, and the time left in a hold. Its
+button starts or stops the push. Each load the push holds back says so.
+
+While the push runs:
+
+- The near cameras run at dawn and dusk only.
+- The far cameras stay off.
+- The recorder goes off while both camera groups are off, as auto off does.
+
+The push ends at the first of these:
+
+- Top balance is recorded.
+- 5 days pass. If the 5 days end while the controller is down, the push
+  ends when the controller starts again.
+- An operator stops it.
+
+The push only reduces load. The controller decides each load as it does
+without the push. The floor, the tiers, the low-battery guard, the overrides
+and the minimum times all apply. Then the push turns off a load that its limit
+does not let run at that time. It never turns a load on. An override cannot
+bring back a load that the push holds back. A load the push turns off gets
+past its minimum run time, as a force off does. A load the push lets run does
+not get past its minimum off time.
+
+The push does not change the overrides or the auto off box. When the push
+ends, the switches file applies as it stands:
+
+- An override still in force binds again.
+- An override that reached its end during the push has gone. It does not come
+  back.
+- An override set during the push stands.
+- Auto off is as its box says.
+
+A load the push turned off can wait out its minimum off time before it comes
+back.
+
+The push is kept in the switches file, with its start and its end. The
+controller works out on every pass whether it still runs, so a restart or a
+reboot does not lose it or leave it half applied. A push is started only on a
+trusted clock, because its end is a wall time. While the clock is not trusted
+a running push holds: the far cameras stay off, as a force off does. The
+dawn and dusk hours of the near cameras need the clock, so they are not
+applied then. Stopping a push is always allowed.
+
+The Chins dashboard shows the last top balance, the days since, whether one
+is due, the push and its hours left, the time left in the hold, and the
+highest cell and the spread against 3.50 V and 10 mV.
+
+The controller does not write to the charge controller. To reach the top, the
+charge controller's absorption must hold the pack at the top long enough.
+
 ## A reboot keeps the floor and tier latches
 
 The voltage floor and each charge tier hold a load off until the battery
@@ -584,7 +697,13 @@ them into Cloud with one command, see "Deploy the built dashboards" below.
   too hot or too cold to charge or discharge, over current, short circuit,
   a front end chip error, switches locked), the cells it is balancing, and
   how long ago it last answered. A switch reading OFF while an alarm shows
-  is the pack protecting itself.
+  is the pack protecting itself. The rows below it are top balance, as the
+  downstairs controller judges it: the last top balance in the browser's
+  time, whether one is due, the push to top balance and its hours left, the
+  time left in the hold, and the highest cell and the spread against 3.50 V
+  and 10 mV. These read the controller's newest figures in the last ten
+  minutes, so they are empty while it is not publishing. See "Top balance
+  for the Chins pack".
 - [blind1-victron.json](dashboards/blind1-victron.json): the blind's charge
   controller. The top row is the newest reading in the last ten minutes. The
   controller reports every thirty seconds, so an empty cell means it
@@ -1344,6 +1463,15 @@ the point with no `load` tag:
 | `runway_pick`, `runway_pick_text` | The lightest level whose lowest charge stays at or above the floor plus the margin, and what it does in words. `0` is nothing shed. |
 | `runway_shortfall` | `1.0` when no level keeps the floor and the margin. Then `runway_pick` is the deepest level, and its lowest charge says how far short it falls. |
 | `runway_solar_ah_0`, `runway_solar_ah_1`, `runway_solar_ah_2` | The amp-hours the forecast gives the bank: what is left of today, tomorrow and the day after. Compare each with the Victron's yield for the day to check the panel factor. |
+| `last_balance_time` | The epoch seconds of the last top balance. Absent while none is recorded. Only on a node with a `balance` block, like every field to `push_hours_left` below. |
+| `balance_days_since` | The days since the last top balance. Absent while none is recorded or the clock is not trusted. |
+| `balance_due` | `1.0` when a top balance is due: the last one is more than 15 days ago, or none is recorded. Absent while the clock is not trusted, unless none is recorded. |
+| `balance_target_met` | `1.0` when the newest fresh reading has the highest cell at the target or above and the spread under its limit. `0.0` otherwise. |
+| `hold_remaining_s` | The seconds the cells still have to hold at the target. `0.0` when no hold runs, and once the running one has completed. |
+| `balance_cell_max_volts`, `balance_cell_spread_volts` | The highest cell and the spread, in volts, as the controller read them. Absent without a fresh reading. |
+| `push_active` | `1.0` while the push to top balance runs. |
+| `push_ends_at` | The epoch seconds at which the push ends on its own. Absent while no push runs. |
+| `push_hours_left` | The hours until then. Absent while no push runs or the clock is not trusted. |
 | `published_age_seconds` | How long ago the controller wrote what the collector just read, measured by the collector. A loop that has wedged shows here as an age that keeps growing while every other field holds still. |
 
 When the controller has published nothing, or what it published is from a
@@ -1360,7 +1488,7 @@ a collector fault, never a load with nothing to say.
 | 1 | state of charge | A tier's percentage threshold is in effect. |
 | 2 | floor | A voltage floor tripped. This overrides every other rule, including an override and the shedding switch. |
 | 3 | holding stale | No reading can be trusted; holding the last known state rather than guessing. |
-| 4 | override | An operator forced this with `control override`. |
+| 4 | override | An operator forced this with `control override`, or the push to top balance holds it back. `reason` says which. |
 | 5 | shedding disabled | `control shedding off` is holding this load on despite its tiers. |
 | 6 | schedule suspended | A latched tier has a schedule, and the clock cannot be trusted to judge it. |
 | 7 | no reading | A fan or heater lacks a reading it needs. A CPU fan runs if it has had a reading since the machine booted, and stays off if it has not. A vent fan stops. A heater with no temperature to trust heats on production alone, and a heater with no fresh production reading does not heat unless a preheat lets it. |
