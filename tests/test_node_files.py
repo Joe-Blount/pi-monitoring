@@ -248,7 +248,11 @@ def known_driver_fields():
                                        "device_id": "28-3ce1d44326bf"}, {}).read(),
         "dht": DhtDriver("b", {"iio_root": str(fixtures / "iio"), "retries": 0},
                          {}).read(),
-        "vedirect": vedirect.normalize(dict(fx.SUNNY)),
+        # A frame's fields, and what the resident stream adds to them: the
+        # charger's settings and the outcome of the last write request.
+        "vedirect": dict(vedirect.normalize(dict(fx.SUNNY)), **{
+            field: 0.0 for field in [setting[0] for setting in vedirect.SETTINGS]
+            + list(vedirect.WRITE_FIELDS)}),
         "pi30": pi30.parse_qpigs(sunny),
         "rain_gauge": RainCounter(None, 0.011).fields(),
         "abc_bms": _abc_bms_fields(abc_bms, bms),

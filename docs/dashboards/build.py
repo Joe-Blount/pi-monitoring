@@ -1282,6 +1282,10 @@ VICTRON_SETTINGS_COLUMNS = [
     ("cfg_max_charge_a", "max A"),
     ("cfg_rebulk_offset_v", "re-bulk V"),
     ("cfg_temp_compensation_mv_k", "temp comp mV/K"),
+    # The last absorption time request the reader handled, and what came of
+    # it: 1 written, 0 failed, -1 refused, -2 skipped.
+    ("cfg_write_id", "write id"),
+    ("cfg_write_result", "write result"),
 ]
 
 VICTRON_DAILY = """\
