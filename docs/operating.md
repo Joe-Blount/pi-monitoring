@@ -724,8 +724,9 @@ them into Cloud with one command, see "Deploy the built dashboards" below.
 
 [docs/dashboards/deploy.py](dashboards/deploy.py) puts the built dashboards
 into InfluxDB Cloud. It never deploys a dashboard in docs/dashboards/cloud.
-It also skips a built dashboard that has the name of one of those. A deploy
-overwrites any edit made in Cloud to a built dashboard.
+It also skips a built dashboard that has the same name as a dashboard in
+docs/dashboards/cloud. A deploy overwrites any edit made in Cloud to a built
+dashboard.
 
 The command reads `INFLUX_HOST` and `INFLUX_WRITE_TOKEN` from the
 environment. It reads no file, and it takes no token from the command line.
@@ -773,8 +774,9 @@ For each dashboard, the command does these steps:
 - It asks Cloud for a dry run. The dry run must show this one dashboard and
   no other change. If not, the command skips the dashboard.
 - Before it changes a dashboard, it exports the live dashboard to a backup
-  file. The export must hold this one dashboard only, with one chart for
-  each cell of the live dashboard. If not, the command changes nothing.
+  file. The export must hold this one dashboard, with one chart for each
+  cell of the live dashboard. It can also hold the labels on the dashboard,
+  and nothing else. If not, the command changes nothing.
 - It updates a dashboard in a stack in place. The address of the dashboard
   does not change. The stack must hold only this dashboard, and it must know
   the dashboard by the `metadata.name` in the file. If not, the command
@@ -798,27 +800,37 @@ directory, and the line for each dashboard names its file.
 
 To restore a dashboard, import its backup file in the web interface:
 Dashboards, Create Dashboard, Import Dashboard. The file holds that one
-dashboard only. The import makes a separate dashboard. Then delete the
-dashboard that the backup replaces.
+dashboard, with the labels on it. The import makes a separate dashboard.
+Then delete the dashboard that the backup replaces. A dashboard restored
+through the web import can carry the metadata name of the export. The
+deploy can then skip it with "2 dashboards named". If it does, delete one
+copy by hand, then run the deploy again.
 
 **The two files.** To make the write token, open Load Data, API Tokens in
-InfluxDB Cloud, and make a custom API token. The token must be allowed to
-read the organization, and to read and write dashboards and the stack and
-template resources, as the Cloud token dialog names them. Without the read
-on the organization, Cloud refuses a change with "read:orgs ...
-unauthorized". The command gets the organization's id from the raw bucket.
-If it stops with "the token sees 0 organizations with a bucket named raw",
-allow the token to read that bucket too.
+InfluxDB Cloud, and make a custom API token. The token that works was made
+with read and write on the dashboards, stacks and templates resources, and
+with read on the raw bucket and on organizations, as the Cloud token dialog
+names them. The command gets the organization's id from the raw bucket.
+Without the read on organizations, Cloud refuses a change with "read:orgs
+... unauthorized".
 
-Make each file with mode 600 before a token goes in. This keeps each token
-off every command line and out of the shell history:
+The deploy command reads both files with sh. Put a value that holds spaces
+in single quotes, for example:
+
+```
+INFLUX_ORG='My Org'
+```
+
+A value must not hold a single quote. Make each file with mode 600 before a
+token goes in. This keeps each token off every command line and out of the
+shell history:
 
 ```
 sudo install -m 600 -o root -g root /dev/null /etc/monitoring/dashboards.env
 read -s -p "paste dashboard read token: " T; echo
 T="${T//[[:space:]]/}"
 { printf 'INFLUX_HOST=%s\n'  '<your host>'
-  printf 'INFLUX_ORG=%s\n'   '<your org>'
+  printf "INFLUX_ORG='%s'\n" '<your org>'
   printf 'INFLUX_TOKEN=%s\n' "$T"; } | sudo tee /etc/monitoring/dashboards.env >/dev/null
 sudo install -m 600 -o root -g root /dev/null /etc/monitoring/dashboards-write.env
 read -s -p "paste dashboard write token: " T; echo

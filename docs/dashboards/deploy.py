@@ -6,8 +6,8 @@
 With no names it deploys every dashboard file that build.py writes into this
 directory. A name is a file's name, with or without ".json", such as
 pi-health. The dashboards in cloud/ are made and changed in Cloud. This
-never deploys them, and it skips a built dashboard that has the name of one
-of them.
+never deploys them. It also skips a built dashboard that has the same name
+as a dashboard in cloud/.
 
 It reads INFLUX_HOST and INFLUX_WRITE_TOKEN from the environment, and no
 file. The token goes only into the Authorization header of each request. It
@@ -119,14 +119,15 @@ def urllib_transport(method, url, headers, data):
 def _error_text(raw, secret):
     """The useful part of an error reply, masked and then cut short enough
     for one line. Masking first means a cut cannot leave part of the token
-    behind."""
+    behind. The message is masked again once decoded, since JSON can spell
+    the token in escapes that the first pass does not see."""
     text = redact((raw or b"").decode("utf-8", "replace"), secret)
     try:
         reply = json.loads(text)
     except ValueError:
         reply = None
     if isinstance(reply, dict) and reply.get("message"):
-        text = str(reply["message"])
+        text = redact(str(reply["message"]), secret)
     text = " ".join(text.split())
     return text[:ERROR_TEXT] or "no message"
 
@@ -229,8 +230,15 @@ class Cloud:
         return len(_listed(self.call("GET", path), "cells", "GET " + path))
 
     def stacks(self, org_id):
-        return _listed(self.call("GET", "/api/v2/stacks", {"orgID": org_id}),
-                       "stacks", "GET /api/v2/stacks")
+        where = "GET /api/v2/stacks"
+        stacks = _listed(self.call("GET", "/api/v2/stacks", {"orgID": org_id}),
+                         "stacks", where)
+        for stack in stacks:
+            problem = stack_problem(stack)
+            if problem:
+                raise DeployError("%s: stack %s %s"
+                                  % (where, stack.get("id"), problem))
+        return stacks
 
     def apply(self, org_id, contents, dry_run, stack_id=None):
         body = {"dryRun": dry_run, "orgID": org_id,
@@ -341,12 +349,35 @@ class Plan:
     stack_id: str = ""
 
 
+def stack_problem(stack):
+    """Why a stack is not in the shape this reads, or None when it is. A
+    stack holds a list of one or more events. An event may hold a list of
+    resources, each an object. The event that makes a stack holds none, so
+    an event with no resources, or with null for them, is in shape."""
+    events = _dict(stack).get("events")
+    if not isinstance(events, list) or not events:
+        return "holds no events"
+    for event in events:
+        if not isinstance(event, dict):
+            return "holds an event that is not an object"
+        resources = event.get("resources")
+        if resources is None:
+            continue
+        if not (isinstance(resources, list)
+                and all(isinstance(item, dict) for item in resources)):
+            return "holds an event whose resources are not a list of objects"
+    return None
+
+
 def last_resources(stack):
-    """The resources a stack holds, from its latest event."""
-    events = _dict(stack).get("events") or []
-    if not events:
-        return []
-    return [_dict(item) for item in _dict(events[-1]).get("resources") or []]
+    """The resources a stack holds: those of its latest event that lists
+    resources. Events run oldest first. An event with no resources list
+    says nothing about them, so a stack with only such events holds none."""
+    for event in reversed(_dict(stack).get("events") or []):
+        resources = _dict(event).get("resources")
+        if isinstance(resources, list):
+            return [_dict(item) for item in resources]
+    return []
 
 
 def stacks_holding(stacks, dashboard_id):
@@ -420,21 +451,41 @@ def dry_run_problem(plan, reply):
     return None
 
 
-def made_by_apply(reply, old):
-    """The id of the dashboard an apply made and the id of its stack, each
-    None when the reply does not name it. An id of zeros stands for a
-    dashboard that does not exist, and two different ids name no one
-    dashboard."""
-    reply = _dict(reply)
+def reply_ids(reply):
+    """The dashboard ids an apply reply names, in its summary or its diff.
+    An id of zeros stands for a dashboard that does not exist, so it is
+    left out."""
     ids = set()
     for part in ("summary", "diff"):
-        for entry in _dict(reply.get(part)).get("dashboards") or []:
+        entries = _dict(_dict(reply).get(part)).get("dashboards")
+        for entry in entries if isinstance(entries, list) else []:
             value = _dict(entry).get("id")
-            if isinstance(value, str) and value.strip("0") and value != old:
+            if isinstance(value, str) and value.strip("0"):
                 ids.add(value)
-    stack = reply.get("stackID")
+    return ids
+
+
+def made_by_apply(reply, old):
+    """The id of the dashboard an apply made and the id of its stack, each
+    None when the reply does not name it. Two different ids name no one
+    dashboard."""
+    ids = reply_ids(reply) - {old}
+    stack = _dict(reply).get("stackID")
     return (ids.pop() if len(ids) == 1 else None,
             stack if isinstance(stack, str) and stack.strip("0") else None)
+
+
+def apply_problem(reply, dashboard_id=None):
+    """Why the reply to a real apply does not show a clean change, or None
+    when it does. It must hold no errors and, for an update, name the
+    dashboard it updated."""
+    errors = _dict(reply).get("errors")
+    if errors:
+        text = " ".join(json.dumps(errors).split())
+        return "the reply holds errors: %s" % text[:ERROR_TEXT]
+    if dashboard_id is not None and dashboard_id not in reply_ids(reply):
+        return "the reply does not name dashboard %s" % dashboard_id
+    return None
 
 
 # -- carrying it out ----------------------------------------------------------
@@ -477,16 +528,30 @@ class Backups:
 
 def export_problem(exported, name, cells):
     """Why an export is not a backup of the one live dashboard, or None
-    when it is. It must hold that dashboard and nothing else, with one
-    chart for each cell the live dashboard holds."""
+    when it is. It must hold that dashboard, with one chart for each cell
+    the live dashboard holds. Beside it, it may hold only the labels the
+    dashboard's associations name, which an export carries with it."""
     if not isinstance(exported, list):
         return "the export is not a template list"
-    if len(exported) != 1:
-        return "the export holds %d objects, not one" % len(exported)
-    item = _dict(exported[0])
-    if item.get("kind") != "Dashboard":
-        return "the export holds a %s, not a dashboard" % item.get("kind")
-    spec = _dict(item.get("spec"))
+    items = [_dict(item) for item in exported]
+    dashboards = [item for item in items if item.get("kind") == "Dashboard"]
+    if len(dashboards) != 1:
+        return "the export holds %d dashboards, not one" % len(dashboards)
+    (dashboard,) = dashboards
+    spec = _dict(dashboard.get("spec"))
+    associations = spec.get("associations")
+    named = {_dict(entry).get("name")
+             for entry in (associations if isinstance(associations, list) else [])
+             if _dict(entry).get("kind") == "Label"}
+    for item in items:
+        if item is dashboard:
+            continue
+        if item.get("kind") != "Label":
+            return "the export holds a %s beside the dashboard" % item.get("kind")
+        label = _dict(item.get("metadata")).get("name")
+        if label not in named:
+            return ("the export holds label %r, which the dashboard does not "
+                    "name" % label)
     if spec.get("name") != name:
         return "the export holds dashboard %r, not %r" % (spec.get("name"), name)
     charts = spec.get("charts")
@@ -509,12 +574,16 @@ def _back_up(cloud, template, plan, backups):
 def _update(cloud, org_id, template, plan, backup):
     dashboard = plan.dashboard_id
     try:
-        cloud.apply(org_id, template.contents, dry_run=False,
-                    stack_id=plan.stack_id)
+        reply = cloud.apply(org_id, template.contents, dry_run=False,
+                            stack_id=plan.stack_id)
     except DeployError as exc:
         return False, ("failed to apply, and the change may have landed: %s; "
                        "dashboard %s, stack %s; backup %s"
                        % (exc, dashboard, plan.stack_id, backup))
+    problem = apply_problem(reply, dashboard)
+    if problem:
+        return False, ("applied, but %s; dashboard %s, stack %s; backup %s"
+                       % (problem, dashboard, plan.stack_id, backup))
     try:
         cells = cloud.cells(dashboard)
     except DeployError as exc:
@@ -548,10 +617,15 @@ def _replace(cloud, org_id, template, plan, backup):
                        "backup %s" % (exc, old, backup))
     copy, stack = made_by_apply(reply, old)
 
-    def where():
-        return ("copy %s, stack %s; kept dashboard %s; backup %s"
-                % (copy or "unknown", stack or "unknown", old, backup))
+    def where(kept=True):
+        return ("copy %s, stack %s; %s; backup %s"
+                % (copy or "unknown", stack or "unknown",
+                   "kept dashboard %s" % old if kept else
+                   "the old dashboard %s may be gone" % old, backup))
 
+    problem = apply_problem(reply)
+    if problem:
+        return False, "applied, but %s; %s" % (problem, where())
     try:
         if copy is None:
             copy = _find_copy(cloud, org_id, template.name, old)
@@ -566,7 +640,7 @@ def _replace(cloud, org_id, template, plan, backup):
         cloud.delete_dashboard(old)
     except DeployError as exc:
         return False, ("applied, but deleting dashboard %s failed: %s; %s"
-                       % (old, exc, where()))
+                       % (old, exc, where(kept=False)))
     return True, ("replaced dashboard %s with %s, in stack %s; backup %s"
                   % (old, copy, stack or "unknown", backup))
 
@@ -627,6 +701,22 @@ def main(argv=None, environ=None, transport=urllib_transport,
     host = environ.get("INFLUX_HOST", "").strip()
     token = environ.get("INFLUX_WRITE_TOKEN", "")
 
+    # These refusals print constant text, unmasked. Masking with a token
+    # that fails these checks, such as a single space, would garble them.
+    if not host or not token:
+        print("set INFLUX_HOST and INFLUX_WRITE_TOKEN in the environment",
+              file=sys.stderr)
+        return 2
+    if not clean_token(token):
+        print("INFLUX_WRITE_TOKEN holds whitespace or a control character; "
+              "write the token into its file again without them",
+              file=sys.stderr)
+        return 2
+    if not host.startswith("https://"):
+        print("INFLUX_HOST must start with https://, so that the token goes "
+              "out encrypted", file=sys.stderr)
+        return 2
+
     def say(text, stream=None):
         print(redact(text, token), file=stream or sys.stdout)
 
@@ -638,18 +728,6 @@ def main(argv=None, environ=None, transport=urllib_transport,
         return 2
     if not paths:
         say("%s holds no built dashboard to deploy" % directory, sys.stderr)
-        return 2
-    if not host or not token:
-        say("set INFLUX_HOST and INFLUX_WRITE_TOKEN in the environment",
-            sys.stderr)
-        return 2
-    if not clean_token(token):
-        say("INFLUX_WRITE_TOKEN holds whitespace or a control character; "
-            "write the token into its file again without them", sys.stderr)
-        return 2
-    if not host.startswith("https://"):
-        say("INFLUX_HOST must start with https://, so that the token goes "
-            "out encrypted", sys.stderr)
         return 2
 
     cloud = Cloud(host, token, transport, sleep)

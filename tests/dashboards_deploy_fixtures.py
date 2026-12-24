@@ -9,6 +9,8 @@ Seen from Cloud itself:
 - An apply with no stack answers HTTP 201 and carries a stackID.
 - A dry run carries diff.dashboards, each entry with a stateStatus, which is
   "exists" for a dashboard the stack already holds.
+- A stack's events run oldest first. The event that makes a stack holds no
+  resources, and a later event holds what the stack was given.
 
 Taken from the template service of the open source InfluxDB, and not seen
 from Cloud:
@@ -19,7 +21,9 @@ from Cloud:
 - The other keys of diff and summary, all empty lists for a template that
   holds one dashboard.
 - An export that names one dashboard by its id and no organization holds
-  that one dashboard only.
+  that one dashboard only, with a Label object for each label on it, named
+  in the dashboard's associations.
+- Whether a stack event with no resources leaves the key out or holds null.
 """
 
 ZERO_ID = "0000000000000000"
@@ -31,20 +35,31 @@ DIFF_KINDS = ("buckets", "checks", "labels", "labelMappings",
 SUMMARY_KINDS = DIFF_KINDS + ("missingEnvs", "missingSecrets")
 
 
-def dashboard_object(meta_name, name, charts):
-    """One dashboard as a template holds it."""
+def dashboard_object(meta_name, name, charts, labels=()):
+    """One dashboard as a template holds it. A label on it is named in its
+    associations by the label's own metadata name."""
+    spec = {"name": name, "description": "",
+            "charts": [{"kind": "Markdown", "name": "Name this Cell",
+                        "note": "cell %d" % n, "height": 1, "width": 1,
+                        "xPos": 0, "yPos": n} for n in range(charts)]}
+    if labels:
+        spec["associations"] = [{"kind": "Label", "name": label}
+                                for label in labels]
     return {"apiVersion": "influxdata.com/v2alpha1", "kind": "Dashboard",
+            "metadata": {"name": meta_name}, "spec": spec}
+
+
+def label_object(meta_name):
+    """A label, as an export of a dashboard that carries it holds it."""
+    return {"apiVersion": "influxdata.com/v2alpha1", "kind": "Label",
             "metadata": {"name": meta_name},
-            "spec": {"name": name, "description": "",
-                     "charts": [{"kind": "Markdown", "name": "Name this Cell",
-                                 "note": "cell %d" % n, "height": 1,
-                                 "width": 1, "xPos": 0, "yPos": n}
-                                for n in range(charts)]}}
+            "spec": {"name": meta_name, "color": "#326BBA"}}
 
 
-def export_reply(meta_name, name, charts):
-    """An export of one dashboard."""
-    return [dashboard_object(meta_name, name, charts)]
+def export_reply(meta_name, name, charts, labels=()):
+    """An export of one dashboard, with the labels it carries."""
+    return ([label_object(label) for label in labels]
+            + [dashboard_object(meta_name, name, charts, labels)])
 
 
 def org_wide_export(meta_name, name, charts):

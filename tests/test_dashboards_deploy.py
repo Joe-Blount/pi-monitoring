@@ -77,6 +77,8 @@ class FakeCloud:
         self.exporter = None
         #: Called after a real apply, to change what Cloud holds.
         self.after_apply = None
+        #: A function of the reply to a real apply that gives the reply sent.
+        self.edit_reply = None
         #: (method, path) -> (status, body), for every such request, or a
         #: list of them, one for each request until it runs out.
         self.fail = {}
@@ -98,8 +100,11 @@ class FakeCloud:
         if stack:
             resources = [{"kind": "Dashboard", "resourceID": dashboard_id,
                           "templateMetaName": meta}] + list(extra)
+            # As in Cloud, the event that makes a stack holds no resources,
+            # and a later event holds what the stack was given.
             self.stacks.append({"id": stack, "orgID": ORG, "events": [
-                {"eventType": "create", "resources": resources}]})
+                {"eventType": "create"},
+                {"eventType": "update", "resources": resources}]})
 
     def named(self, name):
         return [d for d in self.dashboards.values() if d["name"] == name]
@@ -144,9 +149,18 @@ class FakeCloud:
         status, reply = self._route(method, parts.path, query, body)
         return status, b"" if reply is None else json.dumps(reply).encode()
 
+    @staticmethod
+    def _held(stack):
+        """What a stack holds, as Cloud reads it: the resources of its latest
+        event that lists any."""
+        for event in reversed(stack["events"]):
+            if isinstance(event.get("resources"), list):
+                return event["resources"]
+        return []
+
     def _meta_of(self, dashboard_id):
         for stack in self.stacks:
-            for resource in stack["events"][-1]["resources"]:
+            for resource in self._held(stack):
                 if resource["resourceID"] == dashboard_id:
                     return resource["templateMetaName"]
         return "exported-name"
@@ -200,7 +214,7 @@ class FakeCloud:
         held = None
         if stack_id:
             (stack,) = [s for s in self.stacks if s["id"] == stack_id]
-            held = stack["events"][-1]["resources"][0]["resourceID"]
+            held = self._held(stack)[0]["resourceID"]
         if body["dryRun"]:
             if self.dry_run_diff is not None:
                 return 200, {"diff": self.dry_run_diff, "summary": {}}
@@ -225,6 +239,8 @@ class FakeCloud:
                                    made_id=made if named else None)
         if self.after_apply is not None:
             self.after_apply()
+        if self.edit_reply is not None:
+            reply = self.edit_reply(reply)
         return 201, reply
 
 
@@ -276,6 +292,7 @@ def test_the_live_dashboard_is_backed_up_before_it_changes(fake, tmp_path):
         ("/api/v2/templates/apply", False))
     (export,) = fake.requests("POST", "/api/v2/templates/export")
     assert export["body"] == {"resources": [{"kind": "Dashboard", "id": "d1"}]}
+    assert stat.S_IMODE(backups.stat().st_mode) == 0o700
     (backup,) = backups.iterdir()
     assert stat.S_IMODE(backup.stat().st_mode) == 0o600
     (item,) = json.loads(backup.read_text())
@@ -312,13 +329,21 @@ def test_without_a_backup_dir_the_backups_go_under_the_temporary_directory_with_
 
 @pytest.mark.parametrize("exporter, reason", [
     (lambda d: fx.org_wide_export("pi-health", d["name"], len(d["cells"])),
-     "the export holds 5 objects, not one"),
+     "the export holds 2 dashboards, not one"),
     (lambda d: fx.export_reply("x", d["name"], 1) * 2,
-     "the export holds 2 objects, not one"),
-    (lambda d: [], "the export holds 0 objects, not one"),
+     "the export holds 2 dashboards, not one"),
+    (lambda d: [], "the export holds 0 dashboards, not one"),
     (lambda d: {"kind": "Dashboard"}, "the export is not a template list"),
     (lambda d: [dict(fx.dashboard_object("x", d["name"], 1), kind="Bucket")],
-     "the export holds a Bucket, not a dashboard"),
+     "the export holds 0 dashboards, not one"),
+    (lambda d: fx.export_reply("x", d["name"], 1) + [
+        fx.org_wide_export("x", d["name"], 1)[0]],
+     "the export holds a Bucket beside the dashboard"),
+    (lambda d: fx.export_reply("x", d["name"], 1) + [fx.label_object("loose")],
+     "the export holds label 'loose', which the dashboard does not name"),
+    (lambda d: fx.export_reply("x", d["name"], 1, labels=["solar"])
+     + [fx.label_object("loose")],
+     "the export holds label 'loose', which the dashboard does not name"),
     (lambda d: fx.export_reply("x", "Some other name", 1),
      "the export holds dashboard 'Some other name'"),
     (lambda d: fx.export_reply("x", d["name"], len(d["cells"]) + 1),
@@ -337,6 +362,27 @@ def test_a_backup_that_is_not_exactly_the_one_dashboard_changes_nothing(
     out = _out(capsys)
     assert "pi-health: failed to back up dashboard d1, so changed nothing" in out
     assert reason in out
+
+
+@pytest.mark.parametrize("labels", [["solar"], ["solar", "blind"]])
+def test_a_backup_keeps_the_labels_the_dashboard_names(fake, tmp_path, labels):
+    _in_stack(fake)
+    fake.exporter = lambda d: fx.export_reply("x", d["name"], 1, labels)
+    backups = tmp_path / "b"
+
+    assert _run(fake, "--backup-dir", str(backups), "pi-health") == 0
+
+    (backup,) = backups.iterdir()
+    kinds = sorted(item["kind"] for item in json.loads(backup.read_text()))
+    assert kinds == ["Dashboard"] + ["Label"] * len(labels)
+
+
+def test_a_dashboard_whose_labels_the_export_leaves_out_is_backed_up(
+        fake, tmp_path):
+    _in_stack(fake)
+    fake.exporter = lambda d: fx.export_reply("x", d["name"], 1, ["solar"])[1:]
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 0
 
 
 def test_a_live_dashboard_read_without_its_cells_changes_nothing(
@@ -390,6 +436,38 @@ def test_an_update_whose_apply_fails_says_the_change_may_have_landed(
     assert "pi-health: failed to apply, and the change may have landed" in out
     assert "HTTP 500: failed to apply: read:orgs/%s is unauthorized" % ORG in out
     assert "dashboard d1, stack s1; backup pi-health-d1.json" in out
+
+
+def _with_errors(reply):
+    return dict(reply, errors=[{"kind": "Dashboard", "reason": "bad chart"}])
+
+
+def _naming_nothing(reply):
+    return dict(reply, summary={"dashboards": []}, diff={"dashboards": []})
+
+
+@pytest.mark.parametrize("edit, reason", [
+    (_with_errors, 'the reply holds errors: [{"kind": "Dashboard", "reason": '
+                   '"bad chart"}]'),
+    (_naming_nothing, "the reply does not name dashboard d1"),
+])
+def test_an_update_whose_reply_is_not_clean_is_reported(
+        fake, tmp_path, capsys, edit, reason):
+    _in_stack(fake)
+    fake.edit_reply = edit
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
+
+    assert ("pi-health: applied, but %s; dashboard d1, stack s1; backup "
+            "pi-health-d1.json" % reason) in _out(capsys)
+
+
+def test_an_update_reply_that_names_the_dashboard_in_its_diff_only_is_clean(
+        fake, tmp_path):
+    _in_stack(fake)
+    fake.edit_reply = lambda reply: dict(reply, summary={"dashboards": []})
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 0
 
 
 # -- replacing a dashboard in no stack ----------------------------------------
@@ -485,10 +563,25 @@ def test_a_failed_delete_is_reported_with_both_dashboards(
 
     assert _run(fake, "--backup-dir", str(tmp_path / "b"), "garage-sok") == 1
 
+    out = _out(capsys)
     assert ("garage-sok: applied, but deleting dashboard d1 failed: DELETE "
             "/api/v2/dashboards/d1: HTTP 403: write:dashboards denied; copy "
-            "made1, stack stack-made1; kept dashboard d1; backup "
-            "garage-sok-d1.json") in _out(capsys)
+            "made1, stack stack-made1; the old dashboard d1 may be gone; "
+            "backup garage-sok-d1.json") in out
+    assert "kept dashboard d1" not in out
+
+
+def test_a_replacement_whose_reply_holds_errors_keeps_the_old_dashboard(
+        fake, tmp_path, capsys):
+    fake.add("d1", _name("garage-sok"))
+    fake.edit_reply = _with_errors
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "garage-sok") == 1
+
+    assert "d1" in fake.dashboards
+    assert fake.requests("DELETE") == []
+    assert ("garage-sok: applied, but the reply holds errors: " in
+            _out(capsys))
 
 
 def test_a_replacement_whose_apply_fails_says_the_change_may_have_landed(
@@ -583,6 +676,91 @@ def test_a_dashboard_in_two_stacks_is_skipped(fake, tmp_path, capsys):
     assert "pi-health: skipped: dashboard d1 is in 2 stacks" in _out(capsys)
 
 
+def _resource(dashboard_id, meta, kind="Dashboard"):
+    return {"kind": kind, "resourceID": dashboard_id, "templateMetaName": meta}
+
+
+def test_a_stack_is_read_from_its_latest_event_that_holds_resources(
+        fake, tmp_path, capsys):
+    fake.add("d1", _name("pi-health"))
+    fake.stacks.append({"id": "s1", "events": [
+        {"eventType": "create", "resources": []},
+        {"eventType": "update", "resources": [_resource("d1", "older-name")]},
+        {"eventType": "update",
+         "resources": [_resource("d1", _meta("pi-health"))]},
+        {"eventType": "update", "resources": None}]})
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 0
+
+    assert {b.get("stackID") for b in fake.applies()} == {"s1"}
+    assert "pi-health: updated dashboard d1 in place, in stack s1" in (
+        _out(capsys))
+
+
+@pytest.mark.parametrize("events", [
+    [{"eventType": "create"}],
+    [{"eventType": "create", "resources": None}],
+    [{"eventType": "create"}, {"eventType": "update", "resources": []}],
+])
+def test_a_stack_whose_events_hold_no_resources_holds_nothing(events):
+    stack = {"id": "s1", "events": events}
+
+    assert deploy.stack_problem(stack) is None
+    assert deploy.last_resources(stack) == []
+    assert deploy.stacks_holding([stack], "d1") == []
+
+
+@pytest.mark.parametrize("stack, problem", [
+    ({"id": "s1"}, "holds no events"),
+    ({"id": "s1", "events": None}, "holds no events"),
+    ({"id": "s1", "events": []}, "holds no events"),
+    ({"id": "s1", "events": {"resources": []}}, "holds no events"),
+    ({"id": "s1", "events": ["create"]}, "holds an event that is not an object"),
+    ({"id": "s1", "events": [{"resources": "d1"}]},
+     "holds an event whose resources are not a list of objects"),
+    ({"id": "s1", "events": [{"resources": ["d1"]}]},
+     "holds an event whose resources are not a list of objects"),
+])
+def test_a_stack_in_another_shape_stops_the_deploy(
+        fake, tmp_path, capsys, stack, problem):
+    _in_stack(fake, stack="s0")
+    fake.stacks.append(stack)
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
+
+    assert fake.applies() == []
+    assert ("cannot read Cloud: GET /api/v2/stacks: stack s1 " + problem
+            in _out(capsys))
+
+
+def test_a_stack_that_holds_another_kind_under_the_dashboards_id_does_not_hold_it():
+    stack = {"id": "s1", "events": [
+        {"resources": [_resource("d1", "pi-health", kind="Variable")]}]}
+    template = deploy.Template("pi-health", [], "pi-health", "Pi health", 1)
+
+    assert deploy.stacks_holding([stack], "d1") == []
+    assert deploy.decide(template, [{"id": "d1", "name": "Pi health"}],
+                         [stack]).action == deploy.REPLACE
+
+
+def test_a_built_name_listed_in_the_cloud_directory_is_skipped(
+        fake, tmp_path, capsys):
+    kept = tmp_path / "cloud"
+    kept.mkdir()
+    (kept / "kept.json").write_text(json.dumps(
+        fx.export_reply("kept-by-hand", _name("pi-health"), 1)))
+    _in_stack(fake)
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health",
+                cloud_directory=kept) == 1
+
+    assert fake.applies() == []
+    assert fake.requests("POST", "/api/v2/templates/export") == []
+    assert fake.requests("DELETE") == []
+    assert ("pi-health: skipped: a dashboard kept in Cloud has the name %r"
+            % _name("pi-health")) in _out(capsys)
+
+
 EXISTS = {"kind": "Dashboard", "id": "d1", "stateStatus": "exists"}
 
 
@@ -667,6 +845,11 @@ def test_a_dry_run_changes_nothing(fake, tmp_path, capsys):
 @pytest.mark.parametrize("path, reply, reason", [
     ("/api/v2/buckets", "{}",
      "GET /api/v2/buckets: the reply holds no buckets list"),
+    ("/api/v2/buckets",
+     '{"buckets": [{"name": "raw", "orgID": "a"}, {"name": "raw", "orgID": "b"}]}',
+     "the token sees 2 organizations with a bucket named raw, not one"),
+    ("/api/v2/buckets", '{"buckets": []}',
+     "the token sees 0 organizations with a bucket named raw, not one"),
     ("/api/v2/dashboards", '{"links": {}}',
      "GET /api/v2/dashboards: the reply holds no dashboards list"),
     ("/api/v2/stacks", '{"stacks": null}',
@@ -812,15 +995,36 @@ def _rejects_the_org_lookup_with_the_token_in_the_text(fake):
     fake.fail[("GET", "/api/v2/buckets")] = (403, "bad token " + TOKEN)
 
 
+def _spells_the_token_in_json_escapes(fake):
+    _in_stack(fake)
+    escaped = "".join("\\u%04x" % ord(c) for c in TOKEN)
+    fake.fail[("POST", "/api/v2/templates/apply")] = (
+        401, '{"message": "token %s is unauthorized"}' % escaped)
+
+
+def _names_the_token_in_the_reply_errors(fake):
+    _in_stack(fake)
+    fake.edit_reply = lambda reply: dict(reply, errors=["token " + TOKEN])
+
+
 def _token_pieces(size=6):
     return {TOKEN[i:i + size] for i in range(len(TOKEN) - size + 1)}
+
+
+def test_an_error_text_masks_a_token_spelled_in_json_escapes():
+    escaped = "".join("\\u%04x" % ord(c) for c in TOKEN)
+    raw = ('{"message": "token %s is unauthorized"}' % escaped).encode()
+
+    assert deploy._error_text(raw, TOKEN) == "token <token> is unauthorized"
 
 
 @pytest.mark.parametrize("setup", [
     _succeeds, _echoes_the_token_in_an_error,
     _echoes_the_token_where_the_error_is_cut,
     _breaks_the_connection_with_the_token_in_the_text,
-    _rejects_the_org_lookup_with_the_token_in_the_text])
+    _rejects_the_org_lookup_with_the_token_in_the_text,
+    _spells_the_token_in_json_escapes,
+    _names_the_token_in_the_reply_errors])
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_no_part_of_the_token_appears_in_any_output(
         fake, tmp_path, capsys, setup, dry_run):
@@ -843,19 +1047,24 @@ def test_a_token_given_as_a_name_is_not_echoed(fake, capsys):
     assert fake.calls == []
 
 
+REFUSED_TOKEN = ("INFLUX_WRITE_TOKEN holds whitespace or a control character; "
+                 "write the token into its file again without them\n")
+
+
 @pytest.mark.parametrize("token", [
     TOKEN + "\r", TOKEN + "\n", " " + TOKEN, TOKEN[:8] + " " + TOKEN[8:],
-    TOKEN + "\t", TOKEN[:8] + "\x1b" + TOKEN[8:], TOKEN + "\x7f"])
-def test_a_token_with_whitespace_or_a_control_character_is_refused_unseen(
+    TOKEN + "\t", TOKEN[:8] + "\x1b" + TOKEN[8:], TOKEN + "\x7f", " ", "o ",
+    "a\n"])
+def test_a_token_with_whitespace_or_a_control_character_is_refused_in_fixed_words(
         fake, capsys, token):
     environ = dict(ENV, INFLUX_WRITE_TOKEN=token)
 
     assert _run(fake, "pi-health", environ=environ) == 2
 
     assert fake.calls == []
-    out = _out(capsys)
-    assert "INFLUX_WRITE_TOKEN holds whitespace or a control character" in out
-    assert [piece for piece in _token_pieces() if piece in out] == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == REFUSED_TOKEN
 
 
 def test_without_credentials_in_the_environment_nothing_is_sent(fake, capsys):
