@@ -197,6 +197,29 @@ off keeps it off as before. The battery floor and the low-battery guard work
 as they do for any load. The reason code is 13 while auto off holds the
 recorder off, and the reason names the time it comes back.
 
+## A reboot keeps the floor and tier latches
+
+The voltage floor and each charge tier hold a load off until the battery
+clears a restoring bound. The controller keeps these latches on the card, in
+/var/lib/monitoring/control-latches.json, and writes the file only when a
+latch changes. After a reboot the latches come back with the controller. A
+brownout that restarts the machine does not reconnect the loads onto a cell
+that has not recovered. Each latch then releases as it always does, on a
+reading above its bound.
+
+To clear a latch by hand, for example when the source that latched a floor is
+no longer in the node file, stop the controller, delete the file, delete
+/run/monitoring/control-state.json, and start the controller:
+
+```
+sudo systemctl stop monitoring-control
+sudo rm -f /var/lib/monitoring/control-latches.json /run/monitoring/control-state.json
+sudo systemctl start monitoring-control
+```
+
+Counts and dwell times are not kept. After a reboot a tier needs its readings
+and its release dwell again.
+
 ## Low battery: overrides that add load stop
 
 An override that adds load is a force on, a minimum, or a pin to a level that

@@ -78,7 +78,8 @@ def reading(soc=60.0, cell=3.30, age=1.0):
 def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
           switches=None, loads=None, boot=BOOT, prune=None, meter=None,
           resync=None, battery=None, guard=None, drop=None,
-          restore_shedding=None, runway=None, devices=("bms", "mppt", "shunt")):
+          restore_shedding=None, runway=None, devices=("bms", "mppt", "shunt"),
+          latch_path=None):
     """A loop whose world is entirely under the test's control."""
     pin = relay.Pretend(23, relay.ENERGIZE_TO_SHED, relay.HIGH)
     published = {}
@@ -100,6 +101,7 @@ def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
         state_path=str(tmp_path / "state.json"),
         published_path=str(tmp_path / "published.json"),
         high_water_path=str(tmp_path / "hw.json"),
+        latch_path=latch_path,
         publish=lambda _path, data: published.update(data),
         boot=boot, prune=prune or (lambda _now: None), drop=drop,
         restore_shedding=restore_shedding)
@@ -116,6 +118,28 @@ def test_no_pin_is_driven_before_a_reading_informs_a_decision(tmp_path):
     machine, pin, _, _ = build(tmp_path, readings={})
     machine.once()
     assert pin.levels == [], "a relay moved with no reading in hand"
+
+
+def test_a_force_off_is_driven_with_no_reading_in_hand(tmp_path):
+    switches = {"shedding_enabled": True,
+                "loads": {"cameras": {"force": "off",
+                                      "expires_epoch": 4102444800.0}}}
+    for trusted in (True, False):
+        machine, pin, published, _ = build(
+            tmp_path, readings={}, switches=switches, trusted=trusted)
+        machine.once()
+        assert pin.levels == [True], (
+            "a stored force off was not carried out without a reading "
+            "(trusted clock: %s)" % trusted)
+
+
+def test_a_force_on_waits_for_a_reading_like_any_connected_load(tmp_path):
+    switches = {"shedding_enabled": True,
+                "loads": {"cameras": {"force": "on",
+                                      "expires_epoch": 4102444800.0}}}
+    machine, pin, _, _ = build(tmp_path, readings={}, switches=switches)
+    machine.once()
+    assert pin.levels == []
 
 
 def test_the_first_informed_pass_drives_the_pin_once(tmp_path):
@@ -179,6 +203,97 @@ def test_the_high_water_mark_is_advanced_only_from_a_trusted_clock(tmp_path):
     machine, _, _, _ = build(tmp_path, trusted=True)
     machine.once()
     assert files.read_high_water(path) is not None
+
+
+def test_a_card_that_cannot_be_written_does_not_stop_it_controlling(tmp_path):
+    """The mark and the state are kept for the next start. Neither is worth
+    leaving a relay undriven."""
+    machine, pin, _, _ = build(tmp_path, readings=reading(soc=5.0))
+    (tmp_path / "plain").write_text("a file, not a directory")
+    unwritable = str(tmp_path / "plain" / "file.json")
+    machine._high_water_path = unwritable
+    machine._state_path = unwritable
+    machine.once()
+    machine.once()
+    assert pin.levels == [True, True], "a failed write cost a shed"
+
+
+# -- latches across a reboot ------------------------------------------------
+
+def test_a_floor_latch_survives_a_reboot_while_the_cell_is_still_short(
+        tmp_path):
+    latches = str(tmp_path / "latches.json")
+    machine, pin, _, _ = build(tmp_path, readings=reading(cell=3.10),
+                               latch_path=latches)
+    machine.once()
+    assert pin.levels == [True], "the floor did not shed"
+
+    # Another boot: the state in tmpfs is gone. The cell has recovered to
+    # between its shed and restore bounds.
+    machine, pin, _, _ = build(tmp_path, readings=reading(cell=3.20),
+                               boot="another-boot", latch_path=latches)
+    machine.once()
+    assert pin.levels == [True], "a reboot reconnected the load onto the cell"
+
+    machine, pin, _, _ = build(tmp_path, readings=reading(cell=3.30),
+                               boot="another-boot", latch_path=latches)
+    machine.once()
+    assert pin.levels == [False], "a recovered cell must release the floor"
+
+
+def test_a_tier_latch_survives_a_reboot_until_the_charge_clears_its_margin(
+        tmp_path):
+    latches = str(tmp_path / "latches.json")
+    at_night = datetime.datetime(2026, 6, 21, 23, tzinfo=ZONE)
+    machine, pin, _, _ = build(tmp_path, readings=reading(soc=40.0), at=at_night,
+                               latch_path=latches)
+    machine.once()
+    assert pin.levels == [True]
+
+    # 55 is above the tier's 50 but inside its 15 point release margin.
+    machine, pin, _, _ = build(tmp_path, readings=reading(soc=55.0), at=at_night,
+                               boot="another-boot", latch_path=latches)
+    machine.once()
+    assert pin.levels == [True], "a reboot let the tier go"
+
+    machine, pin, _, _ = build(tmp_path, readings=reading(soc=70.0), at=at_night,
+                               boot="another-boot", latch_path=latches)
+    machine.once()
+    assert pin.levels == [False]
+
+
+def test_latches_are_written_only_when_they_change(tmp_path):
+    latches = tmp_path / "latches.json"
+    machine, _, _, state = build(tmp_path, readings=reading(cell=3.10),
+                                 latch_path=str(latches))
+    machine.once()
+    first = latches.stat().st_mtime_ns
+    state["mono"] = 100.0
+    machine.once()
+    assert latches.stat().st_mtime_ns == first
+
+
+def test_nothing_is_written_when_no_load_is_latched(tmp_path):
+    latches = tmp_path / "latches.json"
+    machine, _, _, _ = build(tmp_path, latch_path=str(latches))
+    machine.once()
+    assert not latches.exists()
+
+
+def test_a_dry_run_leaves_no_latch_file(tmp_path):
+    latches = tmp_path / "latches.json"
+    machine, _, _, _ = build(tmp_path, readings=reading(cell=3.10),
+                             latch_path=str(latches))
+    machine.once(persist=False)
+    assert not latches.exists()
+
+
+def test_a_damaged_latch_file_starts_the_loop_with_no_latches(tmp_path):
+    latches = tmp_path / "latches.json"
+    latches.write_text("{not json")
+    machine, pin, _, _ = build(tmp_path, latch_path=str(latches))
+    machine.once()
+    assert pin.levels == [False]
 
 
 def test_a_place_with_no_sunrise_suspends_the_schedule_rather_than_crashing(
@@ -419,11 +534,10 @@ def test_each_change_of_the_driven_level_counts_and_a_hold_does_not(tmp_path):
     assert seen == [0.0, 1.0, 1.0, 2.0, 3.0]
 
 
-def test_a_commanded_change_that_never_reached_the_pin_is_not_a_level_change(
+def test_a_force_off_that_is_cleared_before_any_reading_is_two_level_changes(
         tmp_path):
-    """A load is not driven until a reading informs a decision about it. An
-    operator forcing it off and then clearing that, before any reading has
-    arrived, changes what was commanded twice and the pin not at all."""
+    """The pin follows the force off at once, so the published state is what
+    the branch is doing, and each drive is a change of level."""
     switches = {"shedding_enabled": True,
                 "loads": {"cameras": {"force": "off",
                                       "expires_epoch": 4_000_000_000.0}}}
@@ -431,18 +545,14 @@ def test_a_commanded_change_that_never_reached_the_pin_is_not_a_level_change(
                                            switches=switches)
     machine.once()
     assert published["loads"]["cameras"]["powered"] == 0.0
+    assert pin.levels == [True]
 
     switches["loads"].clear()
     state["mono"] = 100.0
     machine.once()
     assert published["loads"]["cameras"]["powered"] == 1.0
-    assert pin.levels == [], "nothing was driven without a reading"
-
-    state["readings"] = reading()
-    state["mono"] = 200.0
-    machine.once()
-    assert pin.levels == [False]
-    assert level_changes(published) == 0.0
+    assert pin.levels == [True, False]
+    assert level_changes(published) == 2.0
 
 
 def test_a_dry_run_counts_no_level_change(tmp_path):

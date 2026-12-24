@@ -56,7 +56,8 @@ class Loop:
 
     def __init__(self, node, location, zone, relays=None, now=None,
                  monotonic=None, trust=None, readings=None, switches=None,
-                 state_path=None, high_water_path=None, publish=None,
+                 state_path=None, high_water_path=None, latch_path=None,
+                 publish=None,
                  published_path=None, boot=None, prune=None, drop=None,
                  restore_shedding=None):
         self.node = node
@@ -85,12 +86,14 @@ class Loop:
         self._state_path = state_path
         self._published_path = published_path
         self._high_water_path = high_water_path
+        self._latch_path = latch_path
         self._publish = publish if publish is not None else files.write_json
         self._prune = prune or override.prune_expired
         self._drop = drop or override.clear_if_unchanged
         self._restore_shedding = restore_shedding or (
             lambda: override.set_shedding(True))
         self._drop_failing = False
+        self._keep_failing = set()
         # The overrides that end when the bank reads full, as stored while it
         # did, and not yet removed.
         self._full_pending = {}
@@ -102,6 +105,7 @@ class Loop:
         for held in self.state.values():
             if isinstance(held, dict) and held.get("commanded") is True:
                 held["restarted"] = True
+        self._latches_saved = self._restore_latches()
         # What an irrigation load keeps across a reboot: the day's amp-hours,
         # its failed starts, its lockout, the last day it watered. The state
         # file above is in tmpfs and gone after a reboot, so this comes back
@@ -199,8 +203,8 @@ class Loop:
         verdict = self._trust(high_water=held)
         if verdict.trusted and persist:
             # Only from a clock that was trusted when it was read.
-            files.note_high_water(local_now.timestamp(),
-                                  self._high_water_path)
+            self._keep("the clock's high-water mark", files.note_high_water,
+                       local_now.timestamp(), self._high_water_path)
 
         try:
             # Skipped on an untrusted clock, and the decision would come out
@@ -259,8 +263,10 @@ class Loop:
         if persist and self._runway is not None:
             self._watch_runway(readings, local_now, suns)
         if persist:
-            files.write_state(self.state, self._state_path, boot=self._boot)
+            self._keep("the loop state", files.write_state, self.state,
+                       self._state_path, boot=self._boot)
             self._save_persisted()
+            self._save_latches()
             self._publish_state(decisions, local_now, mono_now, verdict)
             if verdict.trusted:
                 self._prune_expired(switches, local_now.timestamp())
@@ -384,6 +390,78 @@ class Loop:
                 sys.stderr.write("could not write the switches file: %s\n"
                                  % exc)
             self._drop_failing = True
+
+    def _restore_latches(self):
+        """Bring back the latches a reboot took from the state in tmpfs.
+
+        Only into a load that has none in the state, so a restart within a
+        boot keeps what the state holds. Returns what is on the card, in the
+        form the next save compares against.
+        """
+        if not self._latch_path:
+            return {}
+        saved = files.read_latches(self._latch_path)
+        for name, load in self.specs.items():
+            record = saved.get(name)
+            if "shed_ladder" not in load or not isinstance(record, dict):
+                continue
+            held = self.state.setdefault(name, {})
+            if "latched" in held or "floor_latched" in held:
+                continue
+            tiers = record.get("latched")
+            if isinstance(tiers, dict):
+                held["latched"] = {str(key): True for key, value
+                                   in tiers.items() if value is True}
+            if record.get("floor_latched") is True:
+                held["floor_latched"] = True
+                owner = record.get("floor_latched_by")
+                held["floor_latched_by"] = (owner if isinstance(owner, str)
+                                            else None)
+        return saved
+
+    def _save_latches(self):
+        """Write the latches to the card when they differ from what is
+        there. A change is rare, so the card is not worn by it."""
+        if not self._latch_path:
+            return
+        now = {}
+        for name, held in self.state.items():
+            if not isinstance(held, dict):
+                continue
+            tiers = {key: True for key, value
+                     in (held.get("latched") or {}).items() if value is True}
+            floor = held.get("floor_latched") is True
+            if tiers or floor:
+                now[name] = {"latched": tiers, "floor_latched": floor,
+                             "floor_latched_by": (held.get("floor_latched_by")
+                                                  if floor else None)}
+        if now == self._latches_saved:
+            return
+        try:
+            files.write_latches(now, self._latch_path)
+        except OSError as exc:
+            if "the latches" not in self._keep_failing:
+                sys.stderr.write("could not write the latches: %s\n" % exc)
+            self._keep_failing.add("the latches")
+        else:
+            self._keep_failing.discard("the latches")
+            self._latches_saved = now
+
+    def _keep(self, what, write, *args, **kwargs):
+        """Run a write to disk that controlling does not depend on.
+
+        A full or read-only card must not stop the pass: every relay would
+        then stay at its fail-safe and nothing would enforce the floor. The
+        failure is reported once while it lasts and again after it clears.
+        """
+        try:
+            write(*args, **kwargs)
+        except OSError as exc:
+            if what not in self._keep_failing:
+                sys.stderr.write("could not write %s: %s\n" % (what, exc))
+            self._keep_failing.add(what)
+        else:
+            self._keep_failing.discard(what)
 
     def _watch_resync(self, readings, mono_now, local_now, verdict):
         """Give the reset detector this pass. A failure is reported and
@@ -684,7 +762,8 @@ class Loop:
             if pin is None:
                 continue
             held = self.state.setdefault(name, {})
-            informed = decision.decided_on is not None
+            informed = (decision.decided_on is not None
+                        or self._needs_no_reading(decision))
             if not held.get("applied") and not informed:
                 continue
             # Counted only once the drive has gone out, so a pin whose
@@ -698,6 +777,16 @@ class Loop:
             held["level_changes"] = (int(held.get("level_changes", 0))
                                      + int(dropped) + int(level != before))
             driven.append(name)
+
+    @staticmethod
+    def _needs_no_reading(decision):
+        """A shed that the operator or the recorder's follow rule asked for
+        rests on no battery reading, so it is carried out without one.
+        Waiting would leave the load running on a normally closed branch
+        while the page says it is off."""
+        return (not decision.connected
+                and decision.reason_code in (decide.OVERRIDE,
+                                             decide.AUTO_OFF))
 
     def _save_pins(self, prior, driven):
         """Record the pins a failed pass did drive, and nothing else of it.

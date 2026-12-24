@@ -16,8 +16,10 @@ JSON. Separate files written by temp-and-rename are atomic within a directory,
 so a reader sees either the old reading or the new one and never half of each.
 
 **Loop state**, in ``/run``. The latch set, the floor, the transition stamps.
-Losing it on reboot costs nothing, because the loop takes no action before a
-reading arrives anyway.
+Losing it on reboot costs the stamps and counts only, because the loop takes
+no action before a reading arrives. The floor and tier latches themselves are
+also kept on the card, written only when one changes, and come back with the
+loop.
 
 **Switches**, on the card. An override and the shedding enable have to survive
 a reboot, or disabling shedding and then losing power would quietly re-enable
@@ -63,6 +65,7 @@ PUBLISHED = os.path.join(RUNTIME_DIR, "control.json")
 PERSIST_DIR = "/var/lib/monitoring"
 SWITCHES = os.path.join(PERSIST_DIR, "switches.json")
 HIGH_WATER = os.path.join(PERSIST_DIR, "clock-high-water.json")
+LATCHES = os.path.join(PERSIST_DIR, "control-latches.json")
 
 
 #: Every path below is resolved when the function is called, never bound as a
@@ -240,6 +243,27 @@ def write_state(loads, path=None, boot=None):
     write_json(CONTROL_STATE if path is None else path,
                {"boot_id": boot_id() if boot is None else boot,
                 "loads": loads})
+
+
+# -- latches kept across a reboot ---------------------------------------------
+
+def read_latches(path=None):
+    """The floor and tier latches saved on the card, by load, or {}.
+
+    A latch is a decision that a recovering cell must not undo by itself: the
+    floor holds until its source clears, and a tier holds until the charge is
+    a margin above it. Lost with the power, a brownout that reboots the
+    machine would reconnect the loads onto the cell that tripped them. Only
+    the latch is kept. Counts and dwell stamps are measured on a clock that
+    restarts, so they start again.
+    """
+    record = read_json(LATCHES if path is None else path)
+    return record if isinstance(record, dict) else {}
+
+
+def write_latches(latches, path=None):
+    write_json(LATCHES if path is None else path, latches, mode=0o644,
+               durable=True)
 
 
 # -- the clock's high-water mark --------------------------------------------

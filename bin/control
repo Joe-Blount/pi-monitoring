@@ -68,6 +68,7 @@ MAX_LOOP_INTERVAL = 60
 STATE_VAR = "MONITORING_STATE"
 PUBLISHED_VAR = "MONITORING_PUBLISHED"
 HIGH_WATER_VAR = "MONITORING_HIGH_WATER"
+LATCHES_VAR = "MONITORING_LATCHES"
 SWITCHES_VAR = "MONITORING_SWITCHES"
 
 #: The readings the controller acts on. Overridable for the same reason as
@@ -177,6 +178,7 @@ def _build_machine(node, relays=None):
             True, path=_switches_path()),
         published_path=os.environ.get(PUBLISHED_VAR),
         high_water_path=os.environ.get(HIGH_WATER_VAR),
+        latch_path=os.environ.get(LATCHES_VAR) or files.LATCHES,
         boot=os.environ.get(BOOT_VAR))
 
 
