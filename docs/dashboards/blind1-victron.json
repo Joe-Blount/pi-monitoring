@@ -198,9 +198,95 @@
           ]
         },
         {
-          "name": "Battery volts",
+          "name": "Charge settings",
           "xPos": 0,
           "yPos": 4,
+          "width": 12,
+          "height": 2,
+          "kind": "Table",
+          "queries": [
+            {
+              "query": "// The charge settings the controller reports about itself, newest reading in\n// the last day. The battery type shows 255 when the settings are user\n// defined and 8 on the lithium preset.\nfrom(bucket: \"raw\")\n    |> range(start: -1d)\n    |> filter(fn: (r) => r._measurement == \"blind1\" and r.device == \"mppt\" and r._field =~ /^cfg_/)\n    |> group(columns: [\"_field\"])\n    |> sort(columns: [\"_time\"])\n    |> last()\n    |> group()\n    |> keep(columns: [\"_measurement\", \"_field\", \"_value\"])\n    |> pivot(rowKey: [\"_measurement\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n"
+            }
+          ],
+          "timeFormat": "",
+          "decimalPlaces": 0,
+          "enforceDecimals": true,
+          "colors": [
+            {
+              "name": "laser",
+              "type": "text",
+              "hex": "#00C9FF"
+            }
+          ],
+          "tableOptions": {
+            "verticalTimeAxis": true,
+            "wrapping": "truncate",
+            "fixFirstColumn": false,
+            "sortBy": "cfg_battery_type"
+          },
+          "fieldOptions": [
+            {
+              "fieldName": "cfg_battery_type",
+              "displayName": "battery type",
+              "visible": true
+            },
+            {
+              "fieldName": "cfg_absorption_voltage_v",
+              "displayName": "absorption V",
+              "visible": true
+            },
+            {
+              "fieldName": "cfg_absorption_time_h",
+              "displayName": "absorption h",
+              "visible": true
+            },
+            {
+              "fieldName": "cfg_float_voltage_v",
+              "displayName": "float V",
+              "visible": true
+            },
+            {
+              "fieldName": "cfg_equalisation_voltage_v",
+              "displayName": "equalise V",
+              "visible": true
+            },
+            {
+              "fieldName": "cfg_auto_equalisation",
+              "displayName": "auto equalise",
+              "visible": true
+            },
+            {
+              "fieldName": "cfg_adaptive_mode",
+              "displayName": "adaptive",
+              "visible": true
+            },
+            {
+              "fieldName": "cfg_tail_current_a",
+              "displayName": "tail A",
+              "visible": true
+            },
+            {
+              "fieldName": "cfg_max_charge_a",
+              "displayName": "max A",
+              "visible": true
+            },
+            {
+              "fieldName": "cfg_rebulk_offset_v",
+              "displayName": "re-bulk V",
+              "visible": true
+            },
+            {
+              "fieldName": "cfg_temp_compensation_mv_k",
+              "displayName": "temp comp mV/K",
+              "visible": true
+            }
+          ]
+        },
+        {
+          "name": "Battery volts",
+          "xPos": 0,
+          "yPos": 6,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -247,7 +333,7 @@
         {
           "name": "Charge current",
           "xPos": 4,
-          "yPos": 4,
+          "yPos": 6,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -294,7 +380,7 @@
         {
           "name": "Charge power",
           "xPos": 8,
-          "yPos": 4,
+          "yPos": 6,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -341,7 +427,7 @@
         {
           "name": "Panel volts",
           "xPos": 0,
-          "yPos": 7,
+          "yPos": 9,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -388,7 +474,7 @@
         {
           "name": "Panel current",
           "xPos": 4,
-          "yPos": 7,
+          "yPos": 9,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -435,7 +521,7 @@
         {
           "name": "Panel power",
           "xPos": 8,
-          "yPos": 7,
+          "yPos": 9,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -482,7 +568,7 @@
         {
           "name": "Yield by day",
           "xPos": 0,
-          "yPos": 10,
+          "yPos": 12,
           "width": 12,
           "height": 3,
           "kind": "Xy",

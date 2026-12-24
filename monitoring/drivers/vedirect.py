@@ -1,7 +1,11 @@
 """Victron VE.Direct text protocol.
 
-19200 8N1, read only. The controller transmits unprompted about once a second
-and is never written to, so nothing here can change a charge setting.
+19200 8N1. The controller transmits unprompted about once a second. The only
+thing ever written to it is a HEX Get frame, which asks for a setting and
+changes nothing, so nothing here can change a charge setting.
+
+HEX replies arrive between the text frames. The frame parser hands each one
+to a callback and keeps it out of the text checksum.
 
 A frame is a run of ``label<TAB>value<CR><LF>`` lines ending with a Checksum
 field. It is valid when every byte in it, separators and the checksum byte
@@ -25,6 +29,98 @@ from .base import Driver, DriverError, required
 
 DEFAULT_BAUD = 19200
 
+# -- HEX frames ---------------------------------------------------------------
+# A frame is a colon, one command nibble, the data as pairs of uppercase hex
+# digits, a check byte and a newline. The command nibble, every data byte and
+# the check byte add up to 0x55 modulo 256. Numbers are little endian. A reply
+# to a Get repeats the command, the register and a flags byte, then the value.
+# Only Get frames are ever sent. Nothing here builds a Set.
+
+
+PING, APP_VERSION, PRODUCT_ID, RESTART, GET, SET, ASYNC = (
+    0x1, 0x3, 0x4, 0x6, 0x7, 0x8, 0xA)
+
+#: Register numbers. The scale of each value is in the charger's own
+#: protocol document: times and voltages are hundredths, currents tenths.
+ABSORPTION_TIME_LIMIT = 0xEDFB
+ABSORPTION_VOLTAGE = 0xEDF7
+FLOAT_VOLTAGE = 0xEDF6
+BATTERY_TYPE = 0xEDF1
+ADAPTIVE_MODE = 0xEDFE
+TAIL_CURRENT = 0xEDE7
+REBULK_OFFSET = 0xED2E
+BATTERY_MAX_CURRENT = 0xEDF0
+DEVICE_STATE = 0x0201
+
+#: A reply that carries this payload means the charger could not read the
+#: frame.
+FRAMING_ERROR = 0xAAAA
+
+#: What a Get reply says about the register, in the flags byte.
+FLAG_UNKNOWN_ID = 0x01
+FLAG_NOT_SUPPORTED = 0x02
+FLAG_PARAMETER_ERROR = 0x04
+
+
+class HexError(ValueError):
+    """A frame that is not a well formed HEX frame."""
+
+
+def _hex_check(command, data):
+    return (0x55 - command - sum(data)) & 0xFF
+
+
+def hex_frame(command, data=b""):
+    """The bytes to send for one command, newline included."""
+    body = bytes(data)
+    check = _hex_check(command, body)
+    return (":%X%s%02X\n" % (command, body.hex().upper(), check)).encode("ascii")
+
+
+def hex_get(register):
+    """A Get for one register."""
+    return hex_frame(GET, register.to_bytes(2, "little") + b"\x00")
+
+
+def hex_ping():
+    return hex_frame(PING)
+
+
+def hex_parse(line):
+    """Read one frame. Returns (command, payload bytes). Raises HexError."""
+    text = line.strip()
+    if isinstance(text, bytes):
+        text = text.decode("ascii", "replace")
+    if not text.startswith(":") or len(text) < 2:
+        raise HexError("not a HEX frame")
+    digits = text[2:]
+    if len(digits) % 2 or any(c not in "0123456789ABCDEF" for c in digits):
+        raise HexError("the frame is not whole uppercase hex pairs")
+    try:
+        command = int(text[1], 16)
+    except ValueError:
+        raise HexError("the command is not a hex digit")
+    raw = bytes.fromhex(digits)
+    if not raw:
+        raise HexError("the frame has no check byte")
+    data, check = raw[:-1], raw[-1]
+    if _hex_check(command, data) != check:
+        raise HexError("the check byte is wrong")
+    return command, data
+
+
+def hex_get_reply(command, payload):
+    """Read a reply to a Get: (register, flags, value bytes)."""
+    if command != GET or len(payload) < 3:
+        raise HexError("not a reply to a Get")
+    register = int.from_bytes(payload[0:2], "little")
+    return register, payload[2], payload[3:]
+
+
+def hex_unsigned(value_bytes):
+    return int.from_bytes(value_bytes, "little")
+
+
 CHARGE_STATE = {
     0: "off", 2: "fault", 3: "bulk", 4: "absorption", 5: "float",
     6: "storage", 7: "equalize_manual", 245: "starting_up",
@@ -33,6 +129,23 @@ CHARGE_STATE = {
 }
 
 TRACKER = {0: "off", 1: "limited", 2: "mppt_active"}
+
+#: The charger settings that are read and published, as
+#: (field, register, bytes, divisor, signed). A divisor of 1 keeps the raw
+#: number. Only the settings that decide how the battery is charged.
+SETTINGS = (
+    ("cfg_absorption_voltage_v", ABSORPTION_VOLTAGE, 2, 100.0, False),
+    ("cfg_float_voltage_v", FLOAT_VOLTAGE, 2, 100.0, False),
+    ("cfg_equalisation_voltage_v", 0xEDF4, 2, 100.0, False),
+    ("cfg_absorption_time_h", ABSORPTION_TIME_LIMIT, 2, 100.0, False),
+    ("cfg_max_charge_a", BATTERY_MAX_CURRENT, 2, 10.0, False),
+    ("cfg_tail_current_a", TAIL_CURRENT, 2, 10.0, False),
+    ("cfg_rebulk_offset_v", REBULK_OFFSET, 2, 100.0, False),
+    ("cfg_temp_compensation_mv_k", 0xEDF2, 2, 100.0, True),
+    ("cfg_battery_type", BATTERY_TYPE, 1, 1.0, False),
+    ("cfg_adaptive_mode", ADAPTIVE_MODE, 1, 1.0, False),
+    ("cfg_auto_equalisation", 0xEDFD, 1, 1.0, False),
+)
 
 
 #: A real frame is about 200 bytes. Anything far past that means the stream is
@@ -50,7 +163,7 @@ TOTAL_LIMIT_FACTOR = 3.0
 
 
 def frames(source, stop_when_empty=False, idle_limit=None, clock=time.monotonic,
-           max_frame_bytes=MAX_FRAME_BYTES, total_limit=None):
+           max_frame_bytes=MAX_FRAME_BYTES, total_limit=None, on_hex=None):
     """Yield ``(fields, checksum_ok)`` for each frame read from `source`.
 
     `source` is anything with ``read(1)`` returning bytes: a serial port in
@@ -77,7 +190,11 @@ def frames(source, stop_when_empty=False, idle_limit=None, clock=time.monotonic,
     A frame that grows past `max_frame_bytes` is abandoned and reported as
     invalid. Otherwise a stream that is not VE.Direct accumulates fields
     without limit, silently, on a machine with a few hundred megabytes.
+
+    A line that starts with a colon between fields is a HEX frame. It is given
+    to `on_hex` and is not part of the text frame or its checksum.
     """
+    hex_line = None
     fields = {}
     total = 0
     label = bytearray()
@@ -109,6 +226,19 @@ def frames(source, stop_when_empty=False, idle_limit=None, clock=time.monotonic,
             continue
 
         last_progress = clock()
+        if hex_line is not None:
+            if byte == b"\n":
+                line, hex_line = bytes(hex_line), None
+                if on_hex is not None:
+                    on_hex(line)
+            elif len(hex_line) < 64:
+                hex_line += byte
+            else:
+                hex_line = None
+            continue
+        if byte == b":" and not in_value and not label:
+            hex_line = bytearray(byte)
+            continue
         total = (total + byte[0]) % 256
         frame_bytes += 1
         if frame_bytes > max_frame_bytes:
@@ -228,6 +358,45 @@ class VedirectDriver(Driver):
         # discards every other device's output for that interval.
         self.frame_timeout = float(self.params.get("frame_timeout", 12))
         self._serial = None
+        # How often the charger's settings are asked for, and how long a
+        # setting that stopped being answered is still published. 0 turns the
+        # asking off.
+        self.settings_every = _seconds(self.params.get("settings_every", "10m"))
+        self._settings = {}
+        self._to_ask = []
+        self._next_round = 0.0
+
+    def _heard(self, line):
+        """Keep the value from one HEX reply to a Get, if it is a setting."""
+        try:
+            command, payload = hex_parse(line)
+            register, flags, value = hex_get_reply(command, payload)
+        except HexError:
+            return
+        if flags:
+            return
+        for field, reg, size, divisor, signed in SETTINGS:
+            if reg == register and len(value) == size:
+                number = int.from_bytes(value, "little", signed=signed)
+                self._settings[field] = (number / divisor, time.monotonic())
+
+    def _ask_next(self, now):
+        """Send one Get, a second apart, until every setting was asked for."""
+        if not self.settings_every:
+            return
+        if not self._to_ask and now >= self._next_round:
+            self._to_ask = [reg for _, reg, _, _, _ in SETTINGS]
+            self._next_round = now + self.settings_every
+        if self._to_ask:
+            try:
+                self._serial.write(hex_get(self._to_ask.pop(0)))
+            except Exception:
+                self._to_ask = []
+
+    def _settings_now(self, now):
+        stale = self.settings_every * 3
+        return {field: value for field, (value, at) in self._settings.items()
+                if now - at <= stale}
 
     def _open(self):
         """Open the port, lazily, so importing this module needs no hardware."""
@@ -292,7 +461,8 @@ class VedirectDriver(Driver):
 
         last_emit = None
         since_good = 0
-        for raw, ok in frames(self._open(), idle_limit=self.frame_timeout):
+        for raw, ok in frames(self._open(), idle_limit=self.frame_timeout,
+                              on_hex=self._heard):
             if not ok:
                 since_good += 1
                 if since_good and since_good % 100 == 0:
@@ -303,10 +473,13 @@ class VedirectDriver(Driver):
             since_good = 0
 
             now = time.monotonic()
+            self._ask_next(now)
             if last_emit is not None and now - last_emit < emit_every:
                 continue
             last_emit = now
-            yield normalize(raw)
+            reading = normalize(raw)
+            reading.update(self._settings_now(now))
+            yield reading
 
     def check(self):
         """Confirm the controller is there and talking, without a full read."""

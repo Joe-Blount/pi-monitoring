@@ -133,8 +133,10 @@ def test_the_chins_dashboard_reads_only_fields_the_pack_publishes():
 
 
 def test_the_victron_dashboard_reads_only_fields_the_controller_publishes():
+    from monitoring.drivers import vedirect
     from tests.test_node_files import known_driver_fields
-    _assert_reads_only(VICTRON, set(known_driver_fields()["vedirect"]))
+    settings = {field for field, *_ in vedirect.SETTINGS}
+    _assert_reads_only(VICTRON, set(known_driver_fields()["vedirect"]) | settings)
 
 
 def test_the_sok_dashboard_reads_only_fields_the_packs_publish():

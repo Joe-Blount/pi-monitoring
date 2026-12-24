@@ -244,6 +244,10 @@ def test_the_parser_recovers_after_abandoning_an_oversized_frame():
 class ReplayPort:
     def __init__(self, data):
         self.data = io.BytesIO(data)
+        self.sent = []
+
+    def write(self, data):
+        self.sent.append(data)
 
     def read(self, n):
         return self.data.read(n)
@@ -462,3 +466,95 @@ def test_the_bounded_callers_pass_a_total_limit_and_the_stream_does_not():
         start = source.index(method)
         body = source[start:start + 900]
         assert "total_limit" in body, method
+
+
+# -- charger settings over HEX -----------------------------------------------
+
+hexp = vedirect
+
+
+def reply(register, value, size):
+    return vedirect.hex_frame(hexp.GET, register.to_bytes(2, "little") + b"\x00"
+                      + value.to_bytes(size, "little"))
+
+
+def test_a_hex_reply_between_frames_does_not_spoil_the_text_frames():
+    heard = []
+    data = (fx.frame(fx.SUNNY) + reply(hexp.ABSORPTION_TIME_LIMIT, 800, 2)
+            + fx.frame(fx.SUNNY))
+    results = list(vedirect.frames(io.BytesIO(data), stop_when_empty=True,
+                                   on_hex=heard.append))
+    assert [ok for _, ok in results] == [True, True]
+    assert len(heard) == 1
+
+
+def test_settings_are_published_scaled_with_the_reading(monkeypatch):
+    monkeypatch.setattr(vedirect.time, "monotonic", lambda: 1000.0)
+    data = (fx.frame(fx.SUNNY)
+            + reply(hexp.ABSORPTION_TIME_LIMIT, 800, 2)
+            + reply(hexp.ABSORPTION_VOLTAGE, 1420, 2)
+            + reply(0xEDF2, (-1620) % 65536, 2)
+            + reply(hexp.BATTERY_TYPE, 255, 1)
+            + fx.frame(fx.SUNNY))
+    driver = streaming_driver(data, emit_every="0s")
+    emitted = drain(driver)
+    last = emitted[-1]
+    assert last["cfg_absorption_time_h"] == 8.0
+    assert last["cfg_absorption_voltage_v"] == 14.2
+    assert last["cfg_temp_compensation_mv_k"] == -16.2
+    assert last["cfg_battery_type"] == 255.0
+
+
+def test_a_reply_with_an_error_flag_or_wrong_size_is_ignored():
+    driver = streaming_driver(b"")
+    driver._heard(vedirect.hex_frame(hexp.GET, bytes([0xFB, 0xED, 0x01])))
+    driver._heard(reply(hexp.ABSORPTION_TIME_LIMIT, 8, 1))
+    driver._heard(b":garbage")
+    assert driver._settings == {}
+
+
+def test_the_only_thing_written_to_the_charger_is_a_get(monkeypatch):
+    clock = [1000.0]
+
+    def advancing():
+        clock[0] += 1.0
+        return clock[0]
+
+    monkeypatch.setattr(vedirect.time, "monotonic", advancing)
+    driver = streaming_driver(fx.frame(fx.SUNNY) * 30)
+    drain(driver)
+    sent = driver._serial.sent
+    assert len(sent) == len(vedirect.SETTINGS)
+    for frame_bytes in sent:
+        command, _ = vedirect.hex_parse(frame_bytes)
+        assert command == hexp.GET
+
+
+def test_asking_for_settings_can_be_turned_off():
+    driver = vedirect.VedirectDriver(
+        "mppt", {"port": "/dev/fake", "settings_every": 0}, {})
+    driver._serial = ReplayPort(fx.frame(fx.SUNNY) * 3)
+    drain(driver)
+    assert driver._serial.sent == []
+
+
+def test_a_get_names_the_register_little_endian_with_zero_flags():
+    sent = vedirect.hex_get(vedirect.ABSORPTION_TIME_LIMIT)
+    assert sent == b":7FBED00" + b"%02X\n" % ((0x55 - 7 - 0xFB - 0xED) & 0xFF)
+    assert vedirect.hex_parse(sent) == (vedirect.GET, bytes([0xFB, 0xED, 0x00]))
+
+
+def test_a_ping_has_the_check_the_protocol_document_gives():
+    assert vedirect.hex_ping() == b":154\n"
+
+
+@pytest.mark.parametrize("line", [
+    b"", b"7FBED00", b":", b":7FBED0070",
+    b":7fbed0070\n", b":7FBED00G0\n", b":7FBED0071\n"])
+def test_a_damaged_hex_frame_is_refused(line):
+    with pytest.raises(vedirect.HexError):
+        vedirect.hex_parse(line)
+
+
+def test_the_driver_module_builds_no_set_frame():
+    assert not hasattr(vedirect, "hex_set_value")

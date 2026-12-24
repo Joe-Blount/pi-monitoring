@@ -1255,6 +1255,35 @@ VICTRON_STATUS_COLUMNS = [
     ("error", "error"), ("off_reason_code", "off because"),
 ]
 
+VICTRON_SETTINGS = """\
+// The charge settings the controller reports about itself, newest reading in
+// the last day. The battery type shows 255 when the settings are user
+// defined and 8 on the lithium preset.
+from(bucket: "raw")
+    |> range(start: -1d)
+    |> filter(fn: (r) => r._measurement == "blind1" and r.device == "mppt" and r._field =~ /^cfg_/)
+    |> group(columns: ["_field"])
+    |> sort(columns: ["_time"])
+    |> last()
+    |> group()
+    |> keep(columns: ["_measurement", "_field", "_value"])
+    |> pivot(rowKey: ["_measurement"], columnKey: ["_field"], valueColumn: "_value")
+"""
+
+VICTRON_SETTINGS_COLUMNS = [
+    ("cfg_battery_type", "battery type"),
+    ("cfg_absorption_voltage_v", "absorption V"),
+    ("cfg_absorption_time_h", "absorption h"),
+    ("cfg_float_voltage_v", "float V"),
+    ("cfg_equalisation_voltage_v", "equalise V"),
+    ("cfg_auto_equalisation", "auto equalise"),
+    ("cfg_adaptive_mode", "adaptive"),
+    ("cfg_tail_current_a", "tail A"),
+    ("cfg_max_charge_a", "max A"),
+    ("cfg_rebulk_offset_v", "re-bulk V"),
+    ("cfg_temp_compensation_mv_k", "temp comp mV/K"),
+]
+
 VICTRON_DAILY = """\
 // The controller's yield by local day, from its lifetime total, the way the
 // daily energy query works out solar_wh. Each day is drawn from its midnight
@@ -1311,13 +1340,15 @@ def build_victron():
         (10, 0, 2, 2, single("Yesterday", victron_latest("yield_yesterday_kwh"), " kWh", 2)),
         (0, 2, 12, 2, status_table("Controller status", status, "read",
                                    VICTRON_STATUS_COLUMNS)),
-        (0, 4, 4, 3, xy("Battery volts", victron_graph("battery_volts"), "V")),
-        (4, 4, 4, 3, xy("Charge current", victron_graph("battery_amps"), "A")),
-        (8, 4, 4, 3, xy("Charge power", victron_graph("battery_watts"), "W")),
-        (0, 7, 4, 3, xy("Panel volts", victron_graph("pv_volts"), "V")),
-        (4, 7, 4, 3, xy("Panel current", victron_graph("pv_amps"), "A")),
-        (8, 7, 4, 3, xy("Panel power", victron_graph("pv_watts"), "W")),
-        (0, 10, 12, 3, xy("Yield by day", VICTRON_DAILY, "kWh")),
+        (0, 4, 12, 2, status_table("Charge settings", VICTRON_SETTINGS,
+                                   "cfg_battery_type", VICTRON_SETTINGS_COLUMNS)),
+        (0, 6, 4, 3, xy("Battery volts", victron_graph("battery_volts"), "V")),
+        (4, 6, 4, 3, xy("Charge current", victron_graph("battery_amps"), "A")),
+        (8, 6, 4, 3, xy("Charge power", victron_graph("battery_watts"), "W")),
+        (0, 9, 4, 3, xy("Panel volts", victron_graph("pv_volts"), "V")),
+        (4, 9, 4, 3, xy("Panel current", victron_graph("pv_amps"), "A")),
+        (8, 9, 4, 3, xy("Panel power", victron_graph("pv_watts"), "W")),
+        (0, 12, 12, 3, xy("Yield by day", VICTRON_DAILY, "kWh")),
     ]
     return dashboard(
         "blind1-victron", "Blind1: Victron",
