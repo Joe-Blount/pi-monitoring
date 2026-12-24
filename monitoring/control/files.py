@@ -123,12 +123,27 @@ def write_json(path, data, mode=None, durable=False):
 
     `durable` also syncs the directory, so the rename itself survives a power
     cut. A record that a decision waits on being saved needs it.
+
+    The temp name is predictable and the directory is shared with another
+    user, so the temp file is always made fresh: anything already at that
+    name is removed, and the open refuses to follow a link or to reuse a
+    file that appears in between. Without that, a process running as root
+    writes through a link planted at the temp name, to wherever it points.
+    With a `mode`, the file starts readable by its owner alone until the
+    mode is set.
     """
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     temporary = "%s.%d.tmp" % (path, os.getpid())
     try:
-        with open(temporary, "w") as handle:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(temporary, flags,
+                             0o600 if mode is not None else 0o666)
+        with os.fdopen(descriptor, "w") as handle:
             json.dump(data, handle)
             if mode is not None:
                 os.fchmod(handle.fileno(), mode)
