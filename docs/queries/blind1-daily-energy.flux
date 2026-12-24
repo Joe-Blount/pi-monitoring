@@ -25,10 +25,12 @@
 //                     none
 //   night_load_wh     bank_out_wh while the controller produced nothing
 //   night_hours       how long the controller produced nothing
-//   night_avg_w       night_load_wh over the time its readings cover
+//   night_avg_w       night_load_wh over the time its discharge readings
+//                     cover. Charging steps are out of both
 //   solar_wh_check    the controller's output power, integrated
 //   shunt_coverage_pct  shunt readings received, of one a poll interval
-//                       in the day so far
+//                       in the day so far. The day is the real local day,
+//                       23 or 25 hours when the clocks change
 //
 // A generator day is a day with more than generator_wh of other_charge_wh.
 // The generator's energy reaches the bank through the shunt and never through
@@ -72,7 +74,9 @@
 // fold the repeated hour onto the first one. Chicago's offsets are whole
 // hours, so UTC bins line up with local ones.
 //
-// ah_net flattens wherever the shunt clamps at full or empty.
+// ah_net flattens wherever the shunt clamps at full or empty. A sync or a
+// clamp of the shunt's count moves the remaining capacity in one step, and
+// that step is in the day's ah_net like any other change.
 //
 // solar_wh_check holds each output-power snapshot, one every thirty
 // seconds, for the interval it ends, at most five minutes. It misses short
@@ -151,6 +155,7 @@ steps = shunt
                 bin: date.truncate(t: r._time, unit: bin, location: timezone.utc),
                 wh_in: if r.charging > 0.5 then r.cumulative_energy_wh else 0.0,
                 wh_out: if r.charging > 0.5 then 0.0 else r.cumulative_energy_wh,
+                secs_out: if r.charging > 0.5 then 0.0 else float(v: r.elapsed),
             }),
     )
 
@@ -162,7 +167,9 @@ coverage = shunt
     |> map(
         fn: (r) => {
             day = date.truncate(t: r._time, unit: 1d)
-            next = date.add(d: 1d, to: day)
+            // The next local midnight, found by truncating 25 hours on, so a
+            // day of 23 or 25 hours expects that many hours of readings.
+            next = date.truncate(t: date.add(d: 25h, to: day), unit: 1d)
             end = if next > now() then now() else next
             expected = float(v: int(v: end) - int(v: day)) / float(v: int(v: poll))
 
@@ -224,9 +231,10 @@ night_steps = join(
 
 night_load = night_steps |> stat(name: "night_load_wh", col: "wh_out")
 
-// The time the kept night steps cover. A gap is out of night_load_wh, so it
-// is out of the time the average is taken over too.
-night_covered = night_steps |> stat(name: "night_covered_s", col: "secs")
+// The time the kept night steps cover, counting only the steps whose energy
+// is in night_load_wh. A gap is out of night_load_wh, and so is a step filed
+// as charging, so both are out of the time the average is taken over too.
+night_covered = night_steps |> stat(name: "night_covered_s", col: "secs_out")
 
 days = union(
     tables: [

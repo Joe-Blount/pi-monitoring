@@ -264,7 +264,7 @@ union(
         daily
             |> map(
                 fn: (r) =>
-                    ({_time: date.sub(d: 1s, from: date.add(d: 1d, to: r.day)), _field: "Chins, by day", _value: r._value}),
+                    ({_time: date.sub(d: 1s, from: date.truncate(t: date.add(d: 25h, to: r.day), unit: 1d)), _field: "Chins, by day", _value: r._value}),
             ),
     ],
 )
@@ -277,7 +277,8 @@ NIGHT = """\
 // the last 24 hours whatever the dashboard's range. Night is a five-minute
 // bin in which every controller reading shows no panel power, cut in UTC.
 // A shunt step longer than two and a half poll intervals spans a gap. It is
-// left out, and so is the time it covers.
+// left out, and so is the time it covers. A step filed as charging adds no
+// energy, so it adds no time either.
 
 import "date"
 import "timezone"
@@ -311,7 +312,7 @@ shunt = from(bucket: "raw")
             ({
                 bin: date.truncate(t: r._time, unit: bin, location: timezone.utc),
                 wh: if r.charging > 0.5 then 0.0 else r.cumulative_energy_wh,
-                secs: float(v: r.elapsed),
+                secs: if r.charging > 0.5 then 0.0 else float(v: r.elapsed),
             }),
     )
 
@@ -497,6 +498,8 @@ def steps(pairs):
     Each day is drawn from its midnight to a second before the next, so
     adjacent days meet in a vertical step and read like bars. Ending a
     second early keeps a day's end ahead of the next day's start once sorted.
+    The next midnight is found by truncating 25 hours on, so a day of 23 or
+    25 hours, when the clocks change, ends at its own midnight.
     """
     series = ",\n        ".join(
         'daily |> map(fn: (r) => ({day: r.day, _field: "%s", _value: r.%s}))'
@@ -511,7 +514,7 @@ picked = union(
 union(
     tables: [
         picked |> map(fn: (r) => ({r with _time: r.day})),
-        picked |> map(fn: (r) => ({r with _time: date.sub(d: 1s, from: date.add(d: 1d, to: r.day))})),
+        picked |> map(fn: (r) => ({r with _time: date.sub(d: 1s, from: date.truncate(t: date.add(d: 25h, to: r.day), unit: 1d))})),
     ],
 )
     |> drop(columns: ["day"])
@@ -1279,7 +1282,7 @@ daily = from(bucket: "raw")
 union(
     tables: [
         daily |> map(fn: (r) => ({_time: r.day, _field: "yield", _value: r.kwh})),
-        daily |> map(fn: (r) => ({_time: date.sub(d: 1s, from: date.add(d: 1d, to: r.day)), _field: "yield", _value: r.kwh})),
+        daily |> map(fn: (r) => ({_time: date.sub(d: 1s, from: date.truncate(t: date.add(d: 25h, to: r.day), unit: 1d)), _field: "yield", _value: r.kwh})),
     ],
 )
     |> group(columns: ["_field"])
@@ -1530,8 +1533,12 @@ GENERATOR_RUNNING_W = 150.0
 
 #: Once the bank is full the charge tapers to almost nothing while the
 #: generator still holds the bank up. With the charge controller making less
-#: than GENERATOR_DARK_W, a bank at or above GENERATOR_HOLD_V is still on a
-#: charger, so the generator counts as running.
+#: than GENERATOR_DARK_W, a bank at or above GENERATOR_HOLD_V that still takes
+#: some charge beyond what the controller made is on a charger, so the
+#: generator counts as running. The charge beyond solar is what keeps the
+#: controller itself out: holding a full bank in float under a small load, it
+#: makes under GENERATOR_DARK_W at that voltage too, but then all of the
+#: bank's charge is its own.
 GENERATOR_DARK_W = 50.0
 GENERATOR_HOLD_V = 13.8
 
@@ -1603,7 +1610,7 @@ solar = node(device: "mppt")
             watts = if beyond > 0.0 then beyond else 0.0
 
             return {_time: r._time, watts: watts, amps: watts / r.volts, volts: r.volts, solar: r.battery_watts,
-                running: watts >= %(running)s or (r.battery_watts < %(dark)s and r.volts >= %(hold)s),%(cell_columns)s
+                running: watts >= %(running)s or (watts > 0.0 and r.battery_watts < %(dark)s and r.volts >= %(hold)s),%(cell_columns)s
             }
         },
     )
@@ -1741,8 +1748,9 @@ charge
 GENERATOR_HOURS = """\
 // Hours the generator ran in the dashboard's range, in whole five-minute
 // windows. A window counts as running with at least %(w)d W of charge beyond
-// solar, or with the charge controller under %(d)d W and the bank at
-// %(h).1f V or more, which is a charger holding a full bank.
+// solar, or with the charge controller under %(d)d W, the bank at %(h).1f V
+// or more and some charge beyond solar, which is a charger holding a full
+// bank.
 
 """ % {"w": GENERATOR_RUNNING_W, "d": GENERATOR_DARK_W, "h": GENERATOR_HOLD_V} + generator_charge(
     "v.timeRangeStart", "v.timeRangeStop", "5m") + """
@@ -1754,10 +1762,14 @@ charge
 """
 
 GENERATOR_KWH = """\
-// Energy the generator put into the bank in the dashboard's range, at least.
+// Energy the generator put into the bank in the dashboard's range, at least:
+// the charge beyond solar in the windows that count as running, the windows
+// the hours count. Charge beyond solar outside them is the two meters
+// differing, not the generator.
 
 """ + generator_charge("v.timeRangeStart", "v.timeRangeStop", "5m") + """
 charge
+    |> filter(fn: (r) => r.running)
     |> group()
     |> sum(column: "watts")
     |> map(fn: (r) => ({_value: r.watts * 5.0 / 60.0 / 1000.0}))
@@ -1766,8 +1778,9 @@ charge
 GENERATOR_LAST_RAN = """\
 // How long since the generator last ran, looking back thirty days. A
 // five-minute window counts as running with at least %(w)d W of charge beyond
-// solar, or with the charge controller under %(d)d W and the bank at %(h).1f V
-// or more, which is a charger holding a full bank.
+// solar, or with the charge controller under %(d)d W, the bank at %(h).1f V
+// or more and some charge beyond solar, which is a charger holding a full
+// bank.
 
 import "math"
 
@@ -1798,8 +1811,9 @@ GENERATOR_RUNS = """\
 // One row per run in the dashboard's range. A run is five-minute windows that
 // count as running, joined when under %(gap)d minutes separate them. A window
 // counts with at least %(w)d W of charge beyond solar, or with the charge
-// controller under %(d)d W and the bank at %(h).1f V or more, which is a
-// charger holding a full bank. Hours counts whole windows. kWh is a floor, as
+// controller under %(d)d W, the bank at %(h).1f V or more and some charge
+// beyond solar, which is a charger holding a full bank. Hours counts whole
+// windows. kWh is a floor, as
 // the charge is.
 //
 // Each window is also placed by the Chins pack's cells: charging while its
@@ -1924,7 +1938,10 @@ directly is in no meter, and any other charger on the bank is counted with \
 it. A window counts as running with at least %(w)d W of charge beyond \
 solar. Once the bank is full the charge tapers to almost nothing while the \
 generator still holds the bank up, so a window also counts when the charge \
-controller makes under %(d)d W and the bank is at %(h).1f V or more. The \
+controller makes under %(d)d W and the bank is at %(h).1f V or more, as long \
+as some charge comes in beyond solar. That last part keeps out the charge \
+controller holding a full bank on its own under a small load. The energy \
+figure sums only the windows that count as running. The \
 bank voltage is the clearest sign of the generator stopping, as it steps \
 down when the charge ends.
 

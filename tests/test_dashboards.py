@@ -317,6 +317,55 @@ def test_the_daily_query_keeps_exactly_the_tables_columns():
     assert kept.count('"') // 2 == len(build.TABLE_COLUMNS)
 
 
+def test_the_night_average_counts_only_the_seconds_whose_energy_it_counts():
+    """A step filed as charging adds no energy to the night's draw. Its time
+    in the divisor would pull the average down by however long a charger
+    ran in the dark."""
+    text = (REPO / "docs" / "queries" / "blind1-daily-energy.flux").read_text()
+    assert ("secs_out: if r.charging > 0.5 then 0.0 else float(v: r.elapsed)"
+            in text)
+    assert 'stat(name: "night_covered_s", col: "secs_out")' in text
+    night = _cell("Night draw, last 24 hours")["queries"][0]["query"]
+    assert ("secs: if r.charging > 0.5 then 0.0 else float(v: r.elapsed)"
+            in night)
+    assert "wh: if r.charging > 0.5 then 0.0 else r.cumulative_energy_wh" in (
+        night)
+
+
+def test_the_guide_says_a_shunt_sync_lands_in_that_days_ah_net():
+    """The query takes every change in the remaining capacity, and a sync or
+    clamp is one large change no charge crossed the shunt for."""
+    guide = (REPO / "docs" / "operating.md").read_text()
+    (row,) = [line for line in guide.splitlines()
+              if line.startswith("| `ah_net` |")]
+    assert "sync" in row and "clamp" in row
+    assert "in the day's `ah_net`" in row
+
+
+NEXT_MIDNIGHT ="date.truncate(t: date.add(d: 25h, to: %s), unit: 1d)"
+
+
+def test_shunt_coverage_expects_the_real_length_of_the_local_day():
+    """A day the clocks change on has 23 or 25 hours. Expecting 24 reads the
+    short day as over 100 percent and the long one as a gap."""
+    text = (REPO / "docs" / "queries" / "blind1-daily-energy.flux").read_text()
+    coverage = text[text.index("coverage = shunt"):text.index("ah_net = shunt")]
+    assert "next = " + NEXT_MIDNIGHT % "day" in coverage
+    assert "date.add(d: 1d" not in coverage
+
+
+@pytest.mark.parametrize("path", BUILT, ids=lambda p: p.name)
+def test_every_day_wide_step_ends_at_its_own_next_midnight(path):
+    for chart in _charts(path):
+        for query in chart.get("queries", []):
+            assert "date.add(d: 1d" not in query["query"], chart["name"]
+
+
+def test_the_day_wide_steps_use_the_next_midnight():
+    text = BUILD.read_text()
+    assert text.count(NEXT_MIDNIGHT % "r.day") == 3
+
+
 def test_a_generator_day_leaves_its_measured_load_blank():
     text = (REPO / "docs" / "queries" / "blind1-daily-energy.flux").read_text()
     assert "generator_wh = 500.0" in text
@@ -367,6 +416,29 @@ def test_a_generator_run_counts_a_full_bank_held_up_with_no_solar():
     text = chart["queries"][0]["query"]
     assert "r.battery_watts < 50.0 and r.volts >= 13.8" in text
     assert "r.elapsed > 30" in text
+
+
+def test_the_charge_controller_holding_a_full_bank_is_not_a_generator_run():
+    """In float under a small load the controller makes under 50 W with the
+    bank at 13.8 V, and all of the bank's charge is its own. Only charge
+    beyond what it made marks a charger holding the bank."""
+    for chart in _charts(GENERATOR):
+        for query in chart.get("queries", []):
+            text = query["query"]
+            if "running:" not in text:
+                continue
+            assert ("(watts > 0.0 and r.battery_watts < 50.0 and "
+                    "r.volts >= 13.8)") in text, chart["name"]
+
+
+def test_the_energy_in_range_sums_only_the_windows_that_count_as_running():
+    """Charge beyond solar outside a run is the two meters differing."""
+    chart = [c for c in _charts(GENERATOR)
+             if c["name"] == "Energy in range, at least"][0]
+    text = chart["queries"][0]["query"]
+    tail = text[text.rindex("\ncharge\n"):]
+    assert tail.index("filter(fn: (r) => r.running)") < tail.index(
+        'sum(column: "watts")')
 
 
 def test_the_balance_figure_needs_a_high_cell_and_a_small_spread():

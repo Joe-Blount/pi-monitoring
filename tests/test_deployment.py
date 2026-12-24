@@ -263,8 +263,97 @@ def test_the_slow_collector_runs_far_less_often():
 
 
 def test_the_slow_collector_is_installed_only_where_it_is_needed():
-    assert "has_slow_devices" in INSTALL
+    assert 'if [[ "$HAS_SLOW" == "yes" ]]; then' in INSTALL_CODE
     assert "monitoring-slow.conf" in INSTALL
+
+
+def _python3_on_path(tmp_path):
+    """A PATH whose python3 is the interpreter running the suite, so the
+    installer's probes find yaml and this repository the way a node does."""
+    bin_dir = tmp_path / "pybin"
+    bin_dir.mkdir()
+    # A wrapper rather than a link: a virtual environment is found from the
+    # path the interpreter was started by, and a link elsewhere loses it.
+    wrapper = bin_dir / "python3"
+    wrapper.write_text('#!/bin/sh\nexec "%s" "$@"\n' % sys.executable)
+    wrapper.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def _run_the_slow_plan(tmp_path, node_text):
+    """The installer's real slow-collector probe, run with bash against a
+    node file, followed by a line that marks whether the script went on."""
+    block = INSTALL[INSTALL.index("slow_status=0"):]
+    block = block[:block.index('<<<"$SLOW_PLAN"') + len('<<<"$SLOW_PLAN"')]
+    node = tmp_path / "node.yaml"
+    node.write_text(node_text)
+    script = tmp_path / "plan.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        "REPO='%s'\nNODE_FILE='%s'\n%s\n"
+        "echo \"REACHED $HAS_SLOW ${SLOW_INTERVAL:-none}\"\n"
+        % (REPO, node, block))
+    return node, subprocess.run(["bash", str(script)], capture_output=True,
+                                text=True, env=_python3_on_path(tmp_path),
+                                timeout=60)
+
+
+SLOW_NODE = """
+site: s
+node: n
+measurement: m
+devices:
+  - {name: host, driver: host, mode: poll}
+"""
+
+
+def test_a_slow_poll_interval_the_loader_refuses_stops_before_any_change(
+        tmp_path):
+    """A command substitution that fails under set -e ends the script with
+    no word of why. The probe must say which file and which key, and stop
+    before the fragments telegraf is running are removed."""
+    node, result = _run_the_slow_plan(
+        tmp_path, SLOW_NODE + "slow_poll_interval: soon\n")
+    assert result.returncode != 0
+    assert "REACHED" not in result.stdout
+    assert "slow_poll_interval" in result.stderr
+    assert str(node) in result.stderr
+    assert "Nothing under /etc/telegraf/telegraf.d was changed" in result.stderr
+
+
+def test_a_usable_slow_poll_interval_reaches_the_fragment(tmp_path):
+    _, result = _run_the_slow_plan(
+        tmp_path, SLOW_NODE + "slow_poll_interval: 1m\n")
+    assert result.returncode == 0, result.stderr
+    assert "REACHED no 60s" in result.stdout
+
+
+def test_a_node_without_a_slow_poll_interval_keeps_the_default(tmp_path):
+    _, result = _run_the_slow_plan(tmp_path, SLOW_NODE)
+    assert result.returncode == 0, result.stderr
+    assert "REACHED no none" in result.stdout
+
+
+def test_the_node_file_is_read_before_any_fragment_is_removed():
+    """Both reads that can refuse a node file run before the first removal,
+    so a refusal leaves telegraf's inputs exactly as they were."""
+    first_removal = INSTALL_CODE.index("rm -f /etc/telegraf/telegraf.d/")
+    assert INSTALL_CODE.index("SLOW_PLAN=$(") < first_removal
+    assert INSTALL_CODE.index("--list") < first_removal
+
+
+def test_a_failing_listing_is_reported_and_stops_the_install():
+    """Piped into sed under pipefail, a listing that fails ends the script
+    silently. It is captured, and a failure says so before it exits."""
+    section = INSTALL_CODE[INSTALL_CODE.index(
+        'echo "==> what this node expects to collect"'):]
+    section = section[:section.index('echo "==> telegraf inputs"')]
+    assert "--list | sed" not in section.replace("\\\n", " ")
+    assert "|| list_status=$?" in section
+    assert "exit 1" in section
+    assert "ERROR" in section
 
 
 def test_a_failing_device_is_visible_without_relying_on_stderr():
@@ -321,6 +410,14 @@ def test_the_installer_gives_telegraf_a_writable_home():
     assert "WorkingDirectory=/var/lib/monitoring" in INSTALL
 
 
+def test_the_state_directory_gets_its_group_and_mode_in_one_step():
+    """Narrowing the mode and widening it again on every run leaves a moment
+    when a running collector or controller cannot write its state."""
+    assert "install -d -m 0775 -g telegraf /var/lib/monitoring" in INSTALL_CODE
+    assert "chmod g+w /var/lib/monitoring" not in INSTALL_CODE
+    assert "chgrp telegraf /var/lib/monitoring" not in INSTALL_CODE
+
+
 def test_the_installer_pins_the_gpio_backend():
     """The sysfs backend does not release a pin when the process dies, so
     every restart finds the pin busy and the collector never recovers. The
@@ -328,6 +425,93 @@ def test_the_installer_pins_the_gpio_backend():
     load-shedding fail-safe depends on, so it is chosen rather than left to a
     silent fallback."""
     assert "GPIOZERO_PIN_FACTORY=lgpio" in INSTALL
+
+
+def _telegraf_drop_in():
+    start = INSTALL.index(
+        "cat > /etc/systemd/system/telegraf.service.d/pi-monitoring.conf <<'UNIT'")
+    body = INSTALL[start:]
+    return body[body.index("\n") + 1:body.index("\nUNIT\n")]
+
+
+def test_telegraf_gets_the_credentials_file_in_its_environment():
+    """An output that names ${INFLUX_TOKEN} needs the file in telegraf's
+    environment, and the dash keeps a machine without the file starting."""
+    lines = _telegraf_drop_in().splitlines()
+    assert "EnvironmentFile=-/etc/monitoring/influx.env" in lines
+
+
+def test_a_token_in_etc_default_telegraf_keeps_winning():
+    """A machine whose working token is in /etc/default/telegraf must keep
+    using it when an influx.env sits beside it. The later EnvironmentFile
+    wins for a name both define."""
+    lines = _telegraf_drop_in().splitlines()
+    ours = lines.index("EnvironmentFile=-/etc/monitoring/influx.env")
+    assert lines.index("EnvironmentFile=-/etc/default/telegraf") > ours
+    assert "EnvironmentFile=" not in lines, (
+        "an empty EnvironmentFile= drops the package unit's own files")
+
+
+OUTPUT_EXAMPLE = REPO / "deploy" / "telegraf.d" / "influxdb-output.conf.example"
+
+
+def test_the_output_example_reads_every_credential_from_the_environment():
+    text = OUTPUT_EXAMPLE.read_text()
+    code = _strip_comments(text)
+    assert "[[outputs.influxdb_v2]]" in code
+    for name in ("INFLUX_HOST", "INFLUX_TOKEN", "INFLUX_ORG", "INFLUX_BUCKET"):
+        assert "${%s}" % name in code, name
+        assert re.search(r"^%s=" % name,
+                         (REPO / "influx.env.example").read_text(),
+                         re.MULTILINE), name
+
+
+def test_the_installer_never_installs_or_overwrites_an_output():
+    """A machine's own output and its credentials are left exactly as they
+    are. The example is copied by hand, and only where there is none."""
+    assert "influxdb-output.conf" not in INSTALL_CODE.replace(
+        "influxdb-output.conf.example.", "")
+    assert "outputs." not in INSTALL_CODE.replace(
+        "'^[[:space:]]*\\[\\[outputs\\.'", "")
+
+
+def test_the_documented_output_name_survives_the_installer():
+    """The installer removes its own fragment names on every run, so an
+    output installed under one of them disappears at the next update."""
+    import fnmatch
+    removed = re.findall(r"rm -f /etc/telegraf/telegraf\.d/(\S+)", INSTALL_CODE)
+    assert removed
+    for doc in (OUTPUT_EXAMPLE.read_text(),
+                (REPO / "docs" / "bringup.md").read_text()):
+        assert "/etc/telegraf/telegraf.d/influxdb-output.conf\n" in doc
+    for pattern in removed:
+        assert not fnmatch.fnmatch("influxdb-output.conf", pattern), pattern
+
+
+def test_the_installer_warns_when_telegraf_has_no_output():
+    assert "telegraf has no output on this machine" in INSTALL_CODE
+
+
+def test_the_bringup_guide_confirms_points_reach_the_database():
+    """telegraf runs with no output and still reports active, so a guide
+    that stops at is-active passes a node that sends nothing."""
+    doc = (REPO / "docs" / "bringup.md").read_text()
+    confirm = doc[doc.index("## 5. Confirm it works"):doc.index("## 6.")]
+    assert "\\[\\[outputs\\." in confirm
+    assert "from(bucket:" in confirm and "range(start: -10m)" in confirm
+
+
+def test_the_bringup_guide_never_puts_a_git_token_on_a_command_line():
+    """A token in a clone URL is in the process list while git runs, in
+    shell history, and in .git/config, which anyone on the machine reads."""
+    doc = (REPO / "docs" / "bringup.md").read_text()
+    assert not re.search(r"https://[^\s/]*@", doc), (
+        "a URL in the guide carries credentials")
+    assert "<token>" not in doc
+    install = doc[doc.index("## 3. Install"):doc.index("## 4. Credentials")]
+    assert "read -s" in install
+    assert "git credential approve" in install
+    assert "/opt/monitoring/.git/config" in install
 
 
 def test_the_credentials_file_is_readable_by_the_service_that_needs_it():
@@ -935,6 +1119,83 @@ def test_a_controller_that_will_not_start_does_not_fail_the_install():
     section = section[:section.index("echo \"==> restarting telegraf\"")]
     assert "exit 1" not in section, (
         "a controller that will not start aborts the install")
+
+
+FAKE_SYSTEMCTL = r'''#!/usr/bin/env bash
+n=$(cat "$CHECK_COUNTER")
+line=$(sed -n "$((n + 1))p" "$CHECK_TABLE")
+read -r active restarts entered <<<"$line"
+if [[ "$1" == is-active ]]; then
+    if [[ "$active" != yes ]]; then
+        echo $((n + 1)) > "$CHECK_COUNTER"
+        exit 3
+    fi
+    exit 0
+fi
+if [[ "$1" == show ]]; then
+    echo $((n + 1)) > "$CHECK_COUNTER"
+    printf 'NRestarts=%s\nActiveEnterTimestamp=%s\n' "$restarts" "$entered"
+fi
+'''
+
+
+def _controller_report(tmp_path, checks):
+    """The installer's real start check for the controller, run with bash
+    against a fake systemctl.
+
+    `checks` is one (active, NRestarts, ActiveEnterTimestamp) entry per
+    check, in order. Waiting is replaced by nothing, so the test is quick.
+    """
+    block = INSTALL[INSTALL.index("        controller_settled() {"):]
+    block = block[:block.index("        # Restarted, not only enabled")]
+    counter = tmp_path / "count"
+    counter.write_text("0")
+    table = tmp_path / "checks"
+    table.write_text("".join("%s %s %s\n" % c for c in checks))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "systemctl"
+    fake.write_text(FAKE_SYSTEMCTL)
+    fake.chmod(0o755)
+    script = tmp_path / "check.sh"
+    script.write_text("#!/usr/bin/env bash\nset -euo pipefail\n"
+                      "sleep() { :; }\n" + block)
+    env = dict(os.environ)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    env["CHECK_COUNTER"] = str(counter)
+    env["CHECK_TABLE"] = str(table)
+    return subprocess.run(["bash", str(script)], capture_output=True,
+                          text=True, env=env, timeout=60)
+
+
+def test_a_controller_that_stays_up_is_reported_running(tmp_path):
+    result = _controller_report(tmp_path, [("yes", 0, "t1")] * 10)
+    assert result.returncode == 0, result.stderr
+    assert "monitoring-control is running" in result.stdout
+
+
+def test_a_controller_that_restarts_inside_the_window_is_not_running(
+        tmp_path):
+    """Active at both looks is not enough: a controller that died and came
+    back between them is a crash loop."""
+    checks = [("yes", 0, "t1")] * 5 + [("yes", 1, "t2")] * 5
+    result = _controller_report(tmp_path, checks)
+    assert result.returncode == 0, result.stderr
+    assert "monitoring-control is running" not in result.stdout
+    assert "did NOT start" in result.stderr
+
+
+def test_a_controller_that_fails_a_few_seconds_in_is_not_running(tmp_path):
+    checks = [("yes", 0, "t1")] * 4 + [("no", 0, "t1")] * 6
+    result = _controller_report(tmp_path, checks)
+    assert "monitoring-control is running" not in result.stdout
+    assert "did NOT start" in result.stderr
+
+
+def test_a_controller_slow_to_come_up_is_still_found_running(tmp_path):
+    checks = [("no", 0, "-")] * 3 + [("yes", 0, "t1")] * 7
+    result = _controller_report(tmp_path, checks)
+    assert "monitoring-control is running" in result.stdout
 
 
 def test_the_install_script_writes_a_location_template_and_never_values():

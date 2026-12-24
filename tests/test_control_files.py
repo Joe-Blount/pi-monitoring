@@ -220,6 +220,41 @@ def test_a_write_that_fails_leaves_nothing_behind(tmp_path):
     assert os.listdir(tmp_path) == []
 
 
+def test_a_write_never_follows_a_link_planted_at_the_temp_name(tmp_path):
+    """The temp name is predictable and the directory is shared with the
+    telegraf group, so a link waiting there must not carry a write made as
+    root to wherever it points."""
+    victim = tmp_path / "victim"
+    victim.write_text("untouched")
+    path = str(tmp_path / "x.json")
+    os.symlink(str(victim), "%s.%d.tmp" % (path, os.getpid()))
+    files.write_json(path, {"a": 1})
+    assert victim.read_text() == "untouched"
+    assert files.read_json(path) == {"a": 1}
+    assert not os.path.islink(path)
+    assert sorted(os.listdir(tmp_path)) == ["victim", "x.json"]
+
+
+def test_a_stale_file_at_the_temp_name_is_replaced_not_reused(tmp_path):
+    """A file left at the temp name keeps its own owner and mode if it is
+    opened and written, so it is removed and the temp file made fresh."""
+    path = str(tmp_path / "x.json")
+    stale = "%s.%d.tmp" % (path, os.getpid())
+    with open(stale, "w") as handle:
+        handle.write("stale content much longer than the record itself")
+    os.chmod(stale, 0o666)
+    files.write_json(path, {"a": 1}, mode=0o640)
+    assert files.read_json(path) == {"a": 1}
+    assert os.stat(path).st_mode & 0o777 == 0o640
+    assert os.listdir(tmp_path) == ["x.json"]
+
+
+def test_a_write_with_a_mode_lands_with_exactly_that_mode(tmp_path):
+    path = str(tmp_path / "x.json")
+    files.write_json(path, {"a": 1}, mode=0o644)
+    assert os.stat(path).st_mode & 0o777 == 0o644
+
+
 def test_a_damaged_json_file_reads_as_none(tmp_path):
     path = tmp_path / "x.json"
     path.write_text("{not json")

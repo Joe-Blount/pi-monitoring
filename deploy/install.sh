@@ -244,11 +244,17 @@ esac
 
 echo "==> directories"
 install -d -m 0755 /etc/monitoring
-install -d -m 0755 /var/lib/monitoring
 # State files are written by whatever runs the collectors. telegraf needs to be
 # able to keep a rain total or a lockout counter across a restart.
-chgrp telegraf /var/lib/monitoring 2>/dev/null || true
-chmod g+w /var/lib/monitoring 2>/dev/null || true
+#
+# The final group and mode in one step. Setting a narrower mode first and
+# widening it after leaves a moment, on every run, when a running collector
+# or controller cannot write its state.
+if getent group telegraf >/dev/null; then
+    install -d -m 0775 -g telegraf /var/lib/monitoring
+else
+    install -d -m 0755 /var/lib/monitoring
+fi
 
 echo "==> desktop audio"
 # The desktop image runs PipeWire and its session manager, wireplumber, in
@@ -406,6 +412,18 @@ echo "==> service environment"
 # decides. So the backend is pinned here rather than left to a fallback
 # nobody would notice, and HOME is set so a driver that does read it sees the
 # same value the checks use.
+#
+# The credentials file reaches telegraf's environment here, so an output
+# that names ${INFLUX_TOKEN} and its neighbours can use it. See
+# deploy/telegraf.d/influxdb-output.conf.example. systemd reads the file
+# itself, as root, before telegraf starts.
+#
+# The leading dash makes a missing file no error, so a machine that carries
+# its token some other way starts exactly as it did. /etc/default/telegraf is
+# named again after it, and the later file wins for a name both define, so a
+# machine whose working token lives there keeps using it even when an older
+# influx.env sits beside it. The package's own unit already reads that file;
+# reading it a second time changes nothing else.
 install -d -m 0755 /etc/systemd/system/telegraf.service.d
 cat > /etc/systemd/system/telegraf.service.d/pi-monitoring.conf <<'UNIT'
 # Written by pi-monitoring's install script.
@@ -413,10 +431,12 @@ cat > /etc/systemd/system/telegraf.service.d/pi-monitoring.conf <<'UNIT'
 Environment=HOME=/var/lib/monitoring
 WorkingDirectory=/var/lib/monitoring
 Environment=GPIOZERO_PIN_FACTORY=lgpio
+EnvironmentFile=-/etc/monitoring/influx.env
+EnvironmentFile=-/etc/default/telegraf
 UNIT
 systemctl daemon-reload
-echo "    telegraf given a writable working directory and home, and the"
-echo "    lgpio pin backend"
+echo "    telegraf given a writable working directory and home, the lgpio"
+echo "    pin backend, and /etc/monitoring/influx.env if it exists"
 
 echo "==> group membership"
 # Reading a GPIO, an I2C bus or a serial port needs the group, and the failure
@@ -427,87 +447,6 @@ for group in gpio i2c dialout plugdev bluetooth; do
         usermod -aG "$group" telegraf 2>/dev/null && echo "    telegraf added to $group" || true
     fi
 done
-
-echo "==> telegraf inputs"
-install -d -m 0755 /etc/telegraf/telegraf.d
-
-# Remove this project's previous fragments first. Without that, a device
-# deleted from a node file would leave its stanza behind and telegraf would
-# keep running a collector for hardware that is no longer declared.
-rm -f /etc/telegraf/telegraf.d/pi-monitoring.conf
-rm -f /etc/telegraf/telegraf.d/pi-monitoring-*.conf
-# Every fragment spelling this project has ever written, removed so that an
-# installation carrying an older one is tidied. Both spellings matter: a
-# monitoring-<node>-*.conf left behind beside its pi-monitoring counterpart
-# starts two execd children for one device. They then fight over the serial
-# port and the GPIO and restart every ten seconds for ever.
-rm -f /etc/telegraf/telegraf.d/monitoring.conf
-rm -f /etc/telegraf/telegraf.d/monitoring-*.conf
-
-# Poll devices: one exec input for the whole node, common to every machine.
-install -m 0644 "$REPO/deploy/telegraf.d/monitoring.conf" \
-    /etc/telegraf/telegraf.d/pi-monitoring.conf
-
-# A second collector for devices whose single read can take tens of seconds,
-# installed only when this node declares one. Sharing the fast input would let
-# one unreachable battery silence the whole node every cycle.
-has_slow_devices() {
-    ( cd "$REPO" && python3 - "$NODE_FILE" <<'PYEOF'
-import sys
-try:
-    from monitoring import config, drivers, runner
-    node = config.load(sys.argv[1], drivers.names())
-except Exception as exc:
-    sys.stderr.write("%s\n" % exc)
-    sys.exit(2)
-sys.exit(0 if runner.poll_devices(node, "slow") else 1)
-PYEOF
-    )
-}
-
-if has_slow_devices; then
-    install -m 0644 "$REPO/deploy/telegraf.d/monitoring-slow.conf" \
-        /etc/telegraf/telegraf.d/pi-monitoring-slow.conf
-    # A node can read its slow devices more often than the default, at the
-    # cost of the phone applications finding them busy more often. The blind
-    # does, because its irrigation load checks the pump on the shunt.
-    SLOW_INTERVAL=$(
-        cd "$REPO" && python3 - "$NODE_FILE" <<'SLOWEOF' 2>/dev/null
-import sys
-from monitoring import config, drivers, duration
-node = config.load(sys.argv[1], drivers.names())
-value = node.raw.get("slow_poll_interval")
-if value is not None:
-    print("%ds" % duration.seconds(value, "slow_poll_interval"))
-SLOWEOF
-    )
-    if [[ -n "$SLOW_INTERVAL" ]]; then
-        sed -i "s/^  interval = \"180s\"/  interval = \"$SLOW_INTERVAL\"/" \
-            /etc/telegraf/telegraf.d/pi-monitoring-slow.conf
-    fi
-    echo "    installed the slow-device collector${SLOW_INTERVAL:+, every $SLOW_INTERVAL}"
-elif [ $? -ne 1 ]; then
-    echo "    WARNING: could not tell whether this node has slow devices."
-    echo "             Not installing the slow collector. If a Bluetooth"
-    echo "             device never reports, that is why."
-fi
-
-# Resident devices: one execd stanza each, committed per node. A node with
-# none is normal and the loop simply finds nothing.
-# Per NODE, not per site. A site's nodes have different devices: installing
-# the whole site's fragments on one node would start collectors for hardware
-# attached to a different machine.
-resident=0
-if [[ -d "$REPO/sites/$SITE/telegraf.d" ]]; then
-    for fragment in "$REPO/sites/$SITE/telegraf.d/$NODE"-*.conf; do
-        [[ -e "$fragment" ]] || continue
-        install -m 0644 "$fragment" \
-            "/etc/telegraf/telegraf.d/pi-monitoring-$(basename "$fragment")"
-        resident=$((resident + 1))
-    done
-fi
-echo "    1 poll fragment and $resident resident fragment(s) installed"
-echo "    (inputs only; the output on this machine is left exactly as it was)"
 
 # Every check below runs as telegraf, in the environment the service itself
 # gets, through this one helper.
@@ -545,8 +484,117 @@ as_telegraf() {
 # turns a mismatch into something visible at install rather than into data
 # that silently never arrives.
 echo "==> what this node expects to collect"
-as_telegraf /opt/monitoring/bin/collect \
-    --node /etc/monitoring/node.yaml --list | sed "s/^/    /"
+# Captured, then printed. Piped straight into sed under pipefail, a listing
+# that fails ends the script with no word of why. It runs before anything
+# under telegraf.d is touched, so a node file the collector refuses stops the
+# install with telegraf's inputs exactly as they were.
+list_status=0
+EXPECTED=$(as_telegraf /opt/monitoring/bin/collect \
+    --node /etc/monitoring/node.yaml --list) || list_status=$?
+if [[ "$list_status" != "0" ]]; then
+    echo "    ERROR: collect --list failed with status $list_status for" >&2
+    echo "    $NODE_FILE. The reason is above. Nothing under" >&2
+    echo "    /etc/telegraf/telegraf.d was changed. Fix that and run this again." >&2
+    exit 1
+fi
+printf '%s\n' "$EXPECTED" | sed "s/^/    /"
+
+
+echo "==> telegraf inputs"
+install -d -m 0755 /etc/telegraf/telegraf.d
+
+# What the slow collector needs, read before any fragment is removed. A
+# second collector serves devices whose single read can take tens of seconds,
+# installed only when this node declares one: sharing the fast input would
+# let one unreachable battery silence the whole node every cycle. A node can
+# also read its slow devices more often than the default, at the cost of the
+# phone applications finding them busy more often. The blind does, because
+# its irrigation load checks the pump on the shunt.
+#
+# One probe, captured with its status. A failing command substitution under
+# set -e ends the script with no word of why, and here that would leave the
+# fragments removed, none put back in their place and telegraf not restarted. A
+# node file the loader refuses, a slow_poll_interval it cannot use included,
+# stops the install here with the loader's reason and telegraf's inputs
+# exactly as they were.
+slow_status=0
+SLOW_PLAN=$(
+    cd "$REPO" && python3 - "$NODE_FILE" <<'SLOWEOF'
+import sys
+try:
+    from monitoring import config, drivers, duration, runner
+    node = config.load(sys.argv[1], drivers.names())
+    interval = ""
+    value = node.raw.get("slow_poll_interval")
+    if value is not None:
+        interval = "%ds" % duration.seconds(value, "slow_poll_interval")
+    slow = bool(runner.poll_devices(node, "slow"))
+except Exception as exc:
+    sys.stderr.write("%s\n" % exc)
+    sys.exit(2)
+print("%s %s" % ("yes" if slow else "no", interval))
+SLOWEOF
+) || slow_status=$?
+if [[ "$slow_status" != "0" ]]; then
+    echo "    ERROR: could not read $NODE_FILE to plan the collectors." >&2
+    echo "    The reason is above; slow_poll_interval is read here too." >&2
+    echo "    Nothing under /etc/telegraf/telegraf.d was changed. Fix the" >&2
+    echo "    node file and run this again." >&2
+    exit 1
+fi
+read -r HAS_SLOW SLOW_INTERVAL <<<"$SLOW_PLAN"
+
+# Remove this project's previous fragments first. Without that, a device
+# deleted from a node file would leave its stanza behind and telegraf would
+# keep running a collector for hardware that is no longer declared.
+rm -f /etc/telegraf/telegraf.d/pi-monitoring.conf
+rm -f /etc/telegraf/telegraf.d/pi-monitoring-*.conf
+# Every fragment spelling this project has ever written, removed so that an
+# installation carrying an older one is tidied. Both spellings matter: a
+# monitoring-<node>-*.conf left behind beside its pi-monitoring counterpart
+# starts two execd children for one device. They then fight over the serial
+# port and the GPIO and restart every ten seconds for ever.
+rm -f /etc/telegraf/telegraf.d/monitoring.conf
+rm -f /etc/telegraf/telegraf.d/monitoring-*.conf
+
+# Poll devices: one exec input for the whole node, common to every machine.
+install -m 0644 "$REPO/deploy/telegraf.d/monitoring.conf" \
+    /etc/telegraf/telegraf.d/pi-monitoring.conf
+
+if [[ "$HAS_SLOW" == "yes" ]]; then
+    install -m 0644 "$REPO/deploy/telegraf.d/monitoring-slow.conf" \
+        /etc/telegraf/telegraf.d/pi-monitoring-slow.conf
+    if [[ -n "$SLOW_INTERVAL" ]]; then
+        sed -i "s/^  interval = \"180s\"/  interval = \"$SLOW_INTERVAL\"/" \
+            /etc/telegraf/telegraf.d/pi-monitoring-slow.conf
+    fi
+    echo "    installed the slow-device collector${SLOW_INTERVAL:+, every $SLOW_INTERVAL}"
+fi
+
+# Resident devices: one execd stanza each, committed per node. A node with
+# none is normal and the loop simply finds nothing.
+# Per NODE, not per site. A site's nodes have different devices: installing
+# the whole site's fragments on one node would start collectors for hardware
+# attached to a different machine.
+resident=0
+if [[ -d "$REPO/sites/$SITE/telegraf.d" ]]; then
+    for fragment in "$REPO/sites/$SITE/telegraf.d/$NODE"-*.conf; do
+        [[ -e "$fragment" ]] || continue
+        install -m 0644 "$fragment" \
+            "/etc/telegraf/telegraf.d/pi-monitoring-$(basename "$fragment")"
+        resident=$((resident + 1))
+    done
+fi
+echo "    1 poll fragment and $resident resident fragment(s) installed"
+echo "    (inputs only; the output on this machine is left exactly as it was)"
+# Read only. The output is never written here, but a machine with none
+# collects everything and sends it nowhere, and nothing else says so.
+if ! grep -Eqs '^[[:space:]]*\[\[outputs\.' /etc/telegraf/telegraf.conf \
+        /etc/telegraf/telegraf.d/*.conf; then
+    echo "    WARNING: telegraf has no output on this machine, so nothing it" >&2
+    echo "    collects reaches a database. To add one, see" >&2
+    echo "    deploy/telegraf.d/influxdb-output.conf.example." >&2
+fi
 
 echo "==> checking devices"
 # telegraf's resident children hold the GPIO pins and serial ports. Probing
@@ -673,8 +721,30 @@ WANTS
         # outcome this whole block is written to handle could never be
         # reached.
         systemctl restart monitoring-control || true
-        sleep 2
-        if systemctl is-active --quiet monitoring-control; then
+        # Running means active at the last of ten checks a second apart, and
+        # the same run as at the first check that found it active: the same
+        # restart count and the same moment it became active. A single look
+        # after a short pause calls a controller that fails a few seconds in,
+        # or one caught between two restarts, running.
+        controller_settled() {
+            local first="" state="" active=no _
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                sleep 1
+                if systemctl is-active --quiet monitoring-control; then
+                    active=yes
+                    state=$(systemctl show monitoring-control \
+                        -p NRestarts -p ActiveEnterTimestamp 2>/dev/null) \
+                        || state=""
+                    if [[ -z "$first" ]]; then
+                        first="$state"
+                    fi
+                else
+                    active=no
+                fi
+            done
+            [[ "$active" == "yes" && "$state" == "$first" ]]
+        }
+        if controller_settled; then
             echo "    monitoring-control is running"
         else
             # Not fatal. A controller that will not start must not block a

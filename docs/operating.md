@@ -533,9 +533,14 @@ makes a dashboard of its own, so delete the old one first.
   ten-minute average, looked up over the last year). The table lists each
   run and splits its hours into charging with the cells under 3.45 V,
   balancing at the top and after the balance. The voltage graph also shows
-  the charge controller's reading. A window counts as running with 150 W or more of charge beyond solar,
-  or with the controller making under 50 W and the bank at 13.8 V or more,
-  which is a charger holding a full bank.
+  the charge controller's reading. A five-minute window counts as running
+  with 150 W or more of charge beyond solar. It also counts with the
+  controller making under 50 W and the bank at 13.8 V or more, which is a
+  charger holding a full bank, but only while some charge comes into the
+  bank beyond what the controller made. The controller holding a full bank
+  in float under a small load makes under 50 W at that voltage too, and then
+  all of the bank's charge is its own, so it is not counted. The energy in
+  range sums the charge beyond solar of the running windows only.
 - [blind1-chins.json](dashboards/blind1-chins.json): the Chins pack from its
   own battery management system. The top row is the newest reading in the
   last hour, so a pack that has stopped answering shows empty rather than an
@@ -769,7 +774,7 @@ did, and the charge controller is needed to tell what the loads used.
 | `bank_in_wh` | Energy into the bank through the shunt, heater draw included. |
 | `bank_out_wh` | Energy out of the bank through the shunt. |
 | `bank_net_wh` | `bank_in_wh` less `bank_out_wh`. Heater energy is in it but is not stored, so on a cold day it reads high. |
-| `ah_net` | The change in the shunt's remaining capacity. A cross-check on the sign of `bank_net_wh`. It flattens while the shunt is clamped at full or empty. |
+| `ah_net` | The change in the shunt's remaining capacity. A cross-check on the sign of `bank_net_wh`. It flattens while the shunt is clamped at full or empty. A sync or a clamp of the shunt's count sets the remaining capacity in one step, and that step is in the day's `ah_net` as if the bank had taken or given that charge. A day with a sync or a clamp reads off from `bank_net_wh` by the size of the change. |
 | `solar_wh` | The charge controller's production, from its lifetime yield. |
 | `load_wh` | Everything the loads used: `solar_wh` less `bank_net_wh`. Includes the wiring loss between the controller and the shunt. Leaves out heater energy. Blank on a generator day: the generator charges the bank through the shunt and not through the controller, so its energy would count as load. |
 | `direct_solar_wh` | Solar the loads used without it crossing the shunt: `solar_wh` less `bank_in_wh`, held at zero. |
@@ -777,9 +782,9 @@ did, and the charge controller is needed to tell what the loads used.
 | `est_load_wh` | `load_wh` on an ordinary day. On a generator day, the mean `load_wh` of the ordinary days in the table, as an estimate. Today and any day with under 90% shunt coverage are left out of the mean. `NaN` when the table has no ordinary day. |
 | `night_load_wh` | Energy out of the bank while the controller produced nothing. A stretch with no shunt readings is left out, since it could hold daylight. |
 | `night_hours` | How long the controller produced nothing. An overcast day is not night. |
-| `night_avg_w` | `night_load_wh` over the time its readings cover: the load's average draw in the dark. A gap leaves out its energy and its time together, so it does not pull the average down. |
+| `night_avg_w` | `night_load_wh` over the time its readings cover: the load's average draw in the dark. A gap leaves out its energy and its time together, so it does not pull the average down. A step the shunt reads as charging, such as a charger running at night, is left out of both in the same way. |
 | `solar_wh_check` | The controller's output power, summed from its snapshots. It should land close to `solar_wh`. A large gap means missing controller readings. A controller outage across midnight puts its yield on the later day. |
-| `shunt_coverage_pct` | Shunt readings received, of one a minute in the day so far. Well under 100 means the day had a gap. The energy across a gap is kept, but all of it is filed in the direction of the reading that ends the gap, and on that reading's day. |
+| `shunt_coverage_pct` | Shunt readings received, of one a minute in the day so far. The day is the real local day, 23 or 25 hours long when the clocks change. Well under 100 means the day had a gap. The energy across a gap is kept, but all of it is filed in the direction of the reading that ends the gap, and on that reading's day. |
 
 A day's `load_wh` is what the loads drew at that day's state of charge. The
 shedding ladder cuts the cameras and the recorder as the charge falls, and a

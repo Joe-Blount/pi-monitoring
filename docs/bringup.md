@@ -116,20 +116,46 @@ sudo /opt/monitoring/deploy/install.sh <site> <node>
 ```
 
 If the repository is private, a plain clone on the machine fails with an
-authentication prompt and no checkout. Two ways round it:
+authentication prompt and no checkout. Two ways round it.
+
+A read-only token, stored once for root's git and used by every later fetch.
+It is read from the terminal the same way the InfluxDB token is in step 4, so
+it never reaches a command line, a process list or shell history, and the
+clone URL carries no secret:
 
 ```
-# a read-only token, which also serves every later git pull
-sudo git clone https://<token>@github.com/<owner>/<repo> /opt/monitoring
+read -s -p "paste read-only git token: " T; echo
+T="${T//[[:space:]]/}"
+sudo git config --global credential.helper store
+printf 'protocol=https\nhost=github.com\nusername=x-access-token\npassword=%s\n\n' "$T" \
+    | sudo git credential approve
+unset T
+sudo chmod 600 /root/.git-credentials
+sudo git clone https://github.com/<owner>/<repo> /opt/monitoring
+```
 
-# or copy from a machine that already has it, needing no credentials and
-# no uplink
+`printf` is a shell builtin, so the token is not an argument of any process.
+The store helper keeps it in plain text in `/root/.git-credentials`, mode 600,
+readable by root alone. `/opt/monitoring/.git/config` then holds only the plain
+URL. It is mode 644 and anyone on the machine can read it, so a token must
+never be written into the remote URL there. Check with
+`sudo git -C /opt/monitoring remote -v`, which must show no token. If it shows
+one, store the token as above and then put the plain URL back:
+
+```
+sudo git -C /opt/monitoring remote set-url origin https://github.com/<owner>/<repo>
+```
+
+Or copy from a machine that already has it, needing no credentials and no
+uplink:
+
+```
 rsync -a ~/path/to/repo/ <user>@<machine>:/tmp/monitoring/
 ```
 
-A token scoped to one repository with read access to contents is enough. It is
-stored in plain text in the clone's config, which is why it should be read-only
-and scoped to one repository.
+A token scoped to one repository with read access to contents is enough. Keep
+it read-only and scoped to one repository, because it sits on the card in
+plain text.
 
 The script does not care where the files are. If it runs from anywhere other
 than `/opt/monitoring`, it symlinks its own location there, so a copy in a home
@@ -161,7 +187,11 @@ What it does:
 - links `/etc/monitoring/node.yaml` to the node file you named
 - adds the telegraf user to the `gpio`, `i2c`, `dialout` and `bluetooth` groups
 - installs telegraf **inputs** only, and never touches the output, so a machine
-  that already writes to InfluxDB keeps its configuration and its credentials
+  that already writes to InfluxDB keeps its configuration and its credentials.
+  It warns when the machine has no output at all
+- gives telegraf the variables in `/etc/monitoring/influx.env`, when that file
+  exists, through its systemd drop-in. A name that `/etc/default/telegraf` also
+  sets keeps the value from `/etc/default/telegraf`
 - removes its own previous fragments first, so a device you deleted from a node
   file does not leave a collector running for hardware that is gone
 - checks each device, warns about failures, and does not refuse
@@ -198,6 +228,28 @@ service that needs it read it.
 
 The same applies to any output fragment written into
 `/etc/telegraf/telegraf.d/` by hand.
+
+The variables reach telegraf through the drop-in the install script writes,
+`/etc/systemd/system/telegraf.service.d/pi-monitoring.conf`. They are used only
+by an output that names them. If the machine has no output yet, check first:
+
+```
+sudo grep -rn '^\s*\[\[outputs\.' /etc/telegraf/telegraf.conf /etc/telegraf/telegraf.d/
+```
+
+If that prints nothing, install the example output, which reads these
+variables, and restart telegraf:
+
+```
+sudo install -m 0644 /opt/monitoring/deploy/telegraf.d/influxdb-output.conf.example \
+    /etc/telegraf/telegraf.d/influxdb-output.conf
+sudo systemctl restart telegraf
+```
+
+If it prints a line, the machine already has an output. Leave it as it is.
+Keep the name `influxdb-output.conf`: the install script removes
+`pi-monitoring*.conf`, `monitoring.conf` and `monitoring-*.conf` from that
+directory on every run.
 
 The token needs **write** permission and nothing else. Nothing in this project
 reads from InfluxDB.
@@ -258,10 +310,33 @@ journalctl -u telegraf -f
 Watch for a minute. Write failures are logged, never discarded, so a `401` or
 a `403` appears here rather than silently stopping the data.
 
-**Is it arriving?** Query the bucket for your measurement over the last few
-minutes. Every device should be present, including any you marked
-`enabled: false`, which publish `enabled=0.0` so that an absence always means
-failure rather than a decision somebody made months ago.
+An active telegraf proves only that it started. It runs with no output at all
+when it has none or cannot read one, so confirm the output exists:
+
+```
+sudo grep -rn '^\s*\[\[outputs\.' /etc/telegraf/telegraf.conf /etc/telegraf/telegraf.d/
+```
+
+Expect one line. None means nothing is sent anywhere; see step 4.
+
+**Is it arriving?** This is the step that proves the node works. Run this in
+the InfluxDB Data Explorer, from any machine, with your own bucket,
+measurement and node, after telegraf has run for five minutes:
+
+```
+from(bucket: "<your bucket>")
+    |> range(start: -10m)
+    |> filter(fn: (r) => r._measurement == "<measurement>" and r.node == "<node>")
+    |> group(columns: ["device"])
+    |> last()
+    |> keep(columns: ["device", "_time"])
+```
+
+Expect one row per device in `collect --list`, each with a recent time. That
+includes any you marked `enabled: false`, which publish `enabled=0.0` so that
+an absence always means failure rather than a decision somebody made months
+ago. No rows at all means no point reached the database: go back to the
+telegraf log above.
 
 ---
 
