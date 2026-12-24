@@ -161,6 +161,7 @@ def run_control(tmp_path, *args, extra_env=None, timeout=30):
     env["MONITORING_PUBLISHED"] = str(tmp_path / "published.json")
     env["MONITORING_HIGH_WATER"] = str(tmp_path / "hw.json")
     env["MONITORING_LATCHES"] = str(tmp_path / "latches.json")
+    env["MONITORING_BALANCE"] = str(tmp_path / "top-balance.json")
     env["MONITORING_BOOT_ID"] = BOOT
     # As on a kernel that frees outputs, whatever the machine running this
     # reports. A test about the other kind passes a file of its own.
@@ -439,6 +440,7 @@ def _start_run(tmp_path, node, extra_env=None):
     env["MONITORING_PUBLISHED"] = str(tmp_path / "published.json")
     env["MONITORING_HIGH_WATER"] = str(tmp_path / "hw.json")
     env["MONITORING_LATCHES"] = str(tmp_path / "latches.json")
+    env["MONITORING_BALANCE"] = str(tmp_path / "top-balance.json")
     env["MONITORING_BOOT_ID"] = BOOT
     # As on a kernel that frees outputs, whatever the machine running this
     # reports. A test about the other kind passes a file of its own.
@@ -1202,3 +1204,169 @@ def test_the_shedding_switch_is_taken_on_an_untrusted_clock(tmp_path):
     assert result.returncode == 0, result.stderr
     assert json.loads(switches_path(tmp_path).read_text())[
         "shedding_enabled"] is False
+
+
+# -- the push to top balance -------------------------------------------------
+
+BALANCE_BLOCK = """\
+  balance:
+    sources:
+      cell_max: {device: bms, field: cell_max_volts}
+      cell_spread: {device: bms, field: cell_spread_volts}
+    push:
+      limit:
+        cameras: day only
+"""
+
+
+def balance_node(tmp_path, block=BALANCE_BLOCK):
+    return controlled_node(tmp_path, extra_control=block)
+
+
+def run_balance(tmp_path, *args, extra_env=None):
+    env = {"MONITORING_SWITCHES": str(switches_path(tmp_path))}
+    env.update(extra_env or {})
+    return run_control(tmp_path, "balance", *args, "--node",
+                       str(tmp_path / "node.yaml"), extra_env=env)
+
+
+def test_balance_start_stores_a_push_of_five_days(tmp_path):
+    balance_node(tmp_path)
+    before = time.time()
+    result = run_balance(tmp_path, "start")
+    assert result.returncode == 0, result.stderr
+    assert "push to top balance: running until" in result.stdout
+    assert "cameras limited to day only" in result.stdout
+    held = json.loads(switches_path(tmp_path).read_text())["balance_push"]
+    assert before <= held["started_epoch"] <= time.time()
+    assert held["expires_epoch"] == held["started_epoch"] + 5 * 86400
+
+
+def test_balance_start_twice_keeps_the_first_end(tmp_path):
+    balance_node(tmp_path)
+    run_balance(tmp_path, "start")
+    first = json.loads(switches_path(tmp_path).read_text())["balance_push"]
+    run_balance(tmp_path, "start")
+    assert json.loads(switches_path(tmp_path).read_text())[
+        "balance_push"] == first
+
+
+def test_balance_stop_ends_the_push(tmp_path):
+    balance_node(tmp_path)
+    run_balance(tmp_path, "start")
+    result = run_balance(tmp_path, "stop")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "push to top balance: stopped\n"
+    assert "balance_push" not in json.loads(
+        switches_path(tmp_path).read_text())
+    again = run_balance(tmp_path, "stop")
+    assert again.stdout == "push to top balance: none was running\n"
+
+
+def test_balance_stop_needs_no_readable_node_file(tmp_path):
+    (tmp_path / "node.yaml").write_text("{ broken")
+    result = run_balance(tmp_path, "stop")
+    assert result.returncode == 0, result.stderr
+
+
+def test_balance_start_is_refused_on_an_untrusted_clock(tmp_path):
+    balance_node(tmp_path)
+    result = run_balance(tmp_path, "start",
+                         extra_env=untrusted_clock(tmp_path))
+    assert result.returncode == 2
+    assert "clock on this machine is not trusted" in result.stderr
+    assert not switches_path(tmp_path).exists()
+
+
+def test_balance_stop_is_taken_on_an_untrusted_clock(tmp_path):
+    balance_node(tmp_path)
+    run_balance(tmp_path, "start")
+    result = run_balance(tmp_path, "stop",
+                         extra_env=untrusted_clock(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert "balance_push" not in json.loads(
+        switches_path(tmp_path).read_text())
+
+
+def test_balance_is_refused_on_a_node_without_a_balance_block(tmp_path):
+    controlled_node(tmp_path)
+    result = run_balance(tmp_path, "start")
+    assert result.returncode == 2
+    assert "no balance block" in result.stderr
+    assert not switches_path(tmp_path).exists()
+
+
+def test_balance_start_is_refused_on_a_block_without_a_push(tmp_path):
+    balance_node(tmp_path, BALANCE_BLOCK.split("    push:")[0])
+    result = run_balance(tmp_path, "start")
+    assert result.returncode == 2
+    assert "has no push" in result.stderr
+
+
+def test_balance_status_with_none_recorded_says_one_is_due(tmp_path):
+    balance_node(tmp_path)
+    result = run_balance(tmp_path, "status")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "last top balance: none recorded", "top balance: due",
+        "push to top balance: none"]
+
+
+def test_balance_status_reports_the_last_balance_and_the_push(tmp_path):
+    balance_node(tmp_path)
+    last = time.time() - 3 * 86400
+    (tmp_path / "top-balance.json").write_text(json.dumps(
+        {"last_balance_time": last}))
+    run_balance(tmp_path, "start")
+    lines = run_balance(tmp_path, "status").stdout.splitlines()
+    shown = datetime.datetime.fromtimestamp(
+        last, zoneinfo.ZoneInfo("America/Chicago")).strftime("%Y-%m-%d %H:%M")
+    assert lines[0] == "last top balance: %s, 3.0 days ago" % shown
+    assert lines[1] == "top balance: not due"
+    assert lines[2].startswith("push to top balance: running until ")
+    assert lines[2].endswith(", 120.0 hours left")
+    assert lines[3] == ("    cameras limited to day only (on 05:00 to "
+                        "22:00, off at night)")
+
+
+def test_balance_status_says_a_push_ended_at_top_balance(tmp_path):
+    balance_node(tmp_path)
+    run_balance(tmp_path, "start")
+    (tmp_path / "top-balance.json").write_text(json.dumps(
+        {"last_balance_time": time.time() + 1}))
+    lines = run_balance(tmp_path, "status").stdout.splitlines()
+    assert lines[-1] == "push to top balance: ended, top balance reached"
+
+
+def test_balance_status_on_an_untrusted_clock_does_not_judge_the_days(
+        tmp_path):
+    balance_node(tmp_path)
+    (tmp_path / "top-balance.json").write_text(json.dumps(
+        {"last_balance_time": time.time() - 86400}))
+    lines = run_balance(tmp_path, "status",
+                        extra_env=untrusted_clock(tmp_path)).stdout.splitlines()
+    assert "days ago" not in lines[0]
+    assert lines[1] == ("top balance: cannot tell whether one is due; the "
+                        "clock is not trusted")
+
+
+def test_the_loop_and_the_command_use_one_balance_file(tmp_path, monkeypatch):
+    """The record the loop writes and the one the command reads are one
+    file, wherever the environment puts it."""
+    loader = importlib.machinery.SourceFileLoader("control_cli", str(CONTROL))
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader("control_cli", loader))
+    loader.exec_module(module)
+    assert module._balance_path() == module.files.BALANCE
+    path = str(tmp_path / "elsewhere.json")
+    monkeypatch.setenv(module.BALANCE_VAR, path)
+    assert module._balance_path() == path
+    monkeypatch.setenv("MONITORING_LOCATION", str(location_file(tmp_path)))
+    monkeypatch.setenv("MONITORING_BOOT_ID", BOOT)
+    monkeypatch.setenv("MONITORING_STATE", str(tmp_path / "state.json"))
+    monkeypatch.setenv("MONITORING_LATCHES", str(tmp_path / "latches.json"))
+    built = module._build_machine(
+        module.config.load(str(balance_node(tmp_path)),
+                           known_drivers=module.driver_registry.names()),
+        relays={})
+    assert built._balance_path == path

@@ -873,3 +873,112 @@ def test_auto_off_is_refused_for_a_load_without_it(following):
                         {"load": "cameras", "state": "on"})
     assert status == 400
     assert files.read_switches(paths.switches)["auto_off"] == {}
+
+
+# -- the push to top balance --------------------------------------------------
+
+@pytest.fixture
+def balancing(tmp_path, monkeypatch):
+    from tests.test_control_cli import BALANCE_BLOCK
+    monkeypatch.setenv("MONITORING_LOCATION", str(location_file(tmp_path)))
+    paths = page.Paths(
+        str(controlled_node(tmp_path, extra_control=BALANCE_BLOCK)),
+        switches=str(tmp_path / "switches.json"),
+        published=str(tmp_path / "control.json"),
+        readings=str(tmp_path / "readings"), boot=BOOT,
+        balance=str(tmp_path / "top-balance.json"))
+    server = page.Server(("127.0.0.1", 0), page.handler_for(paths))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server, paths
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_node_without_a_balance_block_shows_no_push(served):
+    server, _ = served
+    _, text = request(server, "GET", "/")
+    assert "Top balance" not in text
+    assert "action=/balance" not in text
+
+
+def test_the_page_offers_to_start_the_push(balancing):
+    server, _ = balancing
+    _, text = request(server, "GET", "/")
+    assert "None recorded. A top balance is due." in text
+    assert "Push to top balance is <b>off</b>" in text
+    assert "<button name=state value=start>Start the push</button>" in text
+    assert "It ends at top balance, or after 5 days." in text
+
+
+def test_starting_the_push_from_the_page_stores_it(balancing):
+    server, paths = balancing
+    before = time.time()
+    status, _ = request(server, "POST", "/balance", {"state": "start"})
+    assert status == 303
+    held = switches(paths)["balance_push"]
+    assert before <= held["started_epoch"] <= time.time()
+    assert held["expires_epoch"] == held["started_epoch"] + 5 * 86400
+    _, text = request(server, "GET", "/")
+    assert "<b>Push to top balance is on</b>" in text
+    assert "<button name=state value=stop>Stop the push</button>" in text
+    assert "Held back by the push to top balance until it ends." in text
+
+
+def test_stopping_the_push_from_the_page_removes_it(balancing):
+    server, paths = balancing
+    request(server, "POST", "/balance", {"state": "start"})
+    status, _ = request(server, "POST", "/balance", {"state": "stop"})
+    assert status == 303
+    assert "balance_push" not in switches(paths)
+
+
+@pytest.mark.parametrize("origin", ["http://elsewhere.example", None])
+def test_the_push_is_not_started_from_another_page(balancing, origin):
+    server, paths = balancing
+    status, _ = request(server, "POST", "/balance", {"state": "start"},
+                        origin=origin)
+    assert status == 403
+    assert not os.path.exists(paths.switches)
+
+
+def test_the_push_is_not_started_on_an_untrusted_clock(balancing, untrusted):
+    server, paths = balancing
+    status, text = request(server, "POST", "/balance", {"state": "start"})
+    assert status == 400
+    assert "clock on this machine is not trusted" in text
+    assert not os.path.exists(paths.switches)
+
+
+def test_the_push_is_stopped_on_an_untrusted_clock(balancing, untrusted):
+    server, paths = balancing
+    files.write_switches({"loads": {}, "balance_push": {
+        "started_epoch": time.time(), "expires_epoch": time.time() + 60}},
+        paths.switches)
+    status, _ = request(server, "POST", "/balance", {"state": "stop"})
+    assert status == 303
+    assert "balance_push" not in switches(paths)
+
+
+def test_the_push_is_refused_on_a_node_without_one(served):
+    server, paths = served
+    status, text = request(server, "POST", "/balance", {"state": "start"})
+    assert status == 400
+    assert "no push to top balance" in text
+    assert not os.path.exists(paths.switches)
+
+
+def test_the_page_shows_the_last_balance_and_the_cells(balancing):
+    server, paths = balancing
+    files.write_balance(time.time() - 20 * 86400, paths.balance)
+    files.write_json(paths.published, {
+        "fields": {"passes": 1.0, "balance_cell_max_volts": 3.512,
+                   "balance_cell_spread_volts": 0.007,
+                   "hold_remaining_s": 1800.0},
+        "boot_id": BOOT, "monotonic": files.monotonic(),
+        "loads": {"cameras": {"powered": 1.0, "reason": "all tiers clear"}}})
+    _, text = request(server, "GET", "/")
+    assert "20.0 days ago. A top balance is due." in text
+    assert "Highest cell <b>3.512 V</b>, spread <b>7 mV</b>" in text
+    assert "at least 3.50 V and under 10 mV, for 2 h 00 min" in text
+    assert "Holding at the top: 30 min to go." in text

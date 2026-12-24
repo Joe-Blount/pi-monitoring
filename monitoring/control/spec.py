@@ -19,7 +19,7 @@ import math
 
 from ..duration import DurationError
 from ..duration import seconds as _seconds
-from . import relay, runway
+from . import balance, levels, override, relay, runway
 
 #: Load types a controller will drive. Anything else declared is refused at
 #: load time rather than skipped at run time, because a load the file says is
@@ -103,8 +103,8 @@ DAY_SECONDS = 86400.0
 #: since restarted at zero, so keeping them would hold a dwell for as long as
 #: the machine had previously been up. A path here could only move the writes
 #: onto the card in exchange for state that is thrown away on arrival.
-CONTROL_KEYS = {"enabled", "guard", "loads", "loop_interval", "meter",
-                "resync", "relay_trigger", "runway", "spare_pins"}
+CONTROL_KEYS = {"balance", "enabled", "guard", "loads", "loop_interval",
+                "meter", "resync", "relay_trigger", "runway", "spare_pins"}
 
 #: Keys this module answers for itself, with the reason an operator needs.
 #:
@@ -159,6 +159,13 @@ GUARD_KEYS = {"sources", "stale_after", "limit_below_pct", "block_below_pct",
               "rearm_pct", "brief", "brief_cooldown", "max_duration",
               "max_shed_duration"}
 GUARD_SOURCES = ("pack_soc", "shunt_soc")
+
+#: The keys of a control block's balance, and of its push. See
+#: monitoring/control/balance.py.
+BALANCE_KEYS = {"sources", "top_volts", "spread_below", "hold", "stale_after",
+                "push"}
+BALANCE_SOURCES = ("cell_max", "cell_spread")
+PUSH_KEYS = {"longest", "limit", "auto_off"}
 
 #: Keys an irrigation load may carry, and the keys of each of its blocks.
 IRRIGATION_KEYS = {"type", "enabled", "on_stale_data", "inverter", "pump",
@@ -1356,6 +1363,122 @@ def load_guard(node):
         _fail(where, "max_shed_duration must be at least max_duration, "
                      "since an override that reduces load is the safer one")
     return out
+
+
+def load_balance(node, loads):
+    """The node's top balance tracker and its push, or None when its control
+    block has none.
+
+    `sources` names the monitored pack's highest cell, `cell_max`, and the
+    spread between its highest and lowest cell, `cell_spread`, both on one
+    device, so that one reading carries both. The cells pass when the highest
+    is at least `top_volts` and the spread is under `spread_below`, in volts.
+    Top balance is the cells passing for `hold` without a break. A gap longer
+    than `stale_after` between two passing readings starts the hold again.
+
+    `push`, when present, is what an operator can start to bring the pack to
+    top balance. `limit` maps a load with a shed ladder to the level it is
+    held at most at, in the words the override page gives that level (the
+    start of the words is enough when it names one level only), or to "off".
+    `auto_off` names loads with an auto_off block, which go off with the
+    loads they follow while it runs. A push ends at top balance, or after
+    `longest`. See monitoring/control/balance.py.
+    """
+    raw = node.control.get("balance")
+    if raw is None:
+        return None
+    where = "control balance"
+    _only(where, raw, BALANCE_KEYS)
+    _required(where, raw, "sources")
+    named = raw["sources"]
+    _only(where + " sources", named, set(BALANCE_SOURCES))
+    _required(where + " sources", named, *BALANCE_SOURCES)
+    devices = {device.name for device in node.devices if device.enabled}
+    out = {key: _source("%s sources %s" % (where, key), named[key], devices)
+           for key in BALANCE_SOURCES}
+    if out["cell_max"]["device"] != out["cell_spread"]["device"]:
+        _fail(where + " sources", "cell_max and cell_spread must be read from "
+                                  "one device, so that each reading pairs a "
+                                  "highest cell with the spread of the same "
+                                  "moment")
+    out["device"] = out["cell_max"]["device"]
+    out["top_volts"] = _number(where, raw.get("top_volts", balance.TOP_VOLTS),
+                               "top_volts")
+    if not 2.0 <= out["top_volts"] <= 5.0:
+        _fail(where, "top_volts is a cell voltage, from 2 to 5, found %r"
+                     % (raw.get("top_volts"),))
+    out["spread_below"] = _number(
+        where, raw.get("spread_below", balance.SPREAD_BELOW), "spread_below")
+    if not 0 < out["spread_below"] <= 0.1:
+        _fail(where, "spread_below is in volts, above 0 and at most 0.1, "
+                     "found %r" % (raw.get("spread_below"),))
+    out["hold"] = _duration(where, raw.get("hold", balance.HOLD_SECONDS),
+                            "hold", allow_zero=False)
+    out["stale_after"] = _duration(
+        where, raw.get("stale_after", balance.STALE_AFTER_SECONDS),
+        "stale_after", allow_zero=False)
+    if out["stale_after"] >= out["hold"]:
+        _fail(where, "stale_after must be shorter than hold: a gap as long "
+                     "as the hold would leave the whole hold unseen")
+    # A push only reduces load, so it may last as long as an override that
+    # only reduces load may.
+    guarding = load_guard(node)
+    out["push"] = _push(where, raw.get("push"), loads,
+                        override.LONGEST_SHED if guarding is None
+                        else guarding["max_shed_duration"])
+    return out
+
+
+def _push(where, raw, loads, longest_shed):
+    """The balance block's push, or None when it has none."""
+    if raw is None:
+        return None
+    where += " push"
+    _only(where, raw, PUSH_KEYS)
+    longest = _duration(where, raw.get("longest", balance.PUSH_SECONDS),
+                        "longest", allow_zero=False)
+    if longest > longest_shed:
+        _fail(where, "longest is %gs, longer than an override that only "
+                     "reduces load may last on this node (%gs)"
+                     % (longest, longest_shed))
+    limits = raw.get("limit", {})
+    if not isinstance(limits, dict):
+        _fail(where, "limit must map each load to the level it is held at "
+                     "most at")
+    limit = {}
+    for name in sorted(limits, key=str):
+        at = "%s limit %s" % (where, name)
+        load = loads.get(name)
+        if load is None or "shed_ladder" not in load:
+            _fail(at, "names %r, which is not an enabled load with a shed "
+                      "ladder" % (name,))
+        words = limits[name]
+        if isinstance(words, bool):
+            _fail(at, "write \"off\" in quotes: YAML reads a bare off as "
+                      "false")
+        if not isinstance(words, str) or not words.strip():
+            _fail(at, "must be the words for a level, or \"off\", found %r"
+                      % (words,))
+        if " ".join(words.split()).lower() == "off":
+            limit[name] = {"level": None, "words": "Off"}
+            continue
+        choices = levels.choices(load["shed_ladder"])
+        found = levels.find(words, choices)
+        if found is None:
+            _fail(at, "%r is not one of the levels for %s: %s" % (
+                words, name, "; ".join(text for _, text in choices)))
+        limit[name] = {"level": found[0], "words": found[1]}
+    auto = raw.get("auto_off", [])
+    if not isinstance(auto, list) or not all(
+            isinstance(name, str) for name in auto):
+        _fail(where, "auto_off must list loads")
+    for name in auto:
+        if not (loads.get(name) or {}).get("auto_off"):
+            _fail(where, "auto_off names %r, which is not an enabled load "
+                         "with an auto_off block" % (name,))
+    if not limit and not auto:
+        _fail(where, "needs a limit or an auto_off, or it holds nothing back")
+    return {"longest": longest, "limit": limit, "auto_off": list(auto)}
 
 
 def _ceiling(battery, margin):

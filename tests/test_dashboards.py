@@ -124,12 +124,63 @@ def _assert_reads_only(path, published, extra=None):
                     chart["name"], pattern)
 
 
+#: The Chins cells that read the downstairs controller's top balance fields.
+CHINS_BALANCE_CELLS = (
+    "Last top balance", "Top balance", "Days since top balance",
+    "Highest cell (target 3.50 V)", "Cell spread (target under 10 mV)",
+    "Hold left (of 2 h)", "Top balance hold", "Push to top balance")
+
+
 def test_the_chins_dashboard_reads_only_fields_the_pack_publishes():
-    """A renamed pack field would otherwise blank a cell with no error."""
+    """A renamed pack field would otherwise blank a cell with no error. The
+    top balance cells read the controller, and only fields it publishes."""
+    from monitoring.control import balance
     from tests.test_node_files import known_driver_fields
     fields = known_driver_fields()
-    _assert_reads_only(CHINS, set(fields["jbd"]), extra={
-        "Current by pack (positive is charging)": set(fields["qinglan"])})
+    extra = {name: set(balance.PUBLISHED_FIELDS)
+             for name in CHINS_BALANCE_CELLS}
+    extra["Current by pack (positive is charging)"] = set(fields["qinglan"])
+    _assert_reads_only(CHINS, set(fields["jbd"]), extra=extra)
+
+
+def test_the_chins_top_balance_cells_read_the_controller():
+    charts = {chart["name"]: chart for chart in _charts(CHINS)}
+    for name in CHINS_BALANCE_CELLS:
+        text = charts[name]["queries"][0]["query"]
+        assert 'r.device == "control"' in text, name
+        assert 'r.device == "bms"' not in text, name
+
+
+def test_the_chins_top_balance_figures_are_the_controllers():
+    """The dashboard copies the targets. They must be the node file's, and
+    the interval the controller's own."""
+    sys.path.insert(0, str(BUILD.parent))
+    try:
+        import build
+    finally:
+        sys.path.remove(str(BUILD.parent))
+    from monitoring import config
+    from monitoring import drivers
+    from monitoring.control import balance, spec
+    node = config.load(str(REPO / "sites" / "blind1" / "downstairs.yaml"),
+                       known_drivers=drivers.names())
+    block = spec.load_balance(node, spec.load_control(node))
+    assert build.CHINS_TOP_VOLTS == block["top_volts"]
+    assert build.CHINS_SPREAD_BELOW_MV / 1000.0 == pytest.approx(
+        block["spread_below"])
+    assert build.CHINS_HOLD_HOURS * 3600 == block["hold"]
+    assert build.CHINS_BALANCE_DAYS == balance.BALANCE_INTERVAL_DAYS
+    assert block["push"]["longest"] == 5 * 86400
+    note = [c for c in _charts(CHINS) if c["name"] == "About top balance"][0]
+    assert "after five\ndays" in note["note"]
+
+
+def test_the_chins_top_balance_cells_go_empty_when_the_controller_stops():
+    charts = {chart["name"]: chart for chart in _charts(CHINS)}
+    for name in ("Last top balance", "Top balance", "Days since top balance",
+                 "Highest cell (target 3.50 V)",
+                 "Cell spread (target under 10 mV)", "Hold left (of 2 h)"):
+        assert "range(start: -10m)" in charts[name]["queries"][0]["query"]
 
 
 def test_the_victron_dashboard_reads_only_fields_the_controller_publishes():

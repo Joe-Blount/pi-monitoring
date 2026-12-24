@@ -66,8 +66,9 @@ The floor still wins over it, as it does over every force.
 import collections
 import math
 
-from monitoring.control import guard
+from monitoring.control import balance, guard
 from monitoring.control import levels as level_words
+from monitoring.control.balance import PUSH_BY
 
 #: What a load is told to do, and why. The reason travels with the decision
 #: because it is published: somebody looking at a dark camera deserves to see
@@ -1321,9 +1322,35 @@ HEATING_TYPES = ("battery_heating",)
 SEQUENCED_TYPES = ("sequenced_ac",)
 
 
+def _apply_push(decision, spec, level, now, suns, clock_trusted):
+    """The push to top balance's limit, laid over a decision already made.
+
+    `level` is the level the push holds the load to at most, or None for
+    off. A load the decision runs is turned off when the push's level does
+    not let it run at that moment, and is otherwise left exactly as it was. So the push
+    can only take a load off, never put one on, whatever the battery, the
+    operator's switches and the timers decided.
+
+    Returns the decision and whether the push turned it off. A load the push
+    turns off gets past its minimum run time, as a force off does.
+    """
+    if not decision.connected:
+        return decision, False
+    tiers = spec["shed_ladder"]["tiers"]
+    if level is not None and all(
+            _permits(tier, now, suns, clock_trusted) is not False
+            for tier in tiers[:level]):
+        return decision, False
+    reason = ("kept off %s" % PUSH_BY if level is None else
+              "limited to %s %s" % (level_words.describe(tiers[:level]),
+                                    PUSH_BY))
+    return decision._replace(connected=False, reason_code=OVERRIDE,
+                             reason=reason), True
+
+
 def decide(local_now, mono_now, clock_trusted, readings, switches,
            specs, state, suns, blocked=False, longest=None,
-           longest_shed=None, charge_known=True):
+           longest_shed=None, charge_known=True, push=None):
     """Decide every load on a node. Returns (decisions, new state).
 
     Pure, and takes two clocks because they answer different questions.
@@ -1355,6 +1382,12 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
     seconds, and `longest_shed` the longest one that only reduces load may.
     One whose expiry is further off is not read, so a hand-edited file cannot
     hold a load for longer than the page and the command line allow.
+
+    `push` is a running push to top balance, as balance.push_limits gives
+    it, or None. Each load it limits is decided as it would be without it,
+    and then turned off when the push's level does not let it run. The loads
+    it names for auto off go off with the loads they follow, whose hours are
+    then read with the push's limits. See monitoring/control/balance.py.
     """
     decisions = {}
     new_state = {}
@@ -1427,14 +1460,19 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
                     and (decision.connected
                          or not switches.get("shedding_enabled", True))
                     and spec.get("auto_off")
-                    and (switches.get("auto_off") or {}).get(name) is True
+                    and ((switches.get("auto_off") or {}).get(name) is True
+                         or (push is not None and name in push["auto_off"]))
                     and clock_trusted):
                 follows = spec["auto_off"]["follows"]
                 followed = {follow: new_state.get(follow)
                             or state.get(follow) for follow in follows}
+                # The hours the loads it follows hold, the push's limits
+                # among them.
+                hours = switches if push is None else balance.merge(
+                    switches, push, specs, local_now, clock_trusted)
                 window = auto_off_window(
                     spec, specs, followed,
-                    _followed_switches(switches, follows, followed, blocked,
+                    _followed_switches(hours, follows, followed, blocked,
                                        charge_known),
                     local_now, suns)
                 if window is not None:
@@ -1466,6 +1504,11 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
                 else:
                     decision, operator = _apply_switches(
                         decision, name, switches, local_now, clock_trusted)
+                if push is not None and name in push["limit"]:
+                    decision, pushed = _apply_push(
+                        decision, spec, push["limit"][name], local_now, suns,
+                        clock_trusted)
+                    operator = operator or pushed
         elif spec["type"] in FAN_TYPES:
             if spec["type"] == "vent_fan":
                 decision, load_state = vent_fan_decision(

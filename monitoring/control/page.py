@@ -32,7 +32,7 @@ import urllib.parse
 from monitoring import config, duration
 from monitoring import drivers as driver_registry
 from monitoring.control import guard as guard_zone
-from monitoring.control import (clock, files, levels, location, modes,
+from monitoring.control import (balance, clock, files, levels, location, modes,
                                 override, spec)
 
 #: The durations the page offers. The page refuses any other, so what it can
@@ -70,13 +70,14 @@ class Paths:
     """Where the page reads and writes. Each one can be moved for a test."""
 
     def __init__(self, node, switches=None, published=None, readings=None,
-                 boot=None, high_water=None):
+                 boot=None, high_water=None, balance=None):
         self.node = node
         self.switches = switches
         self.published = published or files.PUBLISHED
         self.readings = readings
         self.boot = boot
         self.high_water = high_water
+        self.balance = balance or files.BALANCE
 
 
 #: The client ranges the page answers: loopback, the private ranges of a
@@ -168,6 +169,8 @@ class View:
         self.auto_off = {}
         #: The low-battery guard's settings, or None when the node has none.
         self.guard = None
+        #: The top balance block, or None when the node has none.
+        self.balance = None
         #: Loads the node file declares but turns off, shown without buttons.
         self.disabled = []
         try:
@@ -175,6 +178,7 @@ class View:
                                     known_drivers=driver_registry.names())
             self.loads = spec.load_control(self.node)
             self.guard = spec.load_guard(self.node)
+            self.balance = spec.load_balance(self.node, self.loads)
             for load in self.loads.values():
                 for output, _, _ in spec.outputs(load):
                     self.row_load[output] = load
@@ -206,6 +210,18 @@ class View:
         self.published, self.published_age = self._published()
         self.fields = (files.read_json(paths.published) or {}).get(
             "fields") or {}
+        self.last_balance = None
+        self.push_state, self.push_end = balance.NONE, None
+        self.trusted = False
+        if self.balance is not None:
+            self.last_balance = files.read_balance(paths.balance)[
+                "last_balance_time"]
+            self.trusted = bool(clock.assess_here(paths.high_water))
+            if self.balance["push"] is not None:
+                self.push_state, self.push_end = balance.push_status(
+                    self.switches["balance_push"], self.last_balance,
+                    time.time(), self.trusted,
+                    self.balance["push"]["longest"])
 
     def guard_state(self):
         """The guard's zone as the controller last published it: 0 open, 1
@@ -367,6 +383,79 @@ def esc_text(text):
     return html.escape(text)
 
 
+def _hours_text(seconds):
+    hours, rest = divmod(int(max(0, seconds)) // 60, 60)
+    return "%d h %02d min" % (hours, rest) if hours else "%d min" % rest
+
+
+def _balance_section(view, now):
+    """When the pack last reached top balance, whether one is due, what the
+    cells read, and the push, with its button."""
+    block = view.balance
+    if block is None:
+        return []
+    esc = html.escape
+    parts = ["<div class=load><b>Top balance</b>"]
+    last = view.last_balance
+    if last is None:
+        parts.append("<div>None recorded. A top balance is due.</div>")
+    else:
+        when = "Last reached %s" % _local(last, view.zone, now)
+        if view.trusted:
+            when += ", %.1f days ago. %s" % (
+                max(0.0, (now - last) / 86400.0),
+                "A top balance is due." if balance.balance_due(last, now)
+                else "Not due yet.")
+        else:
+            when += ". The clock is not trusted, so whether one is due "
+            when += "cannot be told."
+        parts.append("<div>%s</div>" % esc(when))
+    fresh = (view.published_age is not None
+             and view.published_age <= view.stale_after())
+    high = view.fields.get("balance_cell_max_volts")
+    spread = view.fields.get("balance_cell_spread_volts")
+    if fresh and high is not None and spread is not None:
+        parts.append(
+            "<div>Highest cell <b>%.3f V</b>, spread <b>%.0f mV</b> "
+            "<span class=muted>(target: at least %.2f V and under %.0f mV, "
+            "for %s)</span></div>" % (
+                high, spread * 1000.0, block["top_volts"],
+                block["spread_below"] * 1000.0, _hours_text(block["hold"])))
+        left = view.fields.get("hold_remaining_s") or 0
+        if left > 0:
+            parts.append("<div>Holding at the top: %s to go.</div>"
+                         % esc(_hours_text(left)))
+    else:
+        parts.append("<div class=muted>No fresh cell reading from the "
+                     "controller.</div>")
+    push = block["push"]
+    if push is not None:
+        if view.push_state == balance.RUNNING:
+            left = ""
+            if view.trusted:
+                left = ", %s left" % _hours_text(view.push_end - now)
+            parts.append(
+                "<form method=post action=/balance><b>Push to top balance is "
+                "on</b>, until %s%s. <button name=state value=stop>Stop the "
+                "push</button></form>"
+                % (esc(_local(view.push_end, view.zone, now)), esc(left)))
+            parts.append("<div class=muted>It holds back: %s. It ends at top "
+                         "balance. Then the overrides and auto off apply as "
+                         "they stand.</div>"
+                         % esc("; ".join(balance.describe(push))))
+        else:
+            parts.append(
+                "<form method=post action=/balance>Push to top balance is "
+                "<b>off</b>. <button name=state value=start>Start the "
+                "push</button></form>")
+            parts.append("<div class=muted>A push holds back: %s. It ends "
+                         "at top balance, or after %s.</div>"
+                         % (esc("; ".join(balance.describe(push))),
+                            esc(override._span(push["longest"]))))
+    parts.append("</div>")
+    return parts
+
+
 PREVIEW_SCRIPT = """
 function preview(form){
  var tier=form.dataset.tier, rank=JSON.parse(form.dataset.rank),
@@ -432,6 +521,12 @@ def render(view, message=None, notice=None):
         "<button name=state value=%s>Turn shedding %s</button></p></form>"
         % ("on" if shedding else "off", "off" if shedding else "on",
            "off" if shedding else "on"))
+    now = time.time()
+    parts.extend(_balance_section(view, now))
+    pushed = set()
+    if view.push_state == balance.RUNNING:
+        push = view.balance["push"]
+        pushed = set(push["limit"]) | set(push["auto_off"])
 
     def choices(durations):
         return "".join("<option>%s</option>" % d for d in durations) + (
@@ -470,7 +565,6 @@ def render(view, message=None, notice=None):
                    esc(json.dumps(names), quote=True),
                    esc(name, quote=True), modes_html, levels_html, durations))
 
-    now = time.time()
     for name in sorted(view.rows):
         kind = view.rows[name]
         published = view.published.get(name)
@@ -543,6 +637,9 @@ def render(view, message=None, notice=None):
                    esc(" and ".join(rule["follows"])),
                    esc(override._span(rule["min_gap"])), esc(override._span(rule["lead"])),
                    esc(override._span(rule["lead"]))))
+        if name in pushed:
+            parts.append("<div class=muted>Held back by the push to top "
+                         "balance until it ends.</div>")
         if lines.why:
             parts.append("<div class=muted>Why: %s</div>" % esc(lines.why))
         if kind == "run":
@@ -702,6 +799,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if action == "/clear-all":
             override.clear_all(path=path)
             return
+        if action == "/balance":
+            return self._balance(view, field("state"), path)
         name = field("load")
         if name not in view.rows:
             raise override.OverrideError("%r is not a load on this node"
@@ -801,6 +900,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         for row, steps in view.levels.items()},
                 bound=bound, brief=brief, until_full=full)
         return note
+
+    def _balance(self, view, state, path):
+        """Start or stop the push to top balance. Stopping is never refused:
+        it only gives load back to the rules without the push."""
+        if state == "stop":
+            override.stop_push(path=path)
+            return None
+        if state != "start":
+            raise override.OverrideError("a push is started or stopped")
+        if view.balance is None or view.balance["push"] is None:
+            raise override.OverrideError(
+                "This node has no push to top balance.")
+        # The end is a wall time, so it needs a clock this machine trusts.
+        trust = clock.assess_here(self.paths.high_water)
+        if not trust:
+            raise override.OverrideError(
+                "The clock on this machine is not trusted (%s), so the end "
+                "of a push cannot be placed." % trust.reason)
+        override.start_push(time.time(), view.balance["push"]["longest"],
+                            path=path, last_balance_time=view.last_balance)
+        return None
 
     @staticmethod
     def _level(view, name, text):

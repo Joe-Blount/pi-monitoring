@@ -358,6 +358,34 @@ control:
     #   request_file: /run/monitoring/shunt-soc-request.json
     #   retry: 1h
 
+  # When the Chins last reached top balance. Its BMS bleeds the high cells
+  # only while the pack sits at the top of its charge, so the cells come
+  # back together only on a charge that holds it there. Top balance is the
+  # highest cell at top_volts or more with the spread under spread_below,
+  # held for hold. A reading that fails starts the hold again, and so does
+  # a gap longer than stale_after, the same limit the ladders give the pack.
+  # A balance is due 15 days after the last one. The time is kept on the
+  # card. See monitoring/control/balance.py.
+  balance:
+    sources:
+      cell_max: {device: bms, field: cell_max_volts}
+      cell_spread: {device: bms, field: cell_spread_volts}
+    top_volts: 3.50
+    spread_below: 0.010
+    hold: 2h
+    stale_after: 10m
+    # The push to top balance, started by hand on the override page or with
+    # sudo control balance start. While it runs the near cameras keep dawn
+    # and dusk only, the far cameras stay off, and the recorder goes off
+    # with the cameras. It never runs a load more than the rules without it
+    # would. It ends at top balance, or after longest.
+    push:
+      longest: 5d
+      limit:
+        cameras_near: dawn and dusk only
+        cameras_far: "off"
+      auto_off: [nvr]
+
   loads:
 
     # Three DC branches, each on its own relay and switched on its 12 V
