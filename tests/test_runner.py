@@ -19,6 +19,9 @@ class GoodDriver(Driver):
     def read(self):
         return {"value": 2.0}
 
+    def stream(self):
+        yield self.read()
+
     def check(self):
         return "always fine"
 
@@ -27,6 +30,9 @@ class BadDriver(Driver):
     description = "test double that never reads"
 
     def read(self):
+        raise DriverError("the sensor is not there")
+
+    def stream(self):
         raise DriverError("the sensor is not there")
 
     def check(self):
