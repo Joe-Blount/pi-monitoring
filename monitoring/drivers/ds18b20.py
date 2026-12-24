@@ -80,6 +80,16 @@ class Ds18b20Driver(Driver):
             # cable, a missing pull-up, or electrical noise.
             raise DriverError("%s failed its own checksum" % self.device_id)
 
+        # Nine zero bytes carry a zero checksum, so they pass the check above
+        # and read as 0 C. A real scratchpad never holds all zeros, because
+        # its configuration byte always has its low bits set. A bus held low
+        # reads this way, so it is refused like the reset value.
+        scratchpad = lines[0].split(":", 1)[0].split()
+        if scratchpad and all(byte == "00" for byte in scratchpad):
+            raise DriverError(
+                "%s returned all zero bytes, which is a bus held low rather "
+                "than a temperature" % self.device_id)
+
         marker = lines[1].rfind("t=")
         if marker < 0:
             raise DriverError("%s reported no temperature" % self.device_id)
