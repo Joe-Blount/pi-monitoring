@@ -18,22 +18,30 @@ stays the same. A dashboard in no stack is replaced: the template goes in as
 a second dashboard, in a stack of its own, and the first is deleted once the
 second holds every cell. Either way Cloud's own dry run must show the one
 expected change and nothing else, and the live dashboard is exported to the
-backup directory before anything changes.
+backup directory before anything changes. The export must hold that one
+dashboard and nothing else, or nothing changes.
+
+The backups go in the directory --backup-dir names. Without it they go in a
+directory under the system's temporary directory, which a reboot can clear.
 
 With --dry-run it reads, runs Cloud's dry run, and changes nothing.
 
-Each dashboard gets one line that says what was done, or why not. The exit
-status is 1 when any dashboard was skipped or failed.
+Each dashboard gets one line that says what was done, or why not. A line
+that starts "applied, but" means the change is in Cloud and a check after it
+failed. The exit status is 1 when any dashboard was skipped or failed, and 2
+when the command line or the environment is wrong.
 """
 
 import argparse
 import dataclasses
+import http.client
 import itertools
 import json
 import os
 import pathlib
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -52,6 +60,14 @@ PAGE = 100
 #: Seconds to wait for one reply.
 TIMEOUT = 60
 
+#: A read that Cloud answers with one of these is tried again, up to
+#: ATTEMPTS times in all, after BACKOFF seconds and then twice that.
+ATTEMPTS = 3
+BACKOFF = 1.0
+
+#: The longest piece of an error reply a line carries.
+ERROR_TEXT = 300
+
 UPDATE = "update"
 REPLACE = "replace"
 SKIP = "skip"
@@ -66,6 +82,14 @@ def redact(text, secret):
     if secret:
         text = text.replace(secret, "<token>")
     return text
+
+
+def clean_token(token):
+    """Whether the token is all printable characters, with no whitespace
+    and no control character. A token read from a file with a stray
+    carriage return or space would be refused by Cloud in a way that is
+    hard to see."""
+    return bool(token) and all(33 <= ord(c) <= 126 for c in token)
 
 
 # -- HTTP -------------------------------------------------------------------
@@ -92,9 +116,11 @@ def urllib_transport(method, url, headers, data):
         return exc.code, exc.read()
 
 
-def _error_text(raw):
-    """The useful part of an error reply, short enough for one line."""
-    text = (raw or b"").decode("utf-8", "replace")
+def _error_text(raw, secret):
+    """The useful part of an error reply, masked and then cut short enough
+    for one line. Masking first means a cut cannot leave part of the token
+    behind."""
+    text = redact((raw or b"").decode("utf-8", "replace"), secret)
     try:
         reply = json.loads(text)
     except ValueError:
@@ -102,7 +128,7 @@ def _error_text(raw):
     if isinstance(reply, dict) and reply.get("message"):
         text = str(reply["message"])
     text = " ".join(text.split())
-    return text[:300] or "no message"
+    return text[:ERROR_TEXT] or "no message"
 
 
 def _dict(value):
@@ -113,15 +139,27 @@ def _quote(value):
     return urllib.parse.quote(str(value), safe="")
 
 
+def _listed(reply, key, where):
+    """The list a reply holds under the key. A reply without one is an
+    error, so a change in what Cloud returns stops the deploy rather than
+    reading as an empty organization."""
+    items = _dict(reply).get(key)
+    if not isinstance(items, list):
+        raise DeployError("%s: the reply holds no %s list" % (where, key))
+    return [_dict(item) for item in items]
+
+
 class Cloud:
     """The InfluxDB Cloud requests a deploy makes. The transport is a
     function (method, url, headers, data) -> (status, body), which a test
-    replaces."""
+    replaces, as it does the sleep between tries of a read."""
 
-    def __init__(self, host, token, transport=urllib_transport):
+    def __init__(self, host, token, transport=urllib_transport,
+                 sleep=time.sleep):
         self._host = host.rstrip("/")
         self._token = token
         self._transport = transport
+        self._sleep = sleep
 
     def call(self, method, path, query=None, body=None):
         url = self._host + path
@@ -134,14 +172,18 @@ class Cloud:
             data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
         where = "%s %s" % (method, path)
-        try:
-            status, raw = self._transport(method, url, headers, data)
-        except Exception as exc:
-            raise DeployError(redact("%s: %s" % (where, exc), self._token))
+        for attempt in range(ATTEMPTS):
+            try:
+                status, raw = self._transport(method, url, headers, data)
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                raise DeployError(redact("%s: %s" % (where, exc), self._token))
+            busy = status == 429 or status >= 500
+            if method != "GET" or not busy or attempt + 1 == ATTEMPTS:
+                break
+            self._sleep(BACKOFF * 2 ** attempt)
         if not 200 <= status < 300:
-            raise DeployError(redact("%s: HTTP %d: %s"
-                                     % (where, status, _error_text(raw)),
-                                     self._token))
+            raise DeployError("%s: HTTP %d: %s"
+                              % (where, status, _error_text(raw, self._token)))
         if not raw:
             return None
         try:
@@ -150,8 +192,9 @@ class Cloud:
             raise DeployError("%s: the reply is not JSON" % where)
 
     def org_id(self):
-        reply = _dict(self.call("GET", "/api/v2/buckets", {"name": ORG_BUCKET}))
-        ids = {_dict(bucket).get("orgID") for bucket in reply.get("buckets") or []}
+        where = "GET /api/v2/buckets"
+        reply = self.call("GET", "/api/v2/buckets", {"name": ORG_BUCKET})
+        ids = {bucket.get("orgID") for bucket in _listed(reply, "buckets", where)}
         ids.discard(None)
         if len(ids) != 1:
             raise DeployError(
@@ -161,26 +204,33 @@ class Cloud:
 
     def dashboards(self, org_id):
         """Every dashboard in the organization, page by page."""
+        where = "GET /api/v2/dashboards"
         found = {}
         query = {"orgID": org_id, "limit": PAGE}
         offset = 0
         while True:
-            reply = _dict(self.call("GET", "/api/v2/dashboards", query))
-            page = [_dict(item) for item in reply.get("dashboards") or []]
+            page = _listed(self.call("GET", "/api/v2/dashboards", query),
+                           "dashboards", where)
             fresh = [item for item in page if item.get("id") not in found]
             for item in fresh:
                 found[item.get("id")] = item
-            if len(page) < PAGE or not fresh:
+            if len(page) < PAGE:
                 return list(found.values())
+            if not fresh:
+                raise DeployError("%s: a full page at offset %d repeats "
+                                  "dashboards already read, so the list "
+                                  "cannot be read whole" % (where, offset))
             offset += PAGE
             query = {"orgID": org_id, "limit": PAGE, "offset": offset}
 
-    def dashboard(self, dashboard_id):
-        return _dict(self.call("GET", "/api/v2/dashboards/" + _quote(dashboard_id)))
+    def cells(self, dashboard_id):
+        """How many cells a dashboard holds."""
+        path = "/api/v2/dashboards/" + _quote(dashboard_id)
+        return len(_listed(self.call("GET", path), "cells", "GET " + path))
 
     def stacks(self, org_id):
-        reply = _dict(self.call("GET", "/api/v2/stacks", {"orgID": org_id}))
-        return [_dict(stack) for stack in reply.get("stacks") or []]
+        return _listed(self.call("GET", "/api/v2/stacks", {"orgID": org_id}),
+                       "stacks", "GET /api/v2/stacks")
 
     def apply(self, org_id, contents, dry_run, stack_id=None):
         body = {"dryRun": dry_run, "orgID": org_id,
@@ -189,10 +239,10 @@ class Cloud:
             body["stackID"] = stack_id
         return _dict(self.call("POST", "/api/v2/templates/apply", body=body))
 
-    def export(self, org_id, dashboard_id):
-        body = {"orgIDs": [{"orgID": org_id}],
-                "resourceClauses": [{"kind": "Dashboard",
-                                     "resourceID": dashboard_id}]}
+    def export(self, dashboard_id):
+        """The template of one dashboard. Naming the organization as well
+        would export all of it."""
+        body = {"resources": [{"kind": "Dashboard", "id": dashboard_id}]}
         return self.call("POST", "/api/v2/templates/export", body=body)
 
     def delete_dashboard(self, dashboard_id):
@@ -225,17 +275,26 @@ def select(names, directory=HERE):
 
 
 def cloud_names(directory=CLOUD):
-    """The names of the dashboards kept in Cloud, from their exports."""
+    """The names of the dashboards kept in Cloud, from their exports. A
+    file this cannot read stops the deploy, since a name missed here is a
+    dashboard a deploy could overwrite."""
+    if not directory.is_dir():
+        raise DeployError("%s is missing, so the dashboards kept in Cloud "
+                          "are not known" % directory)
     names = set()
     for path in sorted(directory.glob("*.json")):
         try:
             contents = json.loads(path.read_text())
         except (OSError, ValueError) as exc:
             raise DeployError("cannot read %s: %s" % (path, exc))
-        for item in contents if isinstance(contents, list) else []:
-            name = _dict(_dict(item).get("spec")).get("name")
-            if isinstance(name, str):
-                names.add(name)
+        if not isinstance(contents, list):
+            raise DeployError("%s is not a template list" % path)
+        found = [_dict(_dict(item).get("spec")).get("name")
+                 for item in contents if _dict(item).get("kind") == "Dashboard"]
+        if not found or not all(isinstance(name, str) and name
+                                for name in found):
+            raise DeployError("%s holds no dashboard with a spec.name" % path)
+        names.update(found)
     return names
 
 
@@ -355,10 +414,27 @@ def dry_run_problem(plan, reply):
     if entry.get("stateStatus") != expected:
         return ("the dry run shows the dashboard as %r, not %r"
                 % (entry.get("stateStatus"), expected))
-    if plan.action == UPDATE and entry.get("id") not in (None, plan.dashboard_id):
+    if plan.action == UPDATE and entry.get("id") != plan.dashboard_id:
         return ("the dry run changes dashboard %s, not %s"
                 % (entry.get("id"), plan.dashboard_id))
     return None
+
+
+def made_by_apply(reply, old):
+    """The id of the dashboard an apply made and the id of its stack, each
+    None when the reply does not name it. An id of zeros stands for a
+    dashboard that does not exist, and two different ids name no one
+    dashboard."""
+    reply = _dict(reply)
+    ids = set()
+    for part in ("summary", "diff"):
+        for entry in _dict(reply.get(part)).get("dashboards") or []:
+            value = _dict(entry).get("id")
+            if isinstance(value, str) and value.strip("0") and value != old:
+                ids.add(value)
+    stack = reply.get("stackID")
+    return (ids.pop() if len(ids) == 1 else None,
+            stack if isinstance(stack, str) and stack.strip("0") else None)
 
 
 # -- carrying it out ----------------------------------------------------------
@@ -377,10 +453,13 @@ class Backups:
         if not self._ready:
             if self._directory is None:
                 self._directory = tempfile.mkdtemp(prefix="dashboard-backups-")
+                self._say("backups go in %s, under the temporary directory, "
+                          "which a reboot can clear; name a directory with "
+                          "--backup-dir to keep them" % self._directory)
             else:
                 os.makedirs(self._directory, mode=0o700, exist_ok=True)
+                self._say("backups go in %s" % self._directory)
             self._ready = True
-            self._say("backups go in %s" % self._directory)
         text = json.dumps(exported, indent=2) + "\n"
         base = "%s-%s" % (stem, "".join(c for c in str(dashboard_id)
                                          if c.isalnum()))
@@ -396,65 +475,100 @@ class Backups:
             return name
 
 
-def _back_up(cloud, org_id, template, plan, backups):
-    exported = cloud.export(org_id, plan.dashboard_id)
-    items = exported if isinstance(exported, list) else []
-    if not any(_dict(item).get("kind") == "Dashboard"
-               and _dict(_dict(item).get("spec")).get("name") == template.name
-               for item in items):
-        raise DeployError("the export of dashboard %s does not hold it"
-                          % plan.dashboard_id)
+def export_problem(exported, name, cells):
+    """Why an export is not a backup of the one live dashboard, or None
+    when it is. It must hold that dashboard and nothing else, with one
+    chart for each cell the live dashboard holds."""
+    if not isinstance(exported, list):
+        return "the export is not a template list"
+    if len(exported) != 1:
+        return "the export holds %d objects, not one" % len(exported)
+    item = _dict(exported[0])
+    if item.get("kind") != "Dashboard":
+        return "the export holds a %s, not a dashboard" % item.get("kind")
+    spec = _dict(item.get("spec"))
+    if spec.get("name") != name:
+        return "the export holds dashboard %r, not %r" % (spec.get("name"), name)
+    charts = spec.get("charts")
+    if not isinstance(charts, list) or len(charts) != cells:
+        return ("the export holds %s charts, but the live dashboard holds %d "
+                "cells" % (len(charts) if isinstance(charts, list) else "no",
+                           cells))
+    return None
+
+
+def _back_up(cloud, template, plan, backups):
+    cells = cloud.cells(plan.dashboard_id)
+    exported = cloud.export(plan.dashboard_id)
+    problem = export_problem(exported, template.name, cells)
+    if problem:
+        raise DeployError(problem)
     return backups.write(template.stem, plan.dashboard_id, exported)
 
 
-def _cells(cloud, dashboard_id):
-    return len(cloud.dashboard(dashboard_id).get("cells") or [])
-
-
 def _update(cloud, org_id, template, plan, backup):
+    dashboard = plan.dashboard_id
     try:
         cloud.apply(org_id, template.contents, dry_run=False,
                     stack_id=plan.stack_id)
-        cells = _cells(cloud, plan.dashboard_id)
     except DeployError as exc:
-        return False, ("failed to update dashboard %s: %s; backup %s"
-                       % (plan.dashboard_id, exc, backup))
+        return False, ("failed to apply, and the change may have landed: %s; "
+                       "dashboard %s, stack %s; backup %s"
+                       % (exc, dashboard, plan.stack_id, backup))
+    try:
+        cells = cloud.cells(dashboard)
+    except DeployError as exc:
+        return False, ("applied, but the check after it failed: %s; "
+                       "dashboard %s, stack %s; backup %s"
+                       % (exc, dashboard, plan.stack_id, backup))
     if cells != template.charts:
-        return False, ("dashboard %s holds %d cells after the update, not %d; "
-                       "backup %s" % (plan.dashboard_id, cells,
-                                      template.charts, backup))
-    return True, ("updated dashboard %s in place; backup %s"
-                  % (plan.dashboard_id, backup))
+        return False, ("applied, but dashboard %s holds %d cells, not %d; "
+                       "backup %s" % (dashboard, cells, template.charts,
+                                      backup))
+    return True, ("updated dashboard %s in place, in stack %s; backup %s"
+                  % (dashboard, plan.stack_id, backup))
+
+
+def _find_copy(cloud, org_id, name, old):
+    copies = [item.get("id") for item in cloud.dashboards(org_id)
+              if item.get("name") == name and item.get("id") != old]
+    if len(copies) != 1:
+        raise DeployError("Cloud lists %d copies besides dashboard %s, not "
+                          "one" % (len(copies), old))
+    return copies[0]
 
 
 def _replace(cloud, org_id, template, plan, backup):
     old = plan.dashboard_id
     try:
-        cloud.apply(org_id, template.contents, dry_run=False)
+        reply = cloud.apply(org_id, template.contents, dry_run=False)
     except DeployError as exc:
-        return False, "failed to apply: %s; kept dashboard %s" % (exc, old)
+        return False, ("failed to apply, and the change may have landed: %s; "
+                       "look for a copy beside dashboard %s, which is kept; "
+                       "backup %s" % (exc, old, backup))
+    copy, stack = made_by_apply(reply, old)
+
+    def where():
+        return ("copy %s, stack %s; kept dashboard %s; backup %s"
+                % (copy or "unknown", stack or "unknown", old, backup))
+
     try:
-        copies = [item.get("id") for item in cloud.dashboards(org_id)
-                  if item.get("name") == template.name
-                  and item.get("id") != old]
-        if len(copies) != 1:
-            return False, ("Cloud holds %d copies besides dashboard %s after "
-                           "the apply, not one; kept it" % (len(copies), old))
-        (replacement,) = copies
-        cells = _cells(cloud, replacement)
+        if copy is None:
+            copy = _find_copy(cloud, org_id, template.name, old)
+        cells = cloud.cells(copy)
     except DeployError as exc:
-        return False, ("applied, but cannot check the copy: %s; kept "
-                       "dashboard %s" % (exc, old))
+        return False, "applied, but the check after it failed: %s; %s" % (
+            exc, where())
     if cells != template.charts:
-        return False, ("the copy %s holds %d cells, not %d; kept dashboard %s"
-                       % (replacement, cells, template.charts, old))
+        return False, ("applied, but the copy holds %d cells, not %d; %s"
+                       % (cells, template.charts, where()))
     try:
         cloud.delete_dashboard(old)
     except DeployError as exc:
-        return False, ("made dashboard %s, but cannot delete dashboard %s: %s"
-                       % (replacement, old, exc))
-    return True, ("replaced dashboard %s with %s, in a stack of its own; "
-                  "backup %s" % (old, replacement, backup))
+        return False, ("applied, but deleting dashboard %s failed: %s; %s"
+                       % (old, exc, where()))
+    return True, ("replaced dashboard %s with %s, in stack %s; backup %s"
+                  % (old, copy, stack or "unknown", backup))
 
 
 def deploy(cloud, org_id, template, plan, dry_run, backups):
@@ -478,7 +592,7 @@ def deploy(cloud, org_id, template, plan, dry_run, backups):
         return True, ("would replace dashboard %s with a copy in a stack of "
                       "its own" % plan.dashboard_id)
     try:
-        backup = _back_up(cloud, org_id, template, plan, backups)
+        backup = _back_up(cloud, template, plan, backups)
     except (DeployError, OSError) as exc:
         return False, ("failed to back up dashboard %s, so changed nothing: %s"
                        % (plan.dashboard_id, exc))
@@ -498,38 +612,47 @@ def _parser():
     parser.add_argument("--backup-dir",
                         help="where to export each live dashboard before it "
                              "changes (default: a directory made under the "
-                             "system's temporary directory)")
+                             "system's temporary directory, which a reboot "
+                             "can clear)")
     parser.add_argument("names", nargs="*",
                         help="dashboards to deploy, by file name, such as "
                              "pi-health (default: every built one)")
     return parser
 
 
-def main(argv=None, environ=None, transport=urllib_transport):
+def main(argv=None, environ=None, transport=urllib_transport,
+         sleep=time.sleep, directory=HERE, cloud_directory=CLOUD):
     args = _parser().parse_args(argv)
     environ = os.environ if environ is None else environ
     host = environ.get("INFLUX_HOST", "").strip()
-    token = environ.get("INFLUX_WRITE_TOKEN", "").strip()
+    token = environ.get("INFLUX_WRITE_TOKEN", "")
 
     def say(text, stream=None):
         print(redact(text, token), file=stream or sys.stdout)
 
     try:
-        paths = select(args.names)
-        protected = cloud_names()
+        paths = select(args.names, directory)
+        protected = cloud_names(cloud_directory)
     except DeployError as exc:
         say(str(exc), sys.stderr)
+        return 2
+    if not paths:
+        say("%s holds no built dashboard to deploy" % directory, sys.stderr)
         return 2
     if not host or not token:
         say("set INFLUX_HOST and INFLUX_WRITE_TOKEN in the environment",
             sys.stderr)
+        return 2
+    if not clean_token(token):
+        say("INFLUX_WRITE_TOKEN holds whitespace or a control character; "
+            "write the token into its file again without them", sys.stderr)
         return 2
     if not host.startswith("https://"):
         say("INFLUX_HOST must start with https://, so that the token goes "
             "out encrypted", sys.stderr)
         return 2
 
-    cloud = Cloud(host, token, transport)
+    cloud = Cloud(host, token, transport, sleep)
     try:
         org_id = cloud.org_id()
         live = cloud.dashboards(org_id)

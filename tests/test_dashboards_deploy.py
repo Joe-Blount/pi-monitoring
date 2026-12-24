@@ -2,19 +2,24 @@
 changes a dashboard only after Cloud's dry run shows the one expected
 change, backs it up first, and never touches a dashboard kept in Cloud.
 
-Every test runs against a fake Cloud, so none reaches the network.
+Every test but the transport's own runs against a fake Cloud. The
+transport's tests use servers on the loopback address. None reaches the
+network.
 """
 
+import http.server
 import importlib.util
 import itertools
 import json
-import os
 import pathlib
+import socket
 import stat
+import threading
 import urllib.parse
 
 import pytest
 
+from tests import dashboards_deploy_fixtures as fx
 from tests.test_dashboards import BUILT
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -26,7 +31,7 @@ _spec = importlib.util.spec_from_file_location(
 deploy = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(deploy)
 
-TOKEN = "tok-Zq8wexample-secret-value=="
+TOKEN = "tQ7zK2mP9xL4vB8nR3wY6cH1jF5dG0sA"
 ORG = "org0001"
 ENV = {"INFLUX_HOST": "https://cloud.example", "INFLUX_ORG": "home",
        "INFLUX_WRITE_TOKEN": TOKEN}
@@ -50,22 +55,40 @@ def _charts(stem):
 
 
 class FakeCloud:
-    """Enough of the Cloud API for a deploy, kept in memory."""
+    """Enough of the Cloud API for a deploy, kept in memory. A failed
+    assertion inside it is kept as well as raised, so that no caller can
+    hide it."""
 
     def __init__(self):
         self.dashboards = {}
         self.stacks = []
         self.calls = []
+        self.errors = []
+        self.sleeps = []
         #: A diff every dry run returns in place of the one worked out here.
         self.dry_run_diff = None
-        #: How many cells a dashboard made by an apply holds, in place of
+        #: How many cells a dashboard holds after a real apply, in place of
         #: the template's chart count.
         self.copy_cells = None
-        #: (method, path) -> (status, body) for a request that fails.
+        self.update_cells = None
+        #: Whether the reply to a real apply names the dashboard it made.
+        self.reply_names_copy = True
+        #: A function of the dashboard that gives the export reply.
+        self.exporter = None
+        #: Called after a real apply, to change what Cloud holds.
+        self.after_apply = None
+        #: (method, path) -> (status, body), for every such request, or a
+        #: list of them, one for each request until it runs out.
         self.fail = {}
+        #: The same, from the first real apply on.
+        self.fail_after_apply = {}
         #: Raised by the transport itself, as a broken connection would be.
         self.broken = None
+        self.applied = False
         self._ids = itertools.count(1)
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
 
     def add(self, dashboard_id, name, cells=1, stack=None, meta=None,
             extra=()):
@@ -90,6 +113,23 @@ class FakeCloud:
                 if dry_run is None or c["body"]["dryRun"] is dry_run]
 
     def __call__(self, method, url, headers, data):
+        try:
+            return self._handle(method, url, headers, data)
+        except AssertionError as exc:
+            self.errors.append(exc)
+            raise
+
+    def _failure(self, key):
+        for table in (self.fail, self.fail_after_apply if self.applied else {}):
+            failure = table.get(key)
+            if isinstance(failure, list):
+                if failure:
+                    return failure.pop(0)
+            elif failure:
+                return failure
+        return None
+
+    def _handle(self, method, url, headers, data):
         if self.broken is not None:
             raise self.broken
         parts = urllib.parse.urlsplit(url)
@@ -97,12 +137,19 @@ class FakeCloud:
         body = json.loads(data) if data else None
         self.calls.append({"method": method, "url": url, "path": parts.path,
                            "query": query, "body": body, "headers": headers})
-        failure = self.fail.get((method, parts.path))
+        failure = self._failure((method, parts.path))
         if failure:
             status, text = failure
             return status, text.encode()
         status, reply = self._route(method, parts.path, query, body)
         return status, b"" if reply is None else json.dumps(reply).encode()
+
+    def _meta_of(self, dashboard_id):
+        for stack in self.stacks:
+            for resource in stack["events"][-1]["resources"]:
+                if resource["resourceID"] == dashboard_id:
+                    return resource["templateMetaName"]
+        return "exported-name"
 
     def _route(self, method, path, query, body):
         if (method, path) == ("GET", "/api/v2/buckets"):
@@ -115,27 +162,30 @@ class FakeCloud:
             assert limit <= 100
             offset = int(query.get("offset", 0))
             listed = list(self.dashboards.values())[offset:offset + limit]
-            return 200, {"dashboards": listed}
+            return 200, {"dashboards": listed, "links": {}}
         if (method, path) == ("GET", "/api/v2/stacks"):
             assert query == {"orgID": ORG}
             return 200, {"stacks": self.stacks}
         if path.startswith("/api/v2/dashboards/"):
             dashboard_id = path.rsplit("/", 1)[1]
             if dashboard_id not in self.dashboards:
-                return 404, {"code": "not found", "message": "dashboard not found"}
+                return 404, {"code": "not found",
+                             "message": "dashboard not found"}
             if method == "GET":
                 return 200, self.dashboards[dashboard_id]
             if method == "DELETE":
                 del self.dashboards[dashboard_id]
                 return 204, None
         if (method, path) == ("POST", "/api/v2/templates/export"):
-            assert body["orgIDs"] == [{"orgID": ORG}]
-            (clause,) = body["resourceClauses"]
-            dashboard = self.dashboards[clause["resourceID"]]
-            return 200, [{"apiVersion": "influxdata.com/v2alpha1",
-                          "kind": "Dashboard",
-                          "metadata": {"name": "exported"},
-                          "spec": {"name": dashboard["name"]}}]
+            assert set(body) == {"resources"}
+            (resource,) = body["resources"]
+            assert resource["kind"] == "Dashboard"
+            dashboard = self.dashboards[resource["id"]]
+            if self.exporter is not None:
+                return 200, self.exporter(dashboard)
+            return 200, fx.export_reply(self._meta_of(dashboard["id"]),
+                                        dashboard["name"],
+                                        len(dashboard["cells"]))
         if (method, path) == ("POST", "/api/v2/templates/apply"):
             return self._apply(body)
         raise AssertionError("unexpected request %s %s" % (method, path))
@@ -143,112 +193,209 @@ class FakeCloud:
     def _apply(self, body):
         assert body["orgID"] == ORG
         (item,) = body["template"]["contents"]
+        meta = item["metadata"]["name"]
+        name = item["spec"]["name"]
+        charts = len(item["spec"]["charts"])
         stack_id = body.get("stackID")
         held = None
         if stack_id:
             (stack,) = [s for s in self.stacks if s["id"] == stack_id]
             held = stack["events"][-1]["resources"][0]["resourceID"]
-            diff = {"dashboards": [{"kind": "Dashboard", "id": held,
-                                    "stateStatus": "exists"}]}
-        else:
-            diff = {"dashboards": [{"kind": "Dashboard", "id": "0",
-                                    "stateStatus": "new"}]}
-        if self.dry_run_diff is not None:
-            diff = self.dry_run_diff
         if body["dryRun"]:
-            return 200, {"diff": diff, "summary": {}}
-        charts = len(item["spec"]["charts"])
+            if self.dry_run_diff is not None:
+                return 200, {"diff": self.dry_run_diff, "summary": {}}
+            if held:
+                return 200, fx.apply_reply(meta, name, held, "exists")
+            return 200, fx.apply_reply(meta, name, fx.ZERO_ID, "new")
+        self.applied = True
         if held:
+            cells = charts if self.update_cells is None else self.update_cells
             self.dashboards[held]["cells"] = [{"id": "c%d" % i}
-                                              for i in range(charts)]
-            return 201, {"stackID": stack_id, "diff": diff, "summary": {}}
-        made = "made%d" % next(self._ids)
-        stack_id = "stack-%s" % made
-        cells = charts if self.copy_cells is None else self.copy_cells
-        self.add(made, item["spec"]["name"], cells, stack_id,
-                 item["metadata"]["name"])
-        return 201, {"stackID": stack_id, "diff": diff, "summary": {}}
+                                              for i in range(cells)]
+            reply = fx.apply_reply(meta, name, held, "exists",
+                                   stack_id=stack_id, made_id=held)
+        else:
+            made = "made%d" % next(self._ids)
+            stack_id = "stack-" + made
+            cells = charts if self.copy_cells is None else self.copy_cells
+            self.add(made, name, cells, stack_id, meta)
+            named = self.reply_names_copy
+            reply = fx.apply_reply(meta, name, made if named else fx.ZERO_ID,
+                                   "new", stack_id=stack_id,
+                                   made_id=made if named else None)
+        if self.after_apply is not None:
+            self.after_apply()
+        return 201, reply
 
 
-def _run(fake, *argv):
-    return deploy.main(list(argv), environ=ENV, transport=fake)
+@pytest.fixture
+def fake():
+    cloud = FakeCloud()
+    yield cloud
+    assert cloud.errors == []
+
+
+def _run(fake, *argv, **kwargs):
+    kwargs.setdefault("environ", ENV)
+    return deploy.main(list(argv), transport=fake, sleep=fake.sleep, **kwargs)
+
+
+def _out(capsys):
+    captured = capsys.readouterr()
+    return captured.out + captured.err
+
+
+def _in_stack(fake, stem="pi-health", dashboard_id="d1", stack="s1", **kw):
+    fake.add(dashboard_id, _name(stem), stack=stack, meta=_meta(stem), **kw)
 
 
 # -- updating in place ---------------------------------------------------------
 
-def test_a_dashboard_in_its_stack_is_updated_in_place(tmp_path, capsys):
-    fake = FakeCloud()
-    fake.add("d1", _name("pi-health"), cells=2, stack="s1",
-             meta=_meta("pi-health"))
-    backups = tmp_path / "backups"
+def test_a_dashboard_in_its_stack_is_updated_in_place(fake, tmp_path, capsys):
+    _in_stack(fake, cells=2)
 
-    assert _run(fake, "--backup-dir", str(backups), "pi-health") == 0
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 0
 
     assert [b["dryRun"] for b in fake.applies()] == [True, False]
     assert {b.get("stackID") for b in fake.applies()} == {"s1"}
     assert set(fake.dashboards) == {"d1"}
     assert len(fake.dashboards["d1"]["cells"]) == _charts("pi-health")
     assert fake.requests("DELETE") == []
-    out = capsys.readouterr().out
-    assert "pi-health: updated dashboard d1 in place" in out
+    assert ("pi-health: updated dashboard d1 in place, in stack s1; backup "
+            "pi-health-d1.json") in _out(capsys)
 
 
-def test_the_live_dashboard_is_backed_up_before_it_changes(tmp_path):
-    fake = FakeCloud()
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"))
+def test_the_live_dashboard_is_backed_up_before_it_changes(fake, tmp_path):
+    _in_stack(fake, cells=3)
     backups = tmp_path / "backups"
 
     assert _run(fake, "--backup-dir", str(backups), "pi-health") == 0
 
     order = [(c["path"], (c["body"] or {}).get("dryRun")) for c in fake.calls]
-    export = order.index(("/api/v2/templates/export", None))
-    real = order.index(("/api/v2/templates/apply", False))
-    assert export < real
+    assert order.index(("/api/v2/templates/export", None)) < order.index(
+        ("/api/v2/templates/apply", False))
+    (export,) = fake.requests("POST", "/api/v2/templates/export")
+    assert export["body"] == {"resources": [{"kind": "Dashboard", "id": "d1"}]}
     (backup,) = backups.iterdir()
     assert stat.S_IMODE(backup.stat().st_mode) == 0o600
-    assert json.loads(backup.read_text())[0]["spec"]["name"] == _name("pi-health")
+    (item,) = json.loads(backup.read_text())
+    assert item["spec"]["name"] == _name("pi-health")
+    assert len(item["spec"]["charts"]) == 3
 
 
-def test_a_backup_never_overwrites_an_earlier_one(tmp_path):
-    fake = FakeCloud()
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"))
+def test_a_backup_never_overwrites_an_earlier_one(fake, tmp_path):
+    _in_stack(fake)
     backups = tmp_path / "backups"
 
     assert _run(fake, "--backup-dir", str(backups), "pi-health") == 0
     assert _run(fake, "--backup-dir", str(backups), "pi-health") == 0
 
-    assert len(list(backups.iterdir())) == 2
+    assert sorted(p.name for p in backups.iterdir()) == [
+        "pi-health-d1-1.json", "pi-health-d1.json"]
 
 
-def test_with_no_backup_dir_the_backups_go_in_a_directory_of_their_own(
-        tmp_path, monkeypatch, capsys):
+def test_without_a_backup_dir_the_backups_go_under_the_temporary_directory_with_a_warning(
+        fake, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(deploy.tempfile, "tempdir", str(tmp_path))
-    fake = FakeCloud()
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"))
+    _in_stack(fake)
 
     assert _run(fake, "pi-health") == 0
 
     (made,) = tmp_path.iterdir()
     assert stat.S_IMODE(made.stat().st_mode) == 0o700
     assert len(list(made.iterdir())) == 1
-    assert "backups go in %s" % made in capsys.readouterr().out
+    out = _out(capsys)
+    assert "backups go in %s" % made in out
+    assert "a reboot can clear" in out
+    assert "--backup-dir" in out
 
 
-def test_an_export_that_does_not_hold_the_dashboard_changes_nothing(tmp_path):
-    fake = FakeCloud()
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"))
-    fake.fail[("POST", "/api/v2/templates/export")] = (200, "[]")
+@pytest.mark.parametrize("exporter, reason", [
+    (lambda d: fx.org_wide_export("pi-health", d["name"], len(d["cells"])),
+     "the export holds 5 objects, not one"),
+    (lambda d: fx.export_reply("x", d["name"], 1) * 2,
+     "the export holds 2 objects, not one"),
+    (lambda d: [], "the export holds 0 objects, not one"),
+    (lambda d: {"kind": "Dashboard"}, "the export is not a template list"),
+    (lambda d: [dict(fx.dashboard_object("x", d["name"], 1), kind="Bucket")],
+     "the export holds a Bucket, not a dashboard"),
+    (lambda d: fx.export_reply("x", "Some other name", 1),
+     "the export holds dashboard 'Some other name'"),
+    (lambda d: fx.export_reply("x", d["name"], len(d["cells"]) + 1),
+     "the export holds 2 charts, but the live dashboard holds 1 cells"),
+])
+def test_a_backup_that_is_not_exactly_the_one_dashboard_changes_nothing(
+        fake, tmp_path, capsys, exporter, reason):
+    _in_stack(fake)
+    fake.exporter = exporter
+    backups = tmp_path / "b"
+
+    assert _run(fake, "--backup-dir", str(backups), "pi-health") == 1
+
+    assert fake.applies(dry_run=False) == []
+    assert not backups.exists() or list(backups.iterdir()) == []
+    out = _out(capsys)
+    assert "pi-health: failed to back up dashboard d1, so changed nothing" in out
+    assert reason in out
+
+
+def test_a_live_dashboard_read_without_its_cells_changes_nothing(
+        fake, tmp_path, capsys):
+    _in_stack(fake)
+    fake.fail[("GET", "/api/v2/dashboards/d1")] = (200, '{"id": "d1"}')
 
     assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
 
     assert fake.applies(dry_run=False) == []
+    assert "the reply holds no cells list" in _out(capsys)
+
+
+def test_an_update_that_leaves_the_wrong_cell_count_is_reported(
+        fake, tmp_path, capsys):
+    _in_stack(fake)
+    fake.update_cells = 1
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
+
+    assert ("pi-health: applied, but dashboard d1 holds 1 cells, not %d; "
+            "backup pi-health-d1.json" % _charts("pi-health")) in _out(capsys)
+
+
+def test_an_update_whose_check_fails_says_the_change_is_applied(
+        fake, tmp_path, capsys):
+    _in_stack(fake)
+    fake.fail_after_apply[("GET", "/api/v2/dashboards/d1")] = (
+        404, '{"message": "dashboard not found"}')
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
+
+    out = _out(capsys)
+    assert "pi-health: applied, but the check after it failed" in out
+    assert "HTTP 404: dashboard not found" in out
+    assert "dashboard d1, stack s1; backup pi-health-d1.json" in out
+
+
+def test_an_update_whose_apply_fails_says_the_change_may_have_landed(
+        fake, tmp_path, capsys):
+    _in_stack(fake)
+    fake.fail[("POST", "/api/v2/templates/apply")] = [
+        (200, json.dumps(fx.apply_reply(_meta("pi-health"), _name("pi-health"),
+                                        "d1", "exists"))),
+        (500, json.dumps({"code": "internal error", "message":
+                          "failed to apply: read:orgs/%s is unauthorized" % ORG}))]
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
+
+    out = _out(capsys)
+    assert "pi-health: failed to apply, and the change may have landed" in out
+    assert "HTTP 500: failed to apply: read:orgs/%s is unauthorized" % ORG in out
+    assert "dashboard d1, stack s1; backup pi-health-d1.json" in out
 
 
 # -- replacing a dashboard in no stack ----------------------------------------
 
 def test_a_dashboard_in_no_stack_is_replaced_by_a_copy_in_a_stack_of_its_own(
-        tmp_path, capsys):
-    fake = FakeCloud()
+        fake, tmp_path, capsys):
     fake.add("d1", _name("garage-sok"), cells=3)
 
     assert _run(fake, "--backup-dir", str(tmp_path / "b"), "garage-sok") == 0
@@ -262,16 +409,29 @@ def test_a_dashboard_in_no_stack_is_replaced_by_a_copy_in_a_stack_of_its_own(
     assert deploy.stacks_holding(fake.stacks, copy["id"])
     paths = [c["path"] for c in fake.calls]
     assert paths.index("/api/v2/templates/export") < paths.index(
-        "/api/v2/dashboards/d1")
+        "/api/v2/dashboards/" + copy["id"])
     assert paths.index("/api/v2/dashboards/" + copy["id"]) < paths.index(
-        "/api/v2/dashboards/d1")
-    assert "garage-sok: replaced dashboard d1 with %s" % copy["id"] in (
-        capsys.readouterr().out)
+        "/api/v2/dashboards/d1", paths.index("/api/v2/templates/export"))
+    assert len(fake.requests("GET", "/api/v2/dashboards")) == 1
+    assert ("garage-sok: replaced dashboard d1 with %s, in stack stack-%s; "
+            "backup garage-sok-d1.json" % (copy["id"], copy["id"])
+            ) in _out(capsys)
+
+
+def test_a_reply_that_does_not_name_the_copy_falls_back_to_the_list(
+        fake, tmp_path, capsys):
+    fake.add("d1", _name("garage-sok"))
+    fake.reply_names_copy = False
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "garage-sok") == 0
+
+    (copy,) = fake.named(_name("garage-sok"))
+    assert len(fake.requests("GET", "/api/v2/dashboards")) == 2
+    assert "replaced dashboard d1 with %s" % copy["id"] in _out(capsys)
 
 
 def test_a_copy_that_lacks_cells_leaves_the_old_dashboard_in_place(
-        tmp_path, capsys):
-    fake = FakeCloud()
+        fake, tmp_path, capsys):
     fake.add("d1", _name("garage-sok"), cells=3)
     fake.copy_cells = _charts("garage-sok") - 1
 
@@ -279,26 +439,94 @@ def test_a_copy_that_lacks_cells_leaves_the_old_dashboard_in_place(
 
     assert "d1" in fake.dashboards
     assert fake.requests("DELETE") == []
-    assert "kept dashboard d1" in capsys.readouterr().out
+    assert ("garage-sok: applied, but the copy holds %d cells, not %d; copy "
+            "made1, stack stack-made1; kept dashboard d1; backup "
+            "garage-sok-d1.json" % (_charts("garage-sok") - 1,
+                                    _charts("garage-sok"))) in _out(capsys)
 
 
-def test_a_failed_delete_is_reported(tmp_path, capsys):
-    fake = FakeCloud()
+def test_a_failed_lookup_after_the_apply_says_the_change_is_applied(
+        fake, tmp_path, capsys):
     fake.add("d1", _name("garage-sok"))
-    fake.fail[("DELETE", "/api/v2/dashboards/d1")] = (
-        403, json.dumps({"code": "forbidden", "message": "write:dashboards denied"}))
+    fake.reply_names_copy = False
+    fake.fail_after_apply[("GET", "/api/v2/dashboards")] = (
+        503, "service unavailable")
 
     assert _run(fake, "--backup-dir", str(tmp_path / "b"), "garage-sok") == 1
 
-    out = capsys.readouterr().out
-    assert "cannot delete dashboard d1" in out
-    assert "HTTP 403: write:dashboards denied" in out
+    assert "d1" in fake.dashboards
+    assert fake.requests("DELETE") == []
+    out = _out(capsys)
+    assert ("garage-sok: applied, but the check after it failed: GET "
+            "/api/v2/dashboards: HTTP 503: service unavailable; copy unknown, "
+            "stack stack-made1; kept dashboard d1; backup garage-sok-d1.json"
+            ) in out
+
+
+def test_more_than_one_copy_after_the_apply_leaves_the_old_dashboard(
+        fake, tmp_path, capsys):
+    fake.add("d1", _name("garage-sok"))
+    fake.reply_names_copy = False
+    fake.after_apply = lambda: fake.add("other", _name("garage-sok"))
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "garage-sok") == 1
+
+    assert "d1" in fake.dashboards
+    assert fake.requests("DELETE") == []
+    assert "Cloud lists 2 copies besides dashboard d1, not one" in _out(capsys)
+
+
+def test_a_failed_delete_is_reported_with_both_dashboards(
+        fake, tmp_path, capsys):
+    fake.add("d1", _name("garage-sok"))
+    fake.fail[("DELETE", "/api/v2/dashboards/d1")] = (
+        403, json.dumps({"code": "forbidden",
+                         "message": "write:dashboards denied"}))
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "garage-sok") == 1
+
+    assert ("garage-sok: applied, but deleting dashboard d1 failed: DELETE "
+            "/api/v2/dashboards/d1: HTTP 403: write:dashboards denied; copy "
+            "made1, stack stack-made1; kept dashboard d1; backup "
+            "garage-sok-d1.json") in _out(capsys)
+
+
+def test_a_replacement_whose_apply_fails_says_the_change_may_have_landed(
+        fake, tmp_path, capsys):
+    fake.add("d1", _name("garage-sok"))
+    fake.fail[("POST", "/api/v2/templates/apply")] = [
+        (200, json.dumps(fx.apply_reply("m", "n", fx.ZERO_ID, "new"))),
+        (500, '{"message": "internal error"}')]
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "garage-sok") == 1
+
+    assert "d1" in fake.dashboards
+    assert ("garage-sok: failed to apply, and the change may have landed: "
+            "POST /api/v2/templates/apply: HTTP 500: internal error; look for "
+            "a copy beside dashboard d1, which is kept; backup "
+            "garage-sok-d1.json") in _out(capsys)
+
+
+def test_the_copy_is_named_by_the_summary_of_the_apply_reply():
+    reply = fx.apply_reply("m", "n", fx.ZERO_ID, "new", stack_id="s9",
+                           made_id="d9")
+
+    assert deploy.made_by_apply(reply, "d1") == ("d9", "s9")
+
+
+@pytest.mark.parametrize("reply", [
+    {},
+    fx.apply_reply("m", "n", fx.ZERO_ID, "new"),
+    fx.apply_reply("m", "n", "d8", "new", made_id="d9"),
+    fx.apply_reply("m", "n", "d1", "new", made_id="d1"),
+])
+def test_a_reply_that_names_no_one_copy_names_none(reply):
+    assert deploy.made_by_apply(reply, "d1")[0] is None
 
 
 # -- skipping -----------------------------------------------------------------
 
-def test_two_live_copies_are_skipped_untouched(tmp_path, capsys):
-    fake = FakeCloud()
+def test_two_live_copies_are_skipped_untouched(fake, tmp_path, capsys):
     fake.add("d1", _name("pi-health"))
     fake.add("d2", _name("pi-health"))
 
@@ -307,45 +535,44 @@ def test_two_live_copies_are_skipped_untouched(tmp_path, capsys):
     assert fake.applies() == []
     assert fake.requests("POST", "/api/v2/templates/export") == []
     assert set(fake.dashboards) == {"d1", "d2"}
-    assert "pi-health: skipped: Cloud has 2 dashboards named" in (
-        capsys.readouterr().out)
+    assert ("pi-health: skipped: Cloud has 2 dashboards named %r; delete all "
+            "but one" % _name("pi-health")) in _out(capsys)
 
 
-def test_a_dashboard_missing_from_cloud_is_skipped(tmp_path, capsys):
-    fake = FakeCloud()
-
+def test_a_dashboard_missing_from_cloud_is_skipped(fake, tmp_path, capsys):
     assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
 
     assert fake.applies() == []
-    assert "import it once by hand" in capsys.readouterr().out
+    assert ("pi-health: skipped: Cloud has no dashboard named %r; import it "
+            "once by hand" % _name("pi-health")) in _out(capsys)
 
 
 def test_a_stack_that_knows_the_dashboard_by_another_meta_name_is_skipped(
-        tmp_path, capsys):
-    fake = FakeCloud()
+        fake, tmp_path, capsys):
     fake.add("d1", _name("pi-health"), stack="s1", meta="some-other-name")
 
     assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
 
     assert fake.applies() == []
-    out = capsys.readouterr().out
-    assert "skipped: stack s1 knows dashboard d1 as 'some-other-name'" in out
+    assert ("pi-health: skipped: stack s1 knows dashboard d1 as "
+            "'some-other-name', the file as %r" % _meta("pi-health")
+            ) in _out(capsys)
 
 
-def test_a_stack_that_holds_more_than_the_dashboard_is_skipped(tmp_path):
-    fake = FakeCloud()
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"),
-             extra=[{"kind": "Bucket", "resourceID": "b1",
-                     "templateMetaName": "raw"}])
+def test_a_stack_that_holds_more_than_the_dashboard_is_skipped(
+        fake, tmp_path, capsys):
+    _in_stack(fake, extra=[{"kind": "Bucket", "resourceID": "b1",
+                            "templateMetaName": "raw"}])
 
     assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
 
     assert fake.applies() == []
+    assert "pi-health: skipped: stack s1 holds more than dashboard d1" in (
+        _out(capsys))
 
 
-def test_a_dashboard_in_two_stacks_is_skipped(tmp_path):
-    fake = FakeCloud()
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"))
+def test_a_dashboard_in_two_stacks_is_skipped(fake, tmp_path, capsys):
+    _in_stack(fake)
     fake.stacks.append({"id": "s2", "events": [{"resources": [
         {"kind": "Dashboard", "resourceID": "d1",
          "templateMetaName": _meta("pi-health")}]}]})
@@ -353,24 +580,31 @@ def test_a_dashboard_in_two_stacks_is_skipped(tmp_path):
     assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
 
     assert fake.applies() == []
+    assert "pi-health: skipped: dashboard d1 is in 2 stacks" in _out(capsys)
 
 
 EXISTS = {"kind": "Dashboard", "id": "d1", "stateStatus": "exists"}
 
 
-@pytest.mark.parametrize("diff", [
-    {"dashboards": []},
-    {"dashboards": [{"kind": "Dashboard", "id": "0", "stateStatus": "new"}]},
-    {"dashboards": [EXISTS, {"kind": "Dashboard", "id": "d9",
-                             "stateStatus": "remove"}]},
-    {"dashboards": [dict(EXISTS, id="d9")]},
-    {"dashboards": [EXISTS], "buckets": [{"stateStatus": "remove"}]},
-    {},
+@pytest.mark.parametrize("diff, reason", [
+    ({"dashboards": []}, "the dry run shows 0 dashboards, not one"),
+    ({}, "the dry run shows 0 dashboards, not one"),
+    ({"dashboards": [{"kind": "Dashboard", "id": fx.ZERO_ID,
+                      "stateStatus": "new"}]},
+     "the dry run shows the dashboard as 'new', not 'exists'"),
+    ({"dashboards": [EXISTS, {"kind": "Dashboard", "id": "d9",
+                              "stateStatus": "remove"}]},
+     "the dry run shows 2 dashboards, not one"),
+    ({"dashboards": [dict(EXISTS, id="d9")]},
+     "the dry run changes dashboard d9, not d1"),
+    ({"dashboards": [{"kind": "Dashboard", "stateStatus": "exists"}]},
+     "the dry run changes dashboard None, not d1"),
+    ({"dashboards": [EXISTS], "buckets": [{"stateStatus": "remove"}]},
+     "the dry run also changes buckets"),
 ])
 def test_an_update_stops_unless_the_dry_run_shows_one_existing_dashboard(
-        tmp_path, diff, capsys):
-    fake = FakeCloud()
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"))
+        fake, tmp_path, diff, reason, capsys):
+    _in_stack(fake)
     fake.dry_run_diff = diff
 
     assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
@@ -379,12 +613,11 @@ def test_an_update_stops_unless_the_dry_run_shows_one_existing_dashboard(
     assert fake.applies(dry_run=False) == []
     assert fake.requests("POST", "/api/v2/templates/export") == []
     assert fake.requests("DELETE") == []
-    assert "pi-health: skipped: the dry run" in capsys.readouterr().out
+    assert "pi-health: skipped: " + reason in _out(capsys)
 
 
 def test_a_replacement_stops_unless_the_dry_run_shows_one_dashboard_of_its_own(
-        tmp_path):
-    fake = FakeCloud()
+        fake, tmp_path, capsys):
     fake.add("d1", _name("garage-sok"))
     fake.dry_run_diff = {"dashboards": [EXISTS]}
 
@@ -392,13 +625,26 @@ def test_a_replacement_stops_unless_the_dry_run_shows_one_dashboard_of_its_own(
 
     assert fake.applies(dry_run=False) == []
     assert fake.requests("DELETE") == []
+    assert ("garage-sok: skipped: the dry run shows the dashboard as "
+            "'exists', not 'new'") in _out(capsys)
+
+
+def test_one_dashboard_skipped_beside_one_deployed_exits_1_with_both_lines(
+        fake, tmp_path, capsys):
+    _in_stack(fake)
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"),
+                "pi-health", "garage-sok") == 1
+
+    out = _out(capsys)
+    assert "pi-health: updated dashboard d1 in place" in out
+    assert "garage-sok: skipped: Cloud has no dashboard named" in out
 
 
 # -- a dry run ------------------------------------------------------------------
 
-def test_a_dry_run_changes_nothing(tmp_path, capsys):
-    fake = FakeCloud()
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"))
+def test_a_dry_run_changes_nothing(fake, tmp_path, capsys):
+    _in_stack(fake)
     fake.add("d2", _name("garage-sok"))
     before = json.loads(json.dumps(fake.dashboards))
     backups = tmp_path / "backups"
@@ -411,34 +657,118 @@ def test_a_dry_run_changes_nothing(tmp_path, capsys):
     assert fake.requests("POST", "/api/v2/templates/export") == []
     assert fake.dashboards == before
     assert not backups.exists()
-    out = capsys.readouterr().out
+    out = _out(capsys)
     assert "pi-health: would update dashboard d1 in place, in stack s1" in out
     assert "garage-sok: would replace dashboard d2" in out
 
 
-# -- errors and the token --------------------------------------------------------
+# -- reading Cloud ----------------------------------------------------------------
 
-def _all_output(capsys):
-    captured = capsys.readouterr()
-    return captured.out + captured.err
-
-
-def test_an_apply_error_is_reported_plainly(tmp_path, capsys):
-    fake = FakeCloud()
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"))
-    fake.fail[("POST", "/api/v2/templates/apply")] = (500, json.dumps(
-        {"code": "internal error",
-         "message": "failed to apply: read:orgs/%s is unauthorized" % ORG}))
+@pytest.mark.parametrize("path, reply, reason", [
+    ("/api/v2/buckets", "{}",
+     "GET /api/v2/buckets: the reply holds no buckets list"),
+    ("/api/v2/dashboards", '{"links": {}}',
+     "GET /api/v2/dashboards: the reply holds no dashboards list"),
+    ("/api/v2/stacks", '{"stacks": null}',
+     "GET /api/v2/stacks: the reply holds no stacks list"),
+    ("/api/v2/stacks", "stacks", "GET /api/v2/stacks: the reply is not JSON"),
+])
+def test_a_read_without_the_expected_list_stops_the_deploy(
+        fake, tmp_path, capsys, path, reply, reason):
+    _in_stack(fake)
+    fake.fail[("GET", path)] = (200, reply)
 
     assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 1
 
-    assert "HTTP 500: failed to apply: read:orgs/%s is unauthorized" % ORG in (
-        capsys.readouterr().out)
+    assert fake.applies() == []
+    assert "cannot read Cloud: " + reason in _out(capsys)
 
 
-def test_the_token_goes_only_in_the_authorization_header(tmp_path):
-    fake = FakeCloud()
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"))
+def test_the_dashboard_list_is_read_page_by_page(fake):
+    for n in range(230):
+        fake.add("d%03d" % n, "dashboard %d" % n)
+    cloud = deploy.Cloud("https://cloud.example", TOKEN, fake)
+
+    listed = cloud.dashboards(ORG)
+
+    assert len(listed) == 230
+    assert [c["query"].get("offset") for c in fake.requests("GET")] == [
+        None, "100", "200"]
+
+
+def test_a_full_page_that_repeats_the_last_one_stops_the_deploy(fake):
+    for n in range(100):
+        fake.add("d%03d" % n, "dashboard %d" % n)
+
+    pages = []
+
+    def same_page_every_time(method, url, headers, data):
+        pages.append(url)
+        assert len(pages) <= 5, "the paging does not end"
+        return fake("GET", url.split("&offset")[0], headers, data)
+
+    cloud = deploy.Cloud("https://cloud.example", TOKEN, same_page_every_time)
+
+    with pytest.raises(deploy.DeployError, match="cannot be read whole"):
+        cloud.dashboards(ORG)
+    assert len(pages) == 2
+
+
+def test_a_busy_read_is_tried_again_after_a_short_wait(fake):
+    fake.fail[("GET", "/api/v2/stacks")] = [(429, "slow down")]
+    cloud = deploy.Cloud("https://cloud.example", TOKEN, fake, fake.sleep)
+
+    assert cloud.stacks(ORG) == []
+
+    assert len(fake.requests("GET", "/api/v2/stacks")) == 2
+    assert fake.sleeps == [deploy.BACKOFF]
+
+
+def test_a_read_that_stays_busy_fails_after_a_bounded_number_of_tries(fake):
+    fake.fail[("GET", "/api/v2/stacks")] = (503, "unavailable")
+    cloud = deploy.Cloud("https://cloud.example", TOKEN, fake, fake.sleep)
+
+    with pytest.raises(deploy.DeployError, match="HTTP 503: unavailable"):
+        cloud.stacks(ORG)
+
+    assert len(fake.requests("GET")) == deploy.ATTEMPTS
+    assert fake.sleeps == [deploy.BACKOFF * 2 ** n
+                           for n in range(deploy.ATTEMPTS - 1)]
+
+
+def test_a_change_is_never_tried_again(fake):
+    fake.fail[("POST", "/api/v2/templates/apply")] = (503, "unavailable")
+    cloud = deploy.Cloud("https://cloud.example", TOKEN, fake, fake.sleep)
+
+    with pytest.raises(deploy.DeployError):
+        cloud.apply(ORG, [], dry_run=False)
+
+    assert len(fake.applies()) == 1
+    assert fake.sleeps == []
+
+
+def test_a_change_that_answers_with_no_json_is_an_error(fake):
+    fake.fail[("POST", "/api/v2/templates/apply")] = (201, "<html>ok</html>")
+    cloud = deploy.Cloud("https://cloud.example", TOKEN, fake)
+
+    with pytest.raises(deploy.DeployError, match="the reply is not JSON"):
+        cloud.apply(ORG, [], dry_run=True)
+
+
+def test_a_failed_assertion_in_the_transport_is_not_hidden(fake):
+    def asserting(method, url, headers, data):
+        raise AssertionError("the transport saw a request it should not")
+
+    cloud = deploy.Cloud("https://cloud.example", TOKEN, asserting)
+
+    with pytest.raises(AssertionError):
+        cloud.stacks(ORG)
+
+
+# -- errors and the token --------------------------------------------------------
+
+def test_the_token_goes_only_in_the_authorization_header(fake, tmp_path):
+    _in_stack(fake)
     fake.add("d2", _name("garage-sok"))
 
     assert _run(fake, "--backup-dir", str(tmp_path / "b"),
@@ -457,10 +787,16 @@ def test_the_token_goes_only_in_the_authorization_header(tmp_path):
 
 
 def _echoes_the_token_in_an_error(fake):
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"))
+    _in_stack(fake)
     fake.fail[("POST", "/api/v2/templates/apply")] = (
         401, json.dumps({"code": "unauthorized",
                          "message": "token %s is unauthorized" % TOKEN}))
+
+
+def _echoes_the_token_where_the_error_is_cut(fake):
+    _in_stack(fake)
+    fake.fail[("POST", "/api/v2/templates/apply")] = (
+        400, "x" * (deploy.ERROR_TEXT - 10) + TOKEN)
 
 
 def _breaks_the_connection_with_the_token_in_the_text(fake):
@@ -468,7 +804,7 @@ def _breaks_the_connection_with_the_token_in_the_text(fake):
 
 
 def _succeeds(fake):
-    fake.add("d1", _name("pi-health"), stack="s1", meta=_meta("pi-health"))
+    _in_stack(fake)
     fake.add("d2", _name("garage-sok"))
 
 
@@ -476,51 +812,67 @@ def _rejects_the_org_lookup_with_the_token_in_the_text(fake):
     fake.fail[("GET", "/api/v2/buckets")] = (403, "bad token " + TOKEN)
 
 
+def _token_pieces(size=6):
+    return {TOKEN[i:i + size] for i in range(len(TOKEN) - size + 1)}
+
+
 @pytest.mark.parametrize("setup", [
     _succeeds, _echoes_the_token_in_an_error,
+    _echoes_the_token_where_the_error_is_cut,
     _breaks_the_connection_with_the_token_in_the_text,
     _rejects_the_org_lookup_with_the_token_in_the_text])
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_the_token_never_appears_in_any_output(tmp_path, capsys, setup,
-                                               dry_run):
-    fake = FakeCloud()
+def test_no_part_of_the_token_appears_in_any_output(
+        fake, tmp_path, capsys, setup, dry_run):
     setup(fake)
     argv = ["--backup-dir", str(tmp_path / "b"), "pi-health", "garage-sok"]
     if dry_run:
         argv.insert(0, "--dry-run")
 
-    deploy.main(argv, environ=ENV, transport=fake)
+    _run(fake, *argv)
 
-    out = _all_output(capsys)
+    out = _out(capsys)
     assert out.strip()
-    assert TOKEN not in out
+    assert [piece for piece in _token_pieces() if piece in out] == []
 
 
-def test_a_token_given_as_a_name_is_not_echoed(capsys):
-    fake = FakeCloud()
-
+def test_a_token_given_as_a_name_is_not_echoed(fake, capsys):
     assert _run(fake, TOKEN) == 2
 
-    assert TOKEN not in _all_output(capsys)
+    assert TOKEN not in _out(capsys)
     assert fake.calls == []
 
 
-def test_without_credentials_in_the_environment_nothing_is_sent(capsys):
-    fake = FakeCloud()
+@pytest.mark.parametrize("token", [
+    TOKEN + "\r", TOKEN + "\n", " " + TOKEN, TOKEN[:8] + " " + TOKEN[8:],
+    TOKEN + "\t", TOKEN[:8] + "\x1b" + TOKEN[8:], TOKEN + "\x7f"])
+def test_a_token_with_whitespace_or_a_control_character_is_refused_unseen(
+        fake, capsys, token):
+    environ = dict(ENV, INFLUX_WRITE_TOKEN=token)
 
-    assert deploy.main(["pi-health"], environ={}, transport=fake) == 2
+    assert _run(fake, "pi-health", environ=environ) == 2
+
+    assert fake.calls == []
+    out = _out(capsys)
+    assert "INFLUX_WRITE_TOKEN holds whitespace or a control character" in out
+    assert [piece for piece in _token_pieces() if piece in out] == []
+
+
+def test_without_credentials_in_the_environment_nothing_is_sent(fake, capsys):
+    assert _run(fake, "pi-health", environ={}) == 2
 
     assert fake.calls == []
     assert "INFLUX_WRITE_TOKEN" in capsys.readouterr().err
 
 
-def test_a_host_without_https_is_refused_before_the_token_is_sent(capsys):
-    fake = FakeCloud()
+def test_a_host_without_https_is_refused_before_the_token_is_sent(
+        fake, capsys):
     environ = dict(ENV, INFLUX_HOST="http://cloud.example")
 
-    assert deploy.main(["pi-health"], environ=environ, transport=fake) == 2
+    assert _run(fake, "pi-health", environ=environ) == 2
 
     assert fake.calls == []
+    assert "INFLUX_HOST must start with https://" in _out(capsys)
 
 
 # -- what is targeted ---------------------------------------------------------------
@@ -541,17 +893,14 @@ def test_no_default_target_is_a_dashboard_kept_in_cloud():
     + ["cloud/" + p.name for p in CLOUD_DIR.glob("*.json")]
     + [str(p) for p in CLOUD_DIR.glob("*.json")]))
 def test_naming_a_dashboard_kept_in_cloud_is_refused_before_any_request(
-        name, capsys):
-    fake = FakeCloud()
-
+        fake, name, capsys):
     assert _run(fake, name) == 2
 
     assert fake.calls == []
     assert "is not a built dashboard" in capsys.readouterr().err
 
 
-def test_a_full_deploy_never_applies_a_dashboard_kept_in_cloud(tmp_path):
-    fake = FakeCloud()
+def test_a_full_deploy_never_applies_a_dashboard_kept_in_cloud(fake, tmp_path):
     kept = deploy.cloud_names()
     assert kept
     for n, name in enumerate(sorted(kept)):
@@ -564,11 +913,10 @@ def test_a_full_deploy_never_applies_a_dashboard_kept_in_cloud(tmp_path):
     applied = {b["template"]["contents"][0]["spec"]["name"]
                for b in fake.applies()}
     assert applied and not applied & kept
-    exported = {c["body"]["resourceClauses"][0]["resourceID"]
+    exported = {c["body"]["resources"][0]["id"]
                 for c in fake.requests("POST", "/api/v2/templates/export")}
     assert not any(e.startswith("cloud") for e in exported)
-    assert all(d in fake.dashboards for d in ("cloud%d" % n
-                                              for n in range(len(kept))))
+    assert all("cloud%d" % n in fake.dashboards for n in range(len(kept)))
 
 
 def test_a_built_dashboard_named_like_one_kept_in_cloud_is_skipped():
@@ -578,43 +926,151 @@ def test_a_built_dashboard_named_like_one_kept_in_cloud_is_skipped():
     plan = deploy.decide(template, live, [], protected={"Load controller"})
 
     assert plan.action == deploy.SKIP
-    assert "kept in Cloud" in plan.reason
+    assert plan.reason == "a dashboard kept in Cloud has the name 'Load controller'"
 
 
-# -- reading Cloud -------------------------------------------------------------------
+def test_a_missing_cloud_directory_stops_the_deploy(fake, tmp_path, capsys):
+    assert _run(fake, "pi-health", cloud_directory=tmp_path / "gone") == 2
 
-def test_the_dashboard_list_is_read_page_by_page():
-    fake = FakeCloud()
-    for n in range(230):
-        fake.add("d%03d" % n, "dashboard %d" % n)
-    cloud = deploy.Cloud("https://cloud.example", TOKEN, fake)
-
-    listed = cloud.dashboards(ORG)
-
-    assert len(listed) == 230
-    assert [c["query"].get("offset") for c in fake.requests("GET")] == [
-        None, "100", "200"]
+    assert fake.calls == []
+    assert "the dashboards kept in Cloud are not known" in _out(capsys)
 
 
-def test_a_list_that_ignores_the_offset_ends_the_paging():
-    fake = FakeCloud()
-    for n in range(100):
-        fake.add("d%03d" % n, "dashboard %d" % n)
-    pages = []
+@pytest.mark.parametrize("text, reason", [
+    ('{"kind": "Dashboard"}', "is not a template list"),
+    ("[]", "holds no dashboard with a spec.name"),
+    ('[{"kind": "Dashboard", "spec": {}}]', "holds no dashboard with a spec.name"),
+    ("[", "cannot read"),
+])
+def test_a_cloud_file_that_cannot_be_read_stops_the_deploy(
+        fake, tmp_path, capsys, text, reason):
+    (tmp_path / "kept.json").write_text(text)
 
-    def same_page_every_time(method, url, headers, data):
-        pages.append(url)
-        return fake("GET", url.split("&offset")[0], headers, data)
+    assert _run(fake, "pi-health", cloud_directory=tmp_path) == 2
 
-    listed = deploy.Cloud("https://cloud.example", TOKEN,
-                          same_page_every_time).dashboards(ORG)
-
-    assert len(listed) == 100
-    assert len(pages) == 2
+    assert fake.calls == []
+    assert reason in _out(capsys)
 
 
-def test_a_redirect_is_not_followed():
-    handler = deploy._RefuseRedirect()
+def test_an_empty_selection_exits_2_with_a_message(fake, tmp_path, capsys):
+    assert _run(fake, directory=tmp_path) == 2
 
-    assert handler.redirect_request(None, None, 302, "Found", {},
-                                    "https://elsewhere.example/") is None
+    assert fake.calls == []
+    assert "holds no built dashboard to deploy" in _out(capsys)
+
+
+@pytest.mark.parametrize("text, reason", [
+    ("{", "cannot read bad.json"),
+    ("{}", "bad.json does not hold exactly one template object"),
+    ("[1, 2]", "bad.json does not hold exactly one template object"),
+    ('[{"kind": "Dashboard", "metadata": {"name": "bad"}, "spec": {}}]',
+     "bad.json is not a dashboard template"),
+])
+def test_a_bad_template_file_fails_alone(fake, tmp_path, capsys, text, reason):
+    (tmp_path / "bad.json").write_text(text)
+    (tmp_path / "pi-health.json").write_text(
+        (DASHBOARDS / "pi-health.json").read_text())
+    _in_stack(fake)
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"),
+                directory=tmp_path) == 1
+
+    out = _out(capsys)
+    assert "bad: failed: " + reason in out
+    assert "pi-health: updated dashboard d1 in place" in out
+
+
+# -- the transport ------------------------------------------------------------------
+
+class _Recorder(http.server.BaseHTTPRequestHandler):
+    routes = {}
+    seen = None
+
+    def log_message(self, *args):
+        pass
+
+    def _answer(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        self.seen.append((self.command, self.path,
+                          self.headers.get("Authorization")))
+        status, headers, body = self.routes.get(
+            self.path, (404, {}, b'{"code": "not found", "message": "no such thing"}'))
+        self.send_response(status)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = do_DELETE = _answer
+
+
+@pytest.fixture
+def servers():
+    """Two servers on the loopback address. Each records what it receives."""
+    started = []
+
+    def start(routes):
+        handler = type("Handler", (_Recorder,), {"routes": routes, "seen": []})
+        server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        started.append(server)
+        return "http://127.0.0.1:%d" % server.server_address[1], handler.seen
+
+    yield start
+    for server in started:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_transport_returns_a_reply_and_sends_the_header(servers):
+    base, seen = servers({"/ok": (200, {}, b'{"a": 1}')})
+
+    assert deploy.urllib_transport("GET", base + "/ok",
+                                   {"Authorization": "Token " + TOKEN},
+                                   None) == (200, b'{"a": 1}')
+    assert seen == [("GET", "/ok", "Token " + TOKEN)]
+
+
+def test_the_transport_returns_an_error_status_with_its_body(servers):
+    base, _seen = servers({})
+
+    status, body = deploy.urllib_transport("POST", base + "/missing", {}, b"{}")
+
+    assert status == 404
+    assert json.loads(body)["message"] == "no such thing"
+
+
+def test_an_error_status_becomes_a_plain_error(servers):
+    base, _seen = servers({})
+    cloud = deploy.Cloud(base, TOKEN)
+
+    with pytest.raises(deploy.DeployError) as raised:
+        cloud.call("GET", "/missing")
+
+    assert str(raised.value) == "GET /missing: HTTP 404: no such thing"
+
+
+def test_a_redirect_is_not_followed_and_the_header_goes_nowhere_else(servers):
+    elsewhere, seen_elsewhere = servers({"/catch": (200, {}, b"{}")})
+    base, seen = servers({"/redir": (302, {"Location": elsewhere + "/catch"},
+                                     b"")})
+    cloud = deploy.Cloud(base, TOKEN)
+
+    with pytest.raises(deploy.DeployError, match="HTTP 302"):
+        cloud.call("GET", "/redir")
+
+    assert [path for _method, path, _auth in seen] == ["/redir"]
+    assert seen_elsewhere == []
+
+
+def test_a_refused_connection_becomes_a_plain_error():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    cloud = deploy.Cloud("http://127.0.0.1:%d" % port, TOKEN)
+
+    with pytest.raises(deploy.DeployError, match="GET /api/v2/stacks"):
+        cloud.call("GET", "/api/v2/stacks")
