@@ -19,7 +19,13 @@ a second dashboard, in a stack of its own, and the first is deleted once the
 second holds every cell. Either way Cloud's own dry run must show the one
 expected change and nothing else, and the live dashboard is exported to the
 backup directory before anything changes. The export must hold that one
-dashboard and nothing else, or nothing changes.
+dashboard, and beside it only the labels the dashboard names, or nothing
+changes.
+
+When the reply to a replacement names no one dashboard, the copy is found
+in the dashboard list instead. That is safe: the copy must be the only other
+dashboard with the name, and it must hold every cell, before the first is
+deleted.
 
 The backups go in the directory --backup-dir names. Without it they go in a
 directory under the system's temporary directory, which a reboot can clear.
@@ -116,20 +122,48 @@ def urllib_transport(method, url, headers, data):
         return exc.code, exc.read()
 
 
+def _masked(value, secret):
+    """A decoded JSON value with the secret masked in every string, keys
+    included. Masking the decoded strings, before they are encoded again,
+    catches a token that JSON would spell in escapes, such as one that
+    holds a quote or a backslash."""
+    if isinstance(value, str):
+        return redact(value, secret)
+    if isinstance(value, list):
+        return [_masked(item, secret) for item in value]
+    if isinstance(value, dict):
+        return {redact(str(key), secret): _masked(item, secret)
+                for key, item in value.items()}
+    return value
+
+
+def _one_line(text, secret):
+    """Text masked, then put on one line and cut short. Masking first
+    means a cut cannot leave part of the token behind."""
+    text = " ".join(redact(text, secret).split())
+    return text[:ERROR_TEXT] or "no message"
+
+
+def json_text(value, secret):
+    """A decoded JSON value as one masked line."""
+    return _one_line(json.dumps(_masked(value, secret), ensure_ascii=False),
+                     secret)
+
+
 def _error_text(raw, secret):
     """The useful part of an error reply, masked and then cut short enough
-    for one line. Masking first means a cut cannot leave part of the token
-    behind. The message is masked again once decoded, since JSON can spell
-    the token in escapes that the first pass does not see."""
-    text = redact((raw or b"").decode("utf-8", "replace"), secret)
+    for one line: its message when it has one, else the whole reply. A
+    reply that is JSON is decoded first, since JSON can spell the token in
+    escapes that a mask of the raw text does not see."""
+    text = (raw or b"").decode("utf-8", "replace")
     try:
         reply = json.loads(text)
     except ValueError:
-        reply = None
-    if isinstance(reply, dict) and reply.get("message"):
-        text = redact(str(reply["message"]), secret)
-    text = " ".join(text.split())
-    return text[:ERROR_TEXT] or "no message"
+        return _one_line(text, secret)
+    message = _dict(reply).get("message")
+    if isinstance(message, str) and message:
+        return _one_line(message, secret)
+    return json_text(reply, secret)
 
 
 def _dict(value):
@@ -161,6 +195,11 @@ class Cloud:
         self._token = token
         self._transport = transport
         self._sleep = sleep
+
+    @property
+    def token(self):
+        """The token, for masking it in text about a reply."""
+        return self._token
 
     def call(self, method, path, query=None, body=None):
         url = self._host + path
@@ -195,8 +234,11 @@ class Cloud:
     def org_id(self):
         where = "GET /api/v2/buckets"
         reply = self.call("GET", "/api/v2/buckets", {"name": ORG_BUCKET})
-        ids = {bucket.get("orgID") for bucket in _listed(reply, "buckets", where)}
-        ids.discard(None)
+        ids = [bucket.get("orgID") for bucket in _listed(reply, "buckets", where)]
+        if not all(isinstance(value, str) and value for value in ids):
+            raise DeployError("%s: a bucket named %s has no organization id"
+                              % (where, ORG_BUCKET))
+        ids = set(ids)
         if len(ids) != 1:
             raise DeployError(
                 "the token sees %d organizations with a bucket named %s, "
@@ -212,6 +254,10 @@ class Cloud:
         while True:
             page = _listed(self.call("GET", "/api/v2/dashboards", query),
                            "dashboards", where)
+            if not all(isinstance(item.get("id"), str) and item.get("id")
+                       for item in page):
+                raise DeployError("%s: the list holds a dashboard with no id"
+                                  % where)
             fresh = [item for item in page if item.get("id") not in found]
             for item in fresh:
                 found[item.get("id")] = item
@@ -475,14 +521,13 @@ def made_by_apply(reply, old):
             stack if isinstance(stack, str) and stack.strip("0") else None)
 
 
-def apply_problem(reply, dashboard_id=None):
+def apply_problem(reply, secret, dashboard_id=None):
     """Why the reply to a real apply does not show a clean change, or None
     when it does. It must hold no errors and, for an update, name the
-    dashboard it updated."""
+    dashboard it updated. The errors are masked before they are cut."""
     errors = _dict(reply).get("errors")
     if errors:
-        text = " ".join(json.dumps(errors).split())
-        return "the reply holds errors: %s" % text[:ERROR_TEXT]
+        return "the reply holds errors: %s" % json_text(errors, secret)
     if dashboard_id is not None and dashboard_id not in reply_ids(reply):
         return "the reply does not name dashboard %s" % dashboard_id
     return None
@@ -540,15 +585,23 @@ def export_problem(exported, name, cells):
     (dashboard,) = dashboards
     spec = _dict(dashboard.get("spec"))
     associations = spec.get("associations")
-    named = {_dict(entry).get("name")
-             for entry in (associations if isinstance(associations, list) else [])
-             if _dict(entry).get("kind") == "Label"}
+    named = set()
+    for entry in associations if isinstance(associations, list) else []:
+        if _dict(entry).get("kind") != "Label":
+            continue
+        label = _dict(entry).get("name")
+        if not (isinstance(label, str) and label):
+            return "the dashboard names a label by %r, not by a name" % (label,)
+        named.add(label)
     for item in items:
         if item is dashboard:
             continue
         if item.get("kind") != "Label":
-            return "the export holds a %s beside the dashboard" % item.get("kind")
+            return "the export holds a %s beside the dashboard" % (
+                item.get("kind"),)
         label = _dict(item.get("metadata")).get("name")
+        if not (isinstance(label, str) and label):
+            return "the export holds a label with %r for a name" % (label,)
         if label not in named:
             return ("the export holds label %r, which the dashboard does not "
                     "name" % label)
@@ -580,7 +633,7 @@ def _update(cloud, org_id, template, plan, backup):
         return False, ("failed to apply, and the change may have landed: %s; "
                        "dashboard %s, stack %s; backup %s"
                        % (exc, dashboard, plan.stack_id, backup))
-    problem = apply_problem(reply, dashboard)
+    problem = apply_problem(reply, cloud.token, dashboard)
     if problem:
         return False, ("applied, but %s; dashboard %s, stack %s; backup %s"
                        % (problem, dashboard, plan.stack_id, backup))
@@ -623,7 +676,7 @@ def _replace(cloud, org_id, template, plan, backup):
                    "kept dashboard %s" % old if kept else
                    "the old dashboard %s may be gone" % old, backup))
 
-    problem = apply_problem(reply)
+    problem = apply_problem(reply, cloud.token)
     if problem:
         return False, "applied, but %s; %s" % (problem, where())
     try:

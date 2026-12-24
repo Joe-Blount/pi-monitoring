@@ -801,16 +801,23 @@ directory, and the line for each dashboard names its file.
 To restore a dashboard, import its backup file in the web interface:
 Dashboards, Create Dashboard, Import Dashboard. The file holds that one
 dashboard, with the labels on it. The import makes a separate dashboard.
-Then delete the dashboard that the backup replaces. A dashboard restored
-through the web import can carry the metadata name of the export. The
-deploy can then skip it with "2 dashboards named". If it does, delete one
-copy by hand, then run the deploy again.
+Then delete the dashboard that the backup replaces.
+
+A dashboard restored through the web import can carry the metadata name of
+the export, not the metadata name of the built file. The next deploy can
+then skip it with one of two lines:
+
+- "skipped: Cloud has 2 dashboards named ...". Two dashboards have the same
+  name. Delete one copy by hand, then run the deploy again.
+- "skipped: stack ... knows dashboard ... as ..., the file as ...". The
+  dashboard is in a stack under the metadata name of the export. Delete that
+  dashboard by hand. Then import the built file by hand, as for the first
+  deploy, and run the deploy again.
 
 **The two files.** To make the write token, open Load Data, API Tokens in
-InfluxDB Cloud, and make a custom API token. The token that works was made
-with read and write on the dashboards, stacks and templates resources, and
-with read on the raw bucket and on organizations, as the Cloud token dialog
-names them. The command gets the organization's id from the raw bucket.
+InfluxDB Cloud, and make a custom API token. The token needs read and write
+on the dashboards, stacks and templates resources, and read on the raw
+bucket and on organizations, as the Cloud token dialog names them. The command gets the organization's id from the raw bucket.
 Without the read on organizations, Cloud refuses a change with "read:orgs
 ... unauthorized".
 

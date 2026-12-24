@@ -385,6 +385,53 @@ def test_a_dashboard_whose_labels_the_export_leaves_out_is_backed_up(
     assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health") == 0
 
 
+def _labelled(name, associations, labels):
+    dashboard = fx.dashboard_object("x", name, 1)
+    dashboard["spec"]["associations"] = associations
+    return labels + [dashboard]
+
+
+def _label_named(value):
+    label = fx.label_object("solar")
+    label["metadata"]["name"] = value
+    return label
+
+
+@pytest.mark.parametrize("associations, labels, reason", [
+    ([{"kind": "Label", "name": {"x": 1}}], [],
+     "the dashboard names a label by {'x': 1}, not by a name"),
+    ([{"kind": "Label", "name": ["solar"]}], [_label_named("solar")],
+     "the dashboard names a label by ['solar'], not by a name"),
+    ([{"kind": "Label"}], [_label_named(None)],
+     "the dashboard names a label by None, not by a name"),
+    ([{"kind": "Label", "name": ""}], [_label_named("")],
+     "the dashboard names a label by '', not by a name"),
+    ([{"kind": "Label", "name": "solar"}], [_label_named({"x": 1})],
+     "the export holds a label with {'x': 1} for a name"),
+    ([{"kind": "Label", "name": "solar"}], [_label_named(None)],
+     "the export holds a label with None for a name"),
+    ([{"kind": "Label", "name": "solar"}], [fx.label_object("solar"),
+                                            {"kind": "Label"}],
+     "the export holds a label with None for a name"),
+])
+def test_a_label_named_by_anything_but_a_string_fails_that_dashboard_alone(
+        fake, tmp_path, capsys, associations, labels, reason):
+    _in_stack(fake)
+    _in_stack(fake, stem="garage-sok", dashboard_id="d2", stack="s2")
+    bad = _labelled(_name("pi-health"), associations, labels)
+    fake.exporter = lambda d: bad if d["id"] == "d1" else fx.export_reply(
+        _meta("garage-sok"), d["name"], len(d["cells"]))
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"),
+                "pi-health", "garage-sok") == 1
+
+    out = _out(capsys)
+    assert ("pi-health: failed to back up dashboard d1, so changed nothing: "
+            + reason) in out
+    assert "garage-sok: updated dashboard d2 in place" in out
+    assert [b["stackID"] for b in fake.applies(dry_run=False)] == ["s2"]
+
+
 def test_a_live_dashboard_read_without_its_cells_changes_nothing(
         fake, tmp_path, capsys):
     _in_stack(fake)
@@ -850,6 +897,12 @@ def test_a_dry_run_changes_nothing(fake, tmp_path, capsys):
      "the token sees 2 organizations with a bucket named raw, not one"),
     ("/api/v2/buckets", '{"buckets": []}',
      "the token sees 0 organizations with a bucket named raw, not one"),
+    ("/api/v2/buckets", '{"buckets": [{"name": "raw", "orgID": {"id": 1}}]}',
+     "GET /api/v2/buckets: a bucket named raw has no organization id"),
+    ("/api/v2/dashboards", '{"dashboards": [{"id": ["d1"], "name": "x"}]}',
+     "GET /api/v2/dashboards: the list holds a dashboard with no id"),
+    ("/api/v2/dashboards", '{"dashboards": [{"name": "x"}]}',
+     "GET /api/v2/dashboards: the list holds a dashboard with no id"),
     ("/api/v2/dashboards", '{"links": {}}',
      "GET /api/v2/dashboards: the reply holds no dashboards list"),
     ("/api/v2/stacks", '{"stacks": null}',
@@ -1007,15 +1060,113 @@ def _names_the_token_in_the_reply_errors(fake):
     fake.edit_reply = lambda reply: dict(reply, errors=["token " + TOKEN])
 
 
-def _token_pieces(size=6):
-    return {TOKEN[i:i + size] for i in range(len(TOKEN) - size + 1)}
+def _token_pieces(size=6, token=TOKEN):
+    return {token[i:i + size] for i in range(len(token) - size + 1)}
+
+
+#: A token Cloud could issue that JSON spells with escapes: it holds a quote
+#: and a backslash, both printable.
+QUOTED_TOKEN = 'tQ7z"K2mP9x\\L4vB8nR3wY6cH1jF5dG0sA'
+
+
+def _shows_no_part_of(token, out):
+    escaped = json.dumps(token)[1:-1]
+    pieces = _token_pieces(token=token) | _token_pieces(token=escaped)
+    return [piece for piece in pieces if piece in out] == []
+
+
+def _escaped(token):
+    return "".join("\\u%04x" % ord(c) for c in token)
 
 
 def test_an_error_text_masks_a_token_spelled_in_json_escapes():
-    escaped = "".join("\\u%04x" % ord(c) for c in TOKEN)
-    raw = ('{"message": "token %s is unauthorized"}' % escaped).encode()
+    raw = ('{"message": "token %s is unauthorized"}' % _escaped(TOKEN)).encode()
 
     assert deploy._error_text(raw, TOKEN) == "token <token> is unauthorized"
+
+
+def test_an_error_reply_with_no_message_is_shown_whole_and_masked():
+    raw = ('{"code": "invalid", "détail": "token %s"}'
+           % _escaped(TOKEN)).encode()
+
+    assert deploy._error_text(raw, TOKEN) == (
+        '{"code": "invalid", "détail": "token <token>"}')
+
+
+@pytest.mark.parametrize("reply", [
+    {"errors": ["token " + QUOTED_TOKEN]},
+    {"errors": [{"reason": "token " + QUOTED_TOKEN}]},
+    {"errors": [{"token " + QUOTED_TOKEN: "as a key"}]},
+])
+def test_a_token_with_a_quote_or_a_backslash_is_masked_in_the_reply_errors(
+        reply):
+    problem = deploy.apply_problem(reply, QUOTED_TOKEN)
+
+    assert problem.startswith("the reply holds errors: ")
+    assert "<token>" in problem
+    assert _shows_no_part_of(QUOTED_TOKEN, problem)
+
+
+def test_a_token_with_a_quote_or_a_backslash_is_masked_in_an_error_reply():
+    raw = json.dumps({"code": "invalid",
+                      "detail": "token " + QUOTED_TOKEN}).encode()
+
+    text = deploy._error_text(raw, QUOTED_TOKEN)
+
+    assert text == '{"code": "invalid", "detail": "token <token>"}'
+
+
+def _in_place(fake):
+    _in_stack(fake)
+    return "pi-health"
+
+
+def _in_no_stack(fake):
+    fake.add("d1", _name("garage-sok"))
+    return "garage-sok"
+
+
+@pytest.mark.parametrize("setup", [_in_place, _in_no_stack])
+def test_a_token_across_the_cut_of_the_reply_errors_never_shows(
+        fake, tmp_path, capsys, setup):
+    stem = setup(fake)
+    fake.edit_reply = lambda reply: dict(
+        reply, errors=["x" * (deploy.ERROR_TEXT - 10) + TOKEN])
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), stem) == 1
+
+    out = _out(capsys)
+    assert "%s: applied, but the reply holds errors: " % stem in out
+    assert _shows_no_part_of(TOKEN, out)
+
+
+@pytest.mark.parametrize("setup", [_in_place, _in_no_stack])
+def test_a_token_with_a_quote_or_a_backslash_never_shows_through_a_run(
+        fake, tmp_path, capsys, setup):
+    stem = setup(fake)
+    fake.edit_reply = lambda reply: dict(
+        reply, errors=[{"detail": "token " + QUOTED_TOKEN}])
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), stem,
+                environ=dict(ENV, INFLUX_WRITE_TOKEN=QUOTED_TOKEN)) == 1
+
+    out = _out(capsys)
+    assert "<token>" in out
+    assert _shows_no_part_of(QUOTED_TOKEN, out)
+
+
+def test_a_token_with_a_quote_or_a_backslash_never_shows_in_an_error_with_no_message(
+        fake, tmp_path, capsys):
+    _in_stack(fake)
+    fake.fail[("POST", "/api/v2/templates/apply")] = (
+        400, json.dumps({"code": "invalid", "detail": "token " + QUOTED_TOKEN}))
+
+    assert _run(fake, "--backup-dir", str(tmp_path / "b"), "pi-health",
+                environ=dict(ENV, INFLUX_WRITE_TOKEN=QUOTED_TOKEN)) == 1
+
+    out = _out(capsys)
+    assert '"detail": "token <token>"' in out
+    assert _shows_no_part_of(QUOTED_TOKEN, out)
 
 
 @pytest.mark.parametrize("setup", [
