@@ -158,6 +158,7 @@ class Loop:
                 self._guard.assume_recent_brief()
         self._guard_fields = {}
         self._guard_failing = False
+        self._charge_known = True
         self.started = self._monotonic()
         self.passes = 0
         #: The level this process has driven on each pin. Not the stored
@@ -236,7 +237,8 @@ class Loop:
             longest=None if self._guard is None
             else self._guard.spec["max_duration"],
             longest_shed=None if self._guard is None
-            else self._guard.spec["max_shed_duration"])
+            else self._guard.spec["max_shed_duration"],
+            charge_known=self._charge_known)
         if self._guard is not None:
             self.state["_guard"] = self._guard.snapshot()
         if persist:
@@ -317,6 +319,8 @@ class Loop:
         """Whether the charge forbids an override that adds load on this
         pass. A failure blocks them, since a guard that cannot tell must not
         let one through, and is reported once; controlling goes on."""
+        # A guard that fails counts as one that read the charge low.
+        self._charge_known = True
         if self._guard is None:
             return False
         try:
@@ -324,8 +328,10 @@ class Loop:
             self._guard.observe(mono_now, readings, asked)
             self._guard_fields = self._guard.fields(mono_now)
             self._guard_failing = False
+            self._charge_known = self._guard.known
             return self._guard.blocked(mono_now)
         except Exception as exc:
+            self._charge_known = True
             self._guard_fields = {}
             if not self._guard_failing:
                 sys.stderr.write("low-battery guard: %s\n" % exc)

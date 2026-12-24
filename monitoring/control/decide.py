@@ -1108,6 +1108,10 @@ _DROPPED = ("; an override that adds load was not applied while the "
             "battery is low or its charge is unknown")
 
 
+_HELD = ("; an override that adds load holds the load as it was, since no "
+         "charge reading is fresh")
+
+
 #: What a dropped shedding switch is called among dropped overrides. A load
 #: name cannot start with an underscore, so it never names a load.
 SHEDDING_SWITCH = "_shedding"
@@ -1296,7 +1300,7 @@ SEQUENCED_TYPES = ("sequenced_ac",)
 
 def decide(local_now, mono_now, clock_trusted, readings, switches,
            specs, state, suns, blocked=False, longest=None,
-           longest_shed=None):
+           longest_shed=None, charge_known=True):
     """Decide every load on a node. Returns (decisions, new state).
 
     Pure, and takes two clocks because they answer different questions.
@@ -1317,6 +1321,12 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
     is dropped, and the load's state names each one dropped, so the loop can
     take it out of the switches file and it does not return when the battery
     does.
+
+    `charge_known` false says the guard blocks because no charge reading is
+    fresh, not because the charge is low. A gap in the readings is not a low
+    battery, so a load that is running keeps an override that adds load as it
+    was, and the gap alone does not cycle it. A load that is off stays where
+    the rest of the decision puts it.
 
     `longest` is the longest an override that can add load may last, in
     seconds, and `longest_shed` the longest one that only reduces load may.
@@ -1339,12 +1349,17 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
         operator = urgent = False
         switches, dropped = all_switches, []
         was_running = prior.get("commanded") is True
+        # An irrigation run stops on its own when its shunt reading is not
+        # fresh, so it is not held through a gap.
+        holds = (blocked and not charge_known and was_running
+                 and spec["type"] not in SEQUENCED_TYPES)
         if blocked:
             names = [name]
             if spec["type"] in SEQUENCED_TYPES:
                 from monitoring.control import irrigation
                 names.append(irrigation.inverter_name(name))
-            switches, dropped = _strip_expanding(all_switches, names, None)
+            if not holds:
+                switches, dropped = _strip_expanding(all_switches, names, None)
             if shedding_blocked and spec["type"] in LADDER_TYPES:
                 dropped = dropped + [SHEDDING_SWITCH]
         if spec["type"] in SEQUENCED_TYPES:
@@ -1367,7 +1382,7 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
             decision, load_state = ladder_decision(
                 name, spec, readings, local_now, mono_now, suns,
                 clock_trusted, prior)
-            if blocked:
+            if blocked and not holds:
                 switches, more = _strip_expanding(switches, [name],
                                                   decision.tier)
                 dropped = dropped + more
@@ -1440,6 +1455,8 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
 
         load_state = dict(load_state)
         load_state.pop("override_ignored", None)
+        if holds and _strip_expanding(switches, [name], decision.tier)[1]:
+            decision = decision._replace(reason=decision.reason + _HELD)
         if dropped:
             decision = decision._replace(reason=decision.reason + _DROPPED)
             load_state["override_ignored"] = list(dropped)

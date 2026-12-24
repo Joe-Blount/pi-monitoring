@@ -96,12 +96,14 @@ def reading(soc=None, cell=None, age=0.0, device="bms"):
 
 
 def run(soc=None, cell=3.30, now=None, state=None, switches=None,
-        clock_trusted=True, mono=0.0, spec=None, blocked=False):
+        clock_trusted=True, mono=0.0, spec=None, blocked=False,
+        charge_known=True):
     """One pass of the whole decision for a single camera load."""
     decisions, new_state = decide.decide(
         now or at(12), mono, clock_trusted,
         reading(soc, cell), switches or {"shedding_enabled": True, "loads": {}},
-        {"cameras": spec or SPEC}, state or {}, SUNS, blocked=blocked)
+        {"cameras": spec or SPEC}, state or {}, SUNS, blocked=blocked,
+        charge_known=charge_known)
     return decisions["cameras"], new_state
 
 
@@ -3199,6 +3201,52 @@ def test_a_dropped_override_does_not_release_a_load_the_floor_shed():
     decision, _ = run(80.0, cell=3.30, now=at(23), spec=TIMED, state=state,
                       mono=1020.0)
     assert decision.reason_code == decide.HELD_BY_TIMER
+
+
+def forced_on_at_night():
+    """A camera load forced on at night, on a battery whose tier would shed
+    it, and running."""
+    forced = {"shedding_enabled": True,
+              "loads": {"cameras": {"force": "on", "expires_epoch": LATER}}}
+    decision, state = settle(20.0, spec=TIMED, now=at(23), switches=forced)
+    assert decision.connected and decision.reason_code == decide.OVERRIDE
+    return forced, state
+
+
+def test_a_gap_in_the_charge_readings_keeps_a_forced_on_load_running():
+    forced, state = forced_on_at_night()
+    for step in range(1, 30):
+        decision, state = run(None, cell=None, now=at(23), state=state,
+                              spec=TIMED, switches=forced, mono=step * 60.0,
+                              blocked=True, charge_known=False)
+        assert decision.connected, decision.reason
+        assert "override_ignored" not in state["cameras"]
+    assert "no charge reading is fresh" in decision.reason
+    decision, _ = run(40.0, now=at(23), state=state, spec=TIMED,
+                      switches=forced, mono=1900.0)
+    assert decision.connected
+    assert state["cameras"]["since"] < 60.0, "the load cycled"
+
+
+def test_a_gap_in_the_charge_readings_does_not_start_a_forced_load_that_is_off():
+    forced = {"shedding_enabled": True,
+              "loads": {"cameras": {"force": "on", "expires_epoch": LATER}}}
+    _, state = settle(20.0, spec=TIMED, now=at(23))
+    off, state = run(20.0, now=at(23), state=state, spec=TIMED, mono=1000.0)
+    assert not off.connected
+    decision, _ = run(None, cell=None, now=at(23), state=state, spec=TIMED,
+                      switches=forced, mono=1010.0, blocked=True,
+                      charge_known=False)
+    assert not decision.connected
+
+
+def test_a_fresh_low_charge_still_drops_a_force_on_past_the_minimum_run():
+    forced, state = forced_on_at_night()
+    decision, state = run(12.0, now=at(23), state=state, spec=TIMED,
+                          switches=forced, mono=60.0, blocked=True)
+    assert not decision.connected
+    assert decision.reason_code != decide.HELD_BY_TIMER
+    assert state["cameras"]["override_ignored"] == ["cameras"]
 
 
 # -- the guard on other loads, and the longest override ----------------------

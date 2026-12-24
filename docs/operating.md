@@ -264,7 +264,7 @@ known drift is not trusted over a good reading.
 | Above 15 percent | Every override, once the limit is not being held (see below). |
 | 10 to 15 percent, 15 included | Overrides that shed. One brief override that adds load, of 5 minutes, once an hour. The 5 minutes is one window for the node, not one per load. Ask for it on the page: the command line cannot. After a reboot it waits an hour. |
 | Under 10 percent | Overrides that shed only. |
-| No fresh reading, or a figure outside 0 to 100 | The same as under 10 percent. An override is then ignored, and left in the file, because a gap in the readings is not a low battery. |
+| No fresh reading, or a figure outside 0 to 100 | The same as under 10 percent for the page. The controller leaves every override in the file, because a gap in the readings is not a low battery. A load that is running keeps an override that adds load as it was, so a gap alone does not cycle it. A load that is off is not started by one. |
 
 An override that adds load, set before the charge fell, is dropped and removed
 from the switches file when a fresh reading is at or under 15 percent. It does

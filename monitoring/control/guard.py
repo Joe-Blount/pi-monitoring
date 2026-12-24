@@ -19,7 +19,8 @@ back on once a fresh reading is at or under the limit.
 An override is removed from the switches file only on a fresh reading at or
 under the limit. While the charge is unknown, or the limit is held between
 the limit and the re-arm level, it is ignored and left, so a gap in the
-readings deletes nothing.
+readings deletes nothing. While the charge is unknown, a load already running
+keeps it as it was, so a gap alone does not cycle the load.
 
 An override that sheds load is allowed in every zone. The floor on a cell's
 voltage is decided before any override and is never touched here.

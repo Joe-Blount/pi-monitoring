@@ -1599,6 +1599,24 @@ def test_a_gap_in_the_charge_readings_ignores_an_override_and_keeps_it(
     assert published["fields"]["guard_zone"] == 2.0
 
 
+def test_a_gap_in_the_charge_readings_keeps_a_running_force_on_as_it_was(
+        tmp_path):
+    dropped = []
+    machine, pin, published, state = build(
+        tmp_path, readings=reading(soc=80.0), guard=GUARD,
+        switches=forced_on(), drop=dropped.extend)
+    machine.once()
+    assert published["loads"]["cameras"]["powered"] == 1.0
+    state["readings"] = {}
+    state["mono"] = 300.0
+    machine.once()
+    assert dropped == []
+    assert published["fields"]["guard_zone"] == 2.0
+    assert published["loads"]["cameras"]["reason_code"] == decide.OVERRIDE
+    assert published["loads"]["cameras"]["powered"] == 1.0
+    assert pin.levels == [False, False]
+
+
 def test_switching_shedding_off_does_not_pass_the_guard(tmp_path):
     restored = []
     off = {"shedding_enabled": False, "loads": {}}
