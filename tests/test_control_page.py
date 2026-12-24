@@ -382,7 +382,8 @@ def test_a_level_until_a_local_time_is_written(served):
     status, _ = request(server, "POST", "/hold",
                         {"load": "cameras", "level": "1", "for": "until",
                          "until": "2099-01-01T12:00"})
-    assert status == 303
+    # Saved, and cut to the longest a level held exactly may last.
+    assert status == 200
     assert switches(paths)["loads"]["cameras"]["level"] == 1
 
 
@@ -688,6 +689,32 @@ def test_a_limit_until_the_bank_reads_full_lasts_a_week_with_no_guard(
     entry = switches(paths)["loads"]["cameras"]
     assert (before + 7 * 86400 - 10 < entry["expires_epoch"]
             < time.time() + 7 * 86400 + 10)
+
+
+def test_a_force_on_lasts_at_most_twelve_hours_on_a_node_with_no_guard(
+        served):
+    server, paths = served
+    before = time.time()
+    status, text = request(server, "POST", "/force",
+                           {"load": "cameras", "state": "on", "for": "7d"})
+    assert status == 200
+    assert "shortened to 12 hours" in text
+    expires = switches(paths)["loads"]["cameras"]["expires_epoch"]
+    assert before + 12 * 3600 - 10 < expires < time.time() + 12 * 3600 + 10
+
+
+def test_a_level_held_exactly_lasts_no_longer_than_an_override_that_adds_load(
+        guarded):
+    """It adds no load at the level the battery gives now, and adds load once
+    the battery sheds deeper."""
+    server, paths = guarded
+    publish_guard(paths, 0)
+    before = time.time()
+    status, text = band(server, mode="exactly", level="2", **{"for": "7d"})
+    assert status == 200
+    assert "shortened to 2 hours" in text
+    expires = switches(paths)["loads"]["cameras"]["expires_epoch"]
+    assert before + 7190 < expires < time.time() + 7210
 
 
 def test_the_page_tells_what_the_guard_allows(guarded):

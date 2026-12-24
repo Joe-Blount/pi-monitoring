@@ -1135,3 +1135,26 @@ def test_override_that_only_reduces_load_may_pass_the_adds_load_maximum(
                           "--for", "3h")
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
+
+
+def test_a_force_on_lasts_at_most_twelve_hours_on_a_node_with_no_guard(
+        tmp_path):
+    before = time.time()
+    result = run_switches(tmp_path, "override", "cameras", "on",
+                          "--for", "2d")
+    assert result.returncode == 0, result.stderr
+    assert "shortened to 12 hours" in result.stderr
+    expires = json.loads(switches_path(tmp_path).read_text())[
+        "loads"]["cameras"]["expires_epoch"]
+    assert before + 12 * 3600 - 30 < expires < time.time() + 12 * 3600 + 30
+
+
+def test_a_force_off_has_no_limit_on_a_node_with_no_guard(tmp_path):
+    before = time.time()
+    result = run_switches(tmp_path, "override", "cameras", "off",
+                          "--for", "30d")
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    expires = json.loads(switches_path(tmp_path).read_text())[
+        "loads"]["cameras"]["expires_epoch"]
+    assert expires > before + 29 * 86400

@@ -588,12 +588,13 @@ _BOUND_WORDS = {"exactly": "held at", "at_least": "kept at least at",
 
 def _longest_override(path):
     """The longest an override that can add load, and the longest one that
-    only reduces load, may last on this node, in seconds. Both are None when
-    the node file sets no guard."""
+    only reduces load, may last on this node, in seconds. With no guard in
+    the node file, one that can add load still lasts at most 12 hours, and
+    one that only reduces load has no limit."""
     node = config.load(path, known_drivers=driver_registry.names())
     guarding = spec.load_guard(node)
     if guarding is None:
-        return None, None
+        return override.LONGEST_ADDING, None
     return guarding["max_duration"], guarding["max_shed_duration"]
 
 

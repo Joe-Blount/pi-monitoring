@@ -307,14 +307,14 @@ FULL = "full"
 
 def _longest(view, adds, until_full=False):
     """The most an override may last, in seconds: one that can add load, or
-    one that only reduces load. None for no limit, which only a node with no
-    guard has, and then not for an override held until the bank reads full,
-    which needs an end of its own."""
+    one that only reduces load. None for no limit, which only an override
+    that reduces load on a node with no guard has, and then not one held
+    until the bank reads full, which needs an end of its own."""
     if view.guard:
         return view.guard["max_duration" if adds else "max_shed_duration"]
-    if until_full:
-        return override.LONGEST_ADDING if adds else override.LONGEST_SHED
-    return None
+    if adds:
+        return override.LONGEST_ADDING
+    return override.LONGEST_SHED if until_full else None
 
 
 def _minutes(seconds):
@@ -711,10 +711,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 and "resync" in view.node.control)
         choice = field("for")
         adds = self._adds_load(view, name, state, level, bound)
+        # A level held exactly that adds no load now adds load once the
+        # battery sheds deeper, so it lasts no longer than one that adds load.
+        lasting = adds or (state == "level" and bound == "exactly")
         if full:
             # As long as any override of its kind may last, and the bank
             # reading full ends it sooner.
-            expires = now + _longest(view, adds, until_full=True)
+            expires = now + _longest(view, lasting, until_full=True)
         elif choice == "until":
             if view.zone is None:
                 raise override.OverrideError(
@@ -750,8 +753,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "The battery is low, so an override that adds load "
                     "lasts at most %s")[1]
                 expires = min(expires, now + view.guard["brief"])
-        expires, longer = override.shorten(expires, now, _longest(view, adds),
-                                           adds)
+        expires, longer = override.shorten(
+            expires, now, _longest(view, lasting), lasting)
         note = note or longer
 
         if state in override.STATES:
