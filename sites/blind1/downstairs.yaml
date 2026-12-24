@@ -83,6 +83,18 @@ devices:
       # Connects directly on this node. The upstairs Pi needed a USB
       # extension to span 8 to 9 feet, which is a known source of
       # intermittent enumeration failures.
+      #
+      # The one write this driver can make: the charger's absorption time
+      # limit, from 1 to 10 hours, when the load controller leaves a request
+      # here. Before a Set the driver reads the battery type and the
+      # absorption time afresh, and sends it only for user defined (battery
+      # type 255). It sends at most one Set in ten minutes, none in the
+      # first ten minutes of the stream, and none for a request file more
+      # than an hour old. The driver keeps the id it last handled in the
+      # record file, so no id is handled twice. Both files are on the card,
+      # which the collector and the controller can both write as telegraf.
+      request_file: /var/lib/monitoring/absorption-request.json
+      record_file: /var/lib/monitoring/absorption-write.json
 
   # Polled from this node only. These allow one connection at a time, so a
   # second reader on another node would make both take turns failing.

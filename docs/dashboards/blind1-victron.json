@@ -280,6 +280,16 @@
               "fieldName": "cfg_temp_compensation_mv_k",
               "displayName": "temp comp mV/K",
               "visible": true
+            },
+            {
+              "fieldName": "cfg_write_id",
+              "displayName": "write id",
+              "visible": true
+            },
+            {
+              "fieldName": "cfg_write_result",
+              "displayName": "write result",
+              "visible": true
             }
           ]
         },
