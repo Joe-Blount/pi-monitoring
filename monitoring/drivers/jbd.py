@@ -453,6 +453,8 @@ class _BleakTransport:
         messages = {}
         buffer = bytearray()
         arrived = asyncio.Event()
+        #: The register each valid reply carried, in the order they came.
+        replies = []
 
         def on_notify(_sender, data):
             # Appended rather than parsed, because one reply spans several
@@ -463,26 +465,33 @@ class _BleakTransport:
             for frame in complete:
                 if frame_is_valid(frame) is None:
                     messages[frame[1]] = payload(frame)
+                    replies.append(frame[1])
                     arrived.set()
 
-        unanswered = []
+        def silent(asked):
+            """The registers no reply of their own answered since they were
+            asked. A reply carries its register, so one that arrives after
+            the settle gap is credited to the request it answers and never
+            to the request that happened to be waiting."""
+            return [register for register, start in asked
+                    if register not in replies[start:]]
+
         try:
             async with connected(self._client()) as client:
                 await client.start_notify(NOTIFY_UUID, on_notify)
                 async def ask(register):
-                    before = set(messages)
+                    start = len(replies)
                     await client.write_gatt_char(
                         WRITE_UUID, command(register), response=False)
                     await self._wait_for_quiet(arrived)
-                    return bool(set(messages) - before)
+                    return register, start
 
-                for register in registers:
-                    if not await ask(register):
-                        unanswered.append(register)
+                unanswered = silent([await ask(register)
+                                     for register in registers])
                 # The first request after connecting is the one a pack most
                 # often lets go by, so an unanswered register is asked again.
-                unanswered = [register for register in unanswered
-                              if not await ask(register)]
+                unanswered = silent([await ask(register)
+                                     for register in unanswered])
                 await client.stop_notify(NOTIFY_UUID)
         except DriverError:
             raise
