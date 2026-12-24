@@ -59,6 +59,8 @@ battery:
 #                     ONE process per interval. Stateless reads only.
 #   mode: resident    telegraf inputs.execd holds it open. For things that
 #                     stream or count: a rain gauge, unprompted serial frames.
+#                     Only a driver that streams can be resident; the loader
+#                     refuses any other in this mode.
 #
 # A device that admits a single reader, such as a serial port or a Bluetooth
 # connection, is still collected by telegraf under one of those two modes. Load

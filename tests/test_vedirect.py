@@ -274,7 +274,7 @@ def streaming_driver(frames_of_data, emit_every="30s"):
 def test_streaming_publishes_at_the_asked_rate_not_once_per_frame(monkeypatch):
     """Frames arrive about once a second. Publishing all of them would store
     thirty times the data for no extra information."""
-    monkeypatch.setattr(vedirect.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(vedirect.time, "monotonic", lambda: 1000.0)
     emitted = drain(streaming_driver(fx.frame(fx.SUNNY) * 10))
     assert len(emitted) == 1, "ten frames in one window must publish once"
 
@@ -286,10 +286,30 @@ def test_streaming_emits_again_once_the_window_has_passed(monkeypatch):
         clock[0] += 20.0
         return clock[0]
 
-    monkeypatch.setattr(vedirect.time, "time", advancing)
+    monkeypatch.setattr(vedirect.time, "monotonic", advancing)
     emitted = drain(streaming_driver(fx.frame(fx.SUNNY) * 10))
     # Exactly: the clock advances 20s per call against a 30s window, so every
     # other frame publishes. "more than one" would hide an off-by-one.
+    assert len(emitted) == 5
+
+
+def test_a_wall_clock_set_backward_does_not_silence_the_stream(monkeypatch):
+    """The window is measured on the monotonic clock, so a wall clock that
+    steps back an hour mid stream changes nothing."""
+    wall = [5000.0]
+    steady = [1000.0]
+
+    def stepping_back():
+        wall[0] -= 3600.0
+        return wall[0]
+
+    def advancing():
+        steady[0] += 20.0
+        return steady[0]
+
+    monkeypatch.setattr(vedirect.time, "time", stepping_back)
+    monkeypatch.setattr(vedirect.time, "monotonic", advancing)
+    emitted = drain(streaming_driver(fx.frame(fx.SUNNY) * 10))
     assert len(emitted) == 5
 
 

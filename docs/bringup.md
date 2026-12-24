@@ -427,6 +427,11 @@ serial number, not the device's. A replacement cable changes the path.
 **A sensor reads 85 C exactly.** That is a DS18B20's power-on reset value, not
 a temperature. It usually means a missing or wrong pull-up resistor.
 
+**A DS18B20 fails with "all zero bytes".** Nine zero bytes pass the sensor's
+checksum and would read as 32 F, so the driver refuses them. The data line is
+held low: look for a short, a sensor wired backwards, or a dead sensor on the
+same bus.
+
 **A reading is occasionally missing.** Normal for DHT sensors, whose protocol
 has no error correction beyond a checksum. The driver retries, spaced by the
 sensor's own minimum sampling interval.

@@ -1,3 +1,5 @@
+import struct
+
 import pytest
 
 from monitoring import drivers, lineproto
@@ -487,6 +489,19 @@ def test_the_captured_temperatures_match_what_the_application_showed():
     out = abc_bms.parse(fx.real_messages())
     assert out["temp_1"] == 77.0
     assert out["temp_2"] == 75.2
+
+
+def test_a_refused_temperature_leaves_the_others_on_their_own_sensors():
+    """Three sensors, the first out of range. The second and third keep
+    their numbers, so a series always follows one physical sensor."""
+    payload = bytes([0x01, 0x01, 0x03]) + struct.pack(
+        "<hhh", 120, 20, 30)
+    frame = fx.frame(0xF2, payload)
+    assert frame[4] == 3
+    out = abc_bms.parse({0xF0: fx.status_frame(), 0xF2: frame})
+    assert "temp_1" not in out
+    assert out["temp_2"] == 68.0
+    assert out["temp_3"] == 86.0
 
 
 def test_every_captured_cell_is_read_at_its_real_voltage():

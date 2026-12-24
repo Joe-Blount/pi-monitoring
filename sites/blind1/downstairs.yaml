@@ -45,6 +45,25 @@ battery:
                                       # state of charge and charge rate track
                                       # proportionally
 
+  # Which capacity each figure means. The packs' capacity_ah here is each
+  # pack's rating. The bms device's capacity_ah below is what the Chins
+  # cells really hold, about 240, and the percent that device publishes is a
+  # fraction of that 240.
+  #
+  # The resync ceiling multiplies that percent by the monitored pack's
+  # capacity_ah here, so the pack's amp-hours come out right only if this
+  # entry is 240. The ceiling also takes the sum of these capacities as the
+  # shunt's total, and the shunt's percent is of its own configured
+  # capacity, which this file does not record. With 240 here the sum is
+  # 440; with 320 it is 520. Which of the two matches the shunt's
+  # configured_capacity_ah is an open question, and so is whether the Weize
+  # packs hold their rated 100. Until both are settled this entry stays at
+  # the rating, and the ceiling is only published, since no clamp acts on
+  # it.
+  #
+  # The runway applies the pack's percent to bank_capacity_ah, 520, which
+  # also counts the Chins pack at its rating. With the pack's percent a
+  # fraction of 240, the runway overstates the amp-hours in the bank.
   packs:
     - {name: chins320, capacity_ah: 320, bms_amps: 200, monitored: true}
     - {name: weize_a,  capacity_ah: 100, bms_amps: 100, monitored: false}
@@ -91,10 +110,12 @@ devices:
       rated_ah: 320
       # A total budget for the whole exchange: scanning, connecting,
       # every command and the disconnect, not only the connect step. A
-      # real read of this device takes about nine seconds, and the
-      # node's slow devices together must fit the collector's 120
-      # second timeout, counting five seconds of grace each.
-      timeout: 40s
+      # real read of this device takes about nine seconds. The node's
+      # slow devices together must fit the collector's 120 second
+      # timeout, counting five seconds of grace for each connection and
+      # five for start-up: this 30, the shunt's 25 twice when it writes,
+      # and the forecast's 10 come to 115.
+      timeout: 30s
       settle: 2s                      # quiet gap that marks the end of a reply
 
   # Polled from this node only, for the same reason as the pack.

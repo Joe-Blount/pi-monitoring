@@ -201,19 +201,25 @@ class RainGaugeDriver(Driver):
 
         Without the regular publication the series would simply stop in dry
         weather, which is indistinguishable from the gauge having failed.
+
+        The heartbeat is measured on the monotonic clock. The wall clock can
+        step backward when it is set, and a heartbeat measured on it would
+        then fall silent until the clock caught up again.
         """
         self._open()
-        last = 0.0
+        last = None
         last_tips = -1
         while True:
-            now = time.time()
-            if self.counter.tips != last_tips or now - last >= self.heartbeat:
+            now = time.monotonic()
+            if (self.counter.tips != last_tips or last is None
+                    or now - last >= self.heartbeat):
                 last, last_tips = now, self.counter.tips
                 yield self.counter.fields()
             # Wait to be told, rather than waking several times a second
             # forever to ask. The callback sets the event on a tip; otherwise
             # this sleeps until the next heartbeat is due.
-            self._tipped.wait(timeout=max(0.1, self.heartbeat - (time.time() - last)))
+            self._tipped.wait(timeout=max(
+                0.1, self.heartbeat - (time.monotonic() - last)))
             self._tipped.clear()
 
     def read(self):

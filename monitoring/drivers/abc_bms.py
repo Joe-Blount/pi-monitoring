@@ -210,6 +210,27 @@ def frame_is_valid(frame):
     return None
 
 
+def unanswered_commands(wanted, sent, replies):
+    """The commands that no frame of their own answered.
+
+    `sent` holds, for each command in `wanted`, how many frames had arrived
+    when it was written, and `replies` the identifier of every frame in the
+    order it came. A frame is credited to the earliest command sent before it
+    that asks for its identifier and has not had one yet. So a reply that
+    comes after the settle gap goes to the command it answers, never to the
+    one that happened to be waiting, and a message two commands both return,
+    such as the status message, goes to each of them in turn.
+    """
+    got = [set() for _ in wanted]
+    for index, identifier in enumerate(replies):
+        for number, ((_, ids), start) in enumerate(zip(wanted, sent)):
+            if (start <= index and identifier in ids
+                    and identifier not in got[number]):
+                got[number].add(identifier)
+                break
+    return [code for (code, _), have in zip(wanted, got) if not have]
+
+
 def collect(messages, frame):
     """Add one validated frame to the messages gathered so far.
 
@@ -319,12 +340,13 @@ def protection(message):
 
 
 def temperatures(message):
-    """Celsius readings from the status message, as many as it declares.
+    """Celsius readings from the status message, by sensor number from 1.
 
     The count comes from the frame rather than from an assumption, so a pack
     with three sensors reports three. A reading outside a plausible range is
     dropped rather than published, on the same principle as everything else
-    here: a wrong number is worse than a missing one.
+    here: a wrong number is worse than a missing one. The others keep their
+    own numbers, so temp_2 is always the second sensor whichever one failed.
     """
     if not message or len(message) <= TEMP_OFFSET:
         return []
@@ -341,7 +363,7 @@ def temperatures(message):
             break
         celsius = int.from_bytes(raw, "little", signed=True)
         if TEMP_MIN_C <= celsius <= TEMP_MAX_C:
-            out.append(float(celsius))
+            out.append((index + 1, float(celsius)))
     return out
 
 
@@ -367,7 +389,7 @@ def parse(messages):
         elif value is not None:
             rejected.append("%s=%g" % (field.name, value))
 
-    for number, celsius in enumerate(temperatures(messages.get(0xF2)), start=1):
+    for number, celsius in temperatures(messages.get(0xF2)):
         out["temp_%d" % number] = round(celsius * 9.0 / 5.0 + 32.0, 1)
 
     # The pack's own protection states, as a number to alert on and a list
@@ -544,33 +566,28 @@ class _BleakTransport:
         import asyncio
 
         messages = {}
-        unanswered = []
         arrived = asyncio.Event()
+        #: The message identifier of each valid frame, in the order they came.
+        replies = []
 
         def on_notify(_sender, data):
             reason = frame_is_valid(data)
             if reason:
                 return          # a damaged frame is resent; a run of them times out
-            collect(messages, data)
+            replies.append(collect(messages, data))
             arrived.set()
 
+        asked = []
         try:
             async with connected(self._client()) as client:
                 await client.start_notify(NOTIFY_UUID, on_notify)
                 for code, _ in wanted:
-                    # What arrived before this command, so the reply to this
-                    # one can be told apart. Comparing against the whole set
-                    # instead meant that once any command had answered, a
-                    # later silent one could never be noticed, and the reading
-                    # looked complete with a third of the fields missing.
-                    before = set(messages)
+                    asked.append(len(replies))
                     await client.write_gatt_char(WRITE_UUID, command(code),
                                                  response=False)
                     # Cell voltages arrive as several frames, so waiting for
                     # the first reply is not enough. Wait for quiet instead.
                     await self._wait_for_quiet(arrived)
-                    if not set(messages) - before:
-                        unanswered.append(code)
                 await client.stop_notify(NOTIFY_UUID)
         except DriverError:
             raise
@@ -582,6 +599,8 @@ class _BleakTransport:
                 "%s connected but sent nothing. The pack may be asleep, or "
                 "another device may hold the one connection it allows"
                 % self.address)
+
+        unanswered = unanswered_commands(wanted, asked, replies)
 
         if unanswered:
             # Published as a field rather than only logged, so that a pack

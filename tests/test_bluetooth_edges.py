@@ -4,8 +4,9 @@ import asyncio
 
 import pytest
 
-from monitoring.drivers import jbd
+from monitoring.drivers import abc_bms, jbd
 from monitoring.drivers.base import connected
+from tests import abc_bms_fixtures as abc_fx
 from tests import jbd_fixtures as fx
 
 
@@ -73,3 +74,59 @@ def test_a_register_the_pack_lets_go_by_is_asked_again():
     messages = transport.exchange((jbd.BASIC, jbd.CELLS, jbd.HARDWARE))
     assert {jbd.BASIC, jbd.CELLS, jbd.HARDWARE} <= set(messages)
     assert client.writes == [jbd.BASIC, jbd.CELLS, jbd.HARDWARE, jbd.BASIC]
+
+
+class LateClient(AnsweringClient):
+    """Answers each request only when the next one is written, so every
+    reply lands after the settle gap of the request it answers."""
+
+    def __init__(self, address, timeout):
+        AnsweringClient.__init__(self, address, timeout)
+        self.pending = None
+
+    async def write_gatt_char(self, _uuid, data, response=False):
+        register = data[2]
+        self.writes.append(register)
+        if self.pending is not None:
+            self.notify(None, bytearray(self.FRAMES[self.pending]()))
+        self.pending = register
+
+
+def test_a_late_reply_is_credited_to_the_register_it_carries():
+    """The basic reply arrives while the cells request waits. It answers the
+    basic request, so the register asked again is the last one, whose reply
+    has not come, and never one that was answered."""
+    client = LateClient("AA:BB:CC:DD:EE:FF", 5.0)
+    transport = jbd._BleakTransport("AA:BB:CC:DD:EE:FF", 5.0, 0.05, client)
+    messages = transport.exchange((jbd.BASIC, jbd.CELLS, jbd.HARDWARE))
+    assert client.writes == [jbd.BASIC, jbd.CELLS, jbd.HARDWARE,
+                             jbd.HARDWARE]
+    assert {jbd.BASIC, jbd.CELLS, jbd.HARDWARE} <= set(messages)
+
+
+class LateAbcClient(AnsweringClient):
+    """An ABC-BMS pack whose temperature reply to the first command arrives
+    only when the second is written, and which never answers the second."""
+
+    def __init__(self):
+        AnsweringClient.__init__(self, "AA:BB:CC:DD:EE:03", 5.0)
+
+    async def write_gatt_char(self, _uuid, data, response=False):
+        code = data[1]
+        self.writes.append(code)
+        if code == 0xC1:
+            self.notify(None, bytearray(abc_fx.status_frame()))
+        elif code == 0xC2:
+            self.notify(None, bytearray(abc_fx.frame(0xF2, b"\x01\x01\x02"
+                                                     b"\x19\x00\x18\x00")))
+        elif code == 0xC4:
+            self.notify(None, bytearray(abc_fx.frame(0xF9, b"")))
+
+
+def test_a_late_abc_reply_does_not_answer_the_command_that_was_waiting():
+    client = LateAbcClient()
+    transport = abc_bms._BleakTransport("AA:BB:CC:DD:EE:03", 5.0, 0.05, client)
+    messages = transport.exchange(abc_bms.READ_COMMANDS)
+    assert client.writes == [0xC1, 0xC2, 0xC4]
+    assert 0xF2 in messages
+    assert messages[abc_bms.UNANSWERED] == [0xC2]

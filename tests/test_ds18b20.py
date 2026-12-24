@@ -104,3 +104,28 @@ def test_check_confirms_the_sensor_without_judging_the_value():
 def test_a_device_id_is_required():
     with pytest.raises(DriverError):
         Ds18b20Driver("t", {"bus_root": BUS}, {})
+
+
+def test_an_all_zero_scratchpad_is_an_error_not_freezing(tmp_path):
+    """Nine zero bytes carry a matching zero checksum and read as 0 C. A bus
+    held low gives exactly that, and 32 F is a plausible reading."""
+    sensor = tmp_path / "28-dddddddddddd"
+    sensor.mkdir()
+    (sensor / "w1_slave").write_text(
+        "00 00 00 00 00 00 00 00 00 : crc=00 YES\n"
+        "00 00 00 00 00 00 00 00 00 t=0\n")
+    with pytest.raises(DriverError) as exc:
+        Ds18b20Driver("t", {"bus_root": str(tmp_path),
+                            "device_id": "28-dddddddddddd"}, {}).read()
+    assert "zero" in str(exc.value)
+
+
+def test_a_real_zero_celsius_reading_is_kept(tmp_path):
+    sensor = tmp_path / "28-eeeeeeeeeeee"
+    sensor.mkdir()
+    (sensor / "w1_slave").write_text(
+        "00 00 4b 46 7f ff 00 10 9a : crc=9a YES\n"
+        "00 00 4b 46 7f ff 00 10 9a t=0\n")
+    values = Ds18b20Driver("t", {"bus_root": str(tmp_path),
+                                 "device_id": "28-eeeeeeeeeeee"}, {}).read()
+    assert values["temp"] == 32.0

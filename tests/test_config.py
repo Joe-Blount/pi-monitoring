@@ -311,6 +311,27 @@ devices:
     assert "resident" in str(exc.value)
 
 
+@pytest.mark.parametrize("driver, params", [
+    ("pi30", "{port: /dev/x}"),
+    ("ds18b20", "{device_id: 28-000000000000}"),
+    ("host", "{}"),
+])
+def test_a_driver_with_no_stream_is_refused_in_resident_mode(tmp_path, driver,
+                                                             params):
+    """Resident mode runs the driver's stream. One with none would load,
+    start, and exit on every restart."""
+    with pytest.raises(config.ConfigError) as exc:
+        config.load(write(tmp_path, """
+site: s
+node: n
+measurement: m
+devices:
+  - {name: x, driver: %s, mode: resident, params: %s}
+""" % (driver, params)), KNOWN)
+    assert "cannot work in" in str(exc.value)
+    assert "supports poll" in str(exc.value)
+
+
 def test_a_load_readback_pin_cannot_repeat_its_control_pin(tmp_path):
     """Two claims on one line, two levels down in the file, where the earlier
     duplicate of this check did not look."""

@@ -16,6 +16,7 @@ import time
 
 from . import calibration, lineproto
 from . import drivers as driver_registry
+from .control import clock as control_clock
 from .control import files as control_files
 from .control import location as control_location
 from .drivers.base import DriverError, Point, Unchanged
@@ -25,7 +26,7 @@ class Result:
     """What came of asking one device for a reading."""
 
     def __init__(self, device, lines=None, error=None, skipped=False,
-                 stamp=None):
+                 stamp=None, trusted=True):
         self.device = device
         self.lines = lines or []
         self.error = error
@@ -34,6 +35,8 @@ class Result:
         #: point can be stamped at the moment the failure was established
         #: rather than at the moment the collection began.
         self.stamp = stamp
+        #: Whether the wall clock was trusted when the stamp was taken.
+        self.trusted = trusted
 
     @property
     def ok(self):
@@ -42,6 +45,43 @@ class Result:
 
 def _now_ns():
     return int(time.time() * 1e9)
+
+
+#: Added, as 1.0, to every line written while the wall clock is not trusted.
+#:
+#: Every line carries the wall time it was taken at, and telegraf stamps a
+#: line that carries none with the same clock, so leaving the stamp off moves
+#: nothing. A machine that comes up with a restored or reset clock therefore
+#: writes its readings at a time that is wrong, often into a stretch that
+#: already holds real data or into the outage that preceded the boot. The
+#: readings still go out, because a site that stops reporting over its clock
+#: is worse off than one whose suspect points are marked, and the mark is
+#: what lets a query or a person leave them out. Absent means trusted.
+CLOCK_FLAG = "clock_untrusted"
+
+
+def clock_trusted():
+    """Whether the wall clock can be trusted to stamp a reading.
+
+    The controller's own test: the time synchronisation daemon says it has
+    synchronised, or the clock hardware reads no earlier than the latest
+    time the controller has trusted. A test that cannot be made counts as
+    untrusted, because the mark costs a point nothing.
+    """
+    try:
+        return bool(control_clock.assess(
+            high_water=control_files.read_high_water()))
+    except Exception:
+        return False
+
+
+def _marked(fields, trusted):
+    """The fields, with the clock mark added when the clock is not trusted."""
+    if trusted:
+        return fields
+    marked = dict(fields)
+    marked[CLOCK_FLAG] = 1.0
+    return marked
 
 
 def build_driver(device):
@@ -59,7 +99,7 @@ def build_driver(device):
 #: Field names the runner adds to every point. No driver may use one: the
 #: same name carrying a float from one device and a string from another is a
 #: type conflict, and InfluxDB rejects the second. A test enforces this.
-RESERVED_FIELDS = ("ok", "error_message", "enabled")
+RESERVED_FIELDS = ("ok", "error_message", "enabled", CLOCK_FLAG)
 
 #: Longest failure reason written to standard error. telegraf truncates a
 #: command's stderr at 512 bytes in total, so several long messages would push
@@ -68,17 +108,18 @@ RESERVED_FIELDS = ("ok", "error_message", "enabled")
 STDERR_REASON = 140
 
 
-def point(node, device, fields, now_ns, tags=None):
+def point(node, device, fields, now_ns, tags=None, trusted=True):
     """Render one reading as line protocol, with calibration applied.
 
     Every reading carries ok=1.0 so that a dashboard can ask whether a device
     is working without inferring it from which fields happen to be present.
 
     `tags` replaces the device's own when a reading is one of several series
-    the device reports; see `points`.
+    the device reports; see `points`. `trusted` false marks the line with
+    CLOCK_FLAG.
     """
     corrected = calibration.apply(fields, device.calibration)
-    corrected = dict(corrected)
+    corrected = _marked(dict(corrected), trusted)
     corrected.setdefault("ok", 1.0)
     return lineproto.line(node.measurement,
                           device.tags if tags is None else tags,
@@ -126,7 +167,7 @@ def points(device, reading):
     return out
 
 
-def failure_point(node, device, reason, now_ns):
+def failure_point(node, device, reason, now_ns, trusted=True):
     """What a device publishes when it could not be read.
 
     A failure that exists only in a log file on a machine at the end of a
@@ -136,16 +177,17 @@ def failure_point(node, device, reason, now_ns):
     """
     return lineproto.line(
         node.measurement, device.tags,
-        {"ok": 0.0, "error_message": str(reason)}, now_ns)
+        _marked({"ok": 0.0, "error_message": str(reason)}, trusted), now_ns)
 
 
-def disabled_point(node, device, now_ns):
+def disabled_point(node, device, now_ns, trusted=True):
     """What a deliberately disabled device publishes.
 
     It publishes something rather than nothing, so that an absence of data is
     always a failure and never a decision somebody made months ago.
     """
-    return lineproto.line(node.measurement, device.tags, {"enabled": 0.0}, now_ns)
+    return lineproto.line(node.measurement, device.tags,
+                          _marked({"enabled": 0.0}, trusted), now_ns)
 
 
 #: Said once per process. A warning on every device every interval would
@@ -209,7 +251,7 @@ def _cache_series(node, device, series):
             _cache(node, device, fields)
 
 
-def read_device(node, device, now_ns=None, clock=None):
+def read_device(node, device, now_ns=None, clock=None, trusted=None):
     """Read one device. Never raises for a device fault.
 
     The reading is stamped when it completes, not when the collection
@@ -222,16 +264,20 @@ def read_device(node, device, now_ns=None, clock=None):
     `now_ns` pins the stamp, for a caller that genuinely wants one time for
     everything. `clock` replaces the source of time, which is what a test
     should do, because then production and the test take the same path.
+    `trusted` says whether that time can be trusted, and is judged here
+    when not given. A failure point is marked by the caller that renders it,
+    from Result.trusted.
     """
     clock = _now_ns if clock is None else clock
+    trusted = clock_trusted() if trusted is None else bool(trusted)
 
     def stamp():
         return clock() if now_ns is None else now_ns
 
     if not device.enabled:
         at = stamp()
-        return Result(device, lines=[disabled_point(node, device, at)],
-                      skipped=True, stamp=at)
+        return Result(device, lines=[disabled_point(node, device, at, trusted)],
+                      skipped=True, stamp=at, trusted=trusted)
 
     driver = None
     try:
@@ -246,16 +292,18 @@ def read_device(node, device, now_ns=None, clock=None):
             # no value is a failed read.
             raise DriverError("the device returned no usable values")
         at = stamp()
+        # Rendered before the cache is written, so a value the database
+        # refuses, such as NaN, fails the read and reaches neither.
+        lines = [point(node, device, fields, at, tags, trusted)
+                 for tags, fields in series]
         if not isinstance(reading, Unchanged):
             _cache_series(node, device, series)
-        return Result(device, lines=[point(node, device, fields, at, tags)
-                                     for tags, fields in series],
-                      stamp=at)
+        return Result(device, lines=lines, stamp=at, trusted=trusted)
     except DriverError as exc:
-        return Result(device, error=str(exc), stamp=stamp())
+        return Result(device, error=str(exc), stamp=stamp(), trusted=trusted)
     except Exception as exc:  # a driver bug must not look like a dead sensor
         return Result(device, error="%s: %s" % (type(exc).__name__, exc),
-                      stamp=stamp())
+                      stamp=stamp(), trusted=trusted)
     finally:
         if driver is not None:
             try:
@@ -342,6 +390,12 @@ def poll(node, now_ns=None, out=None, err=None, speed="all", clock=None,
     devices = poll_devices(node, speed)
     written = 0
     lock = _new_lock()
+    # Judged once per collection, not per device: the devices are read
+    # within seconds of each other, and the test reads files.
+    trusted = clock_trusted()
+    if not trusted:
+        err.write("the wall clock is not trusted, so this collection's lines "
+                  "carry %s=1.0\n" % CLOCK_FLAG)
 
     def emit(device, result):
         """Write one device's outcome. Holds the lock, so lines never
@@ -356,7 +410,7 @@ def poll(node, now_ns=None, out=None, err=None, speed="all", clock=None,
                 # Both: the point so it reaches a dashboard, the log line so
                 # it reaches whoever is reading journalctl at the time.
                 out.write(failure_point(node, device, result.error,
-                                        result.stamp) + "\n")
+                                        result.stamp, result.trusted) + "\n")
                 written += 1
                 err.write("device %s (%s): %s\n"
                           % (device.name, device.driver,
@@ -370,7 +424,7 @@ def poll(node, now_ns=None, out=None, err=None, speed="all", clock=None,
             err.flush()
 
     def work(device):
-        emit(device, read_device(node, device, now_ns, clock))
+        emit(device, read_device(node, device, now_ns, clock, trusted))
 
     if concurrent and len(devices) > 1:
         workers = [threading.Thread(target=work, args=(device,), daemon=True)
@@ -390,7 +444,7 @@ def poll(node, now_ns=None, out=None, err=None, speed="all", clock=None,
 
 
 def stream_device(node, device, out=None, err=None, max_readings=None,
-                  sleep=time.sleep, clock=time.time):
+                  sleep=time.sleep, clock=time.time, trusted=None):
     """Run a resident driver, printing each reading as it arrives.
 
     This is what telegraf's execd plugin runs: one long-lived process per
@@ -404,9 +458,14 @@ def stream_device(node, device, out=None, err=None, max_readings=None,
     A failure ends the process rather than being retried here. telegraf
     restarts an execd child after its restart delay, so the retry logic
     already exists and does not need writing twice. Returns an exit code.
+
+    The clock is judged afresh for each reading, by `trusted` when given and
+    by clock_trusted otherwise, because a resident process outlives the
+    moment the clock becomes trusted.
     """
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
+    judge = clock_trusted if trusted is None else trusted
 
     if not device.enabled:
         # A disabled resident device still reports, on the same cadence it
@@ -415,7 +474,8 @@ def stream_device(node, device, out=None, err=None, max_readings=None,
         interval = device.interval or 30.0
         emitted = 0
         while max_readings is None or emitted < max_readings:
-            out.write(disabled_point(node, device, int(clock() * 1e9)) + "\n")
+            out.write(disabled_point(node, device, int(clock() * 1e9),
+                                     judge()) + "\n")
             out.flush()
             emitted += 1
             if max_readings is not None and emitted >= max_readings:
@@ -430,8 +490,13 @@ def stream_device(node, device, out=None, err=None, max_readings=None,
         for reading in driver.stream():
             series = points(device, reading)
             at = int(clock() * 1e9)
-            for tags, fields in series:
-                out.write(point(node, device, fields, at, tags) + "\n")
+            sure = judge()
+            # Every line rendered before any is written or cached, so a value
+            # the database refuses reaches neither the database nor the cache.
+            lines = [point(node, device, fields, at, tags, sure)
+                     for tags, fields in series]
+            for one in lines:
+                out.write(one + "\n")
             out.flush()
             _cache_series(node, device, series)
             out.flush()

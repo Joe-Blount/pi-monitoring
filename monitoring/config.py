@@ -241,8 +241,14 @@ def load(path, known_drivers=None):
             # A driver in a mode it cannot work in is worse than an error:
             # it validates, lists, checks, and then publishes nothing useful.
             from . import drivers as _registry
+            from .drivers.base import Driver as _Driver
             try:
-                allowed = _registry.get(driver).modes
+                cls = _registry.get(driver)
+                allowed = tuple(cls.modes)
+                # Resident means a stream. A driver with no stream of its own
+                # would load here and then exit on every restart.
+                if getattr(cls, "stream", None) is _Driver.stream:
+                    allowed = tuple(m for m in allowed if m != "resident")
             except Exception:
                 allowed = None
             if allowed is not None and mode not in allowed:

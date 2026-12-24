@@ -313,3 +313,36 @@ def test_the_count_survives_being_reattached(mock_pins, tmp_path):
         assert second.read()["rain_tips"] == 2.0
     finally:
         second.close()
+
+
+def test_a_wall_clock_set_backward_does_not_silence_the_heartbeat(
+        tmp_path, monkeypatch):
+    """The heartbeat is measured on the monotonic clock, so a wall clock that
+    steps back an hour between readings changes nothing."""
+    import threading
+    import time as _time
+
+    from monitoring.drivers import rain_gauge
+
+    wall = [5000.0]
+
+    def stepping_back():
+        wall[0] -= 3600.0
+        return wall[0]
+
+    driver = RainGaugeDriver("rain", {"pin": 6, "emit_every": 0.2,
+                                      "state_file": str(tmp_path / "r.json")},
+                             {})
+    driver._button = object()           # attached, with no GPIO library
+    stream = driver.stream()
+    next(stream)
+    got = []
+    worker = threading.Thread(target=lambda: got.append(next(stream)),
+                              daemon=True)
+    monkeypatch.setattr(rain_gauge.time, "time", stepping_back)
+    try:
+        worker.start()
+        worker.join(timeout=3.0)
+    finally:
+        monkeypatch.undo()
+    assert got, "no heartbeat within three seconds"

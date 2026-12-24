@@ -2,6 +2,7 @@
 
 import pytest
 
+from monitoring import runner
 from monitoring.control import clock, relay
 
 
@@ -23,3 +24,10 @@ def clock_is_synchronised(tmp_path_factory, monkeypatch):
     marker = tmp_path_factory.mktemp("clock") / "time-synchronised"
     marker.write_text("")
     monkeypatch.setenv(clock.SYNCHRONISED_VAR, str(marker))
+
+
+@pytest.fixture(autouse=True)
+def wall_clock_is_trusted(monkeypatch):
+    """Tests run as on a machine whose clock is trusted, whatever the machine
+    running them reports. A test about an untrusted clock sets its own."""
+    monkeypatch.setattr(runner, "clock_trusted", lambda: True)

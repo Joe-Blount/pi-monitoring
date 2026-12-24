@@ -49,7 +49,7 @@ MAX_FRAME_BYTES = 1024
 TOTAL_LIMIT_FACTOR = 3.0
 
 
-def frames(source, stop_when_empty=False, idle_limit=None, clock=time.time,
+def frames(source, stop_when_empty=False, idle_limit=None, clock=time.monotonic,
            max_frame_bytes=MAX_FRAME_BYTES, total_limit=None):
     """Yield ``(fields, checksum_ok)`` for each frame read from `source`.
 
@@ -256,7 +256,7 @@ class VedirectDriver(Driver):
         noisy and the controller simply sends another. Running out of time
         waiting for a good one is an error.
         """
-        deadline = time.time() + self.frame_timeout
+        deadline = time.monotonic() + self.frame_timeout
         bad = 0
         for raw, ok in frames(
                 self._open(), idle_limit=self.frame_timeout,
@@ -264,7 +264,7 @@ class VedirectDriver(Driver):
             if ok:
                 return normalize(raw)
             bad += 1
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 raise DriverError(
                     "no valid frame from %s in %gs (%d failed the checksum)"
                     % (self.port, self.frame_timeout, bad))
@@ -283,10 +283,14 @@ class VedirectDriver(Driver):
         Frames that fail their checksum are counted and dropped. A noisy line
         is normal and the controller simply sends another; only a long run of
         them is worth reporting.
+
+        The window is measured on the monotonic clock. The wall clock can
+        step backward when it is set, and a window measured on it would then
+        publish nothing until the clock caught up again.
         """
         emit_every = _seconds(self.params.get("emit_every", 30))
 
-        last_emit = 0.0
+        last_emit = None
         since_good = 0
         for raw, ok in frames(self._open(), idle_limit=self.frame_timeout):
             if not ok:
@@ -298,8 +302,8 @@ class VedirectDriver(Driver):
                 continue
             since_good = 0
 
-            now = time.time()
-            if now - last_emit < emit_every:
+            now = time.monotonic()
+            if last_emit is not None and now - last_emit < emit_every:
                 continue
             last_emit = now
             yield normalize(raw)
@@ -307,7 +311,7 @@ class VedirectDriver(Driver):
     def check(self):
         """Confirm the controller is there and talking, without a full read."""
         limit = min(self.frame_timeout, 10)
-        deadline = time.time() + limit
+        deadline = time.monotonic() + limit
         seen = 0
         for raw, ok in frames(self._open(), idle_limit=limit,
                               total_limit=limit * TOTAL_LIMIT_FACTOR):
@@ -316,7 +320,7 @@ class VedirectDriver(Driver):
                 bits = identity(raw)
                 detail = ", ".join("%s=%s" % kv for kv in sorted(bits.items()))
                 return "frame received%s" % (" (%s)" % detail if detail else "")
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 break
         raise DriverError(
             "%s: %d frame(s) seen, none valid. Check the cable and that nothing"

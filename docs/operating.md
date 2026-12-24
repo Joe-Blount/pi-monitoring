@@ -495,6 +495,39 @@ If that directory is owned by root because someone ran `collect` by hand
 with `sudo`, the service user can no longer write to it, and the controller
 is deciding from nothing.
 
+## Readings taken before the clock is trusted
+
+A Pi with no clock hardware comes up with the time it saved last, or with a
+reset time, and keeps it until the time synchronisation daemon reaches a time
+server. Every line a collector writes carries the time it was taken, and
+telegraf stamps a line that carries no time from the same clock, so nothing
+on the machine can place such a reading at its true time.
+
+The collectors use the controller's own test of the clock: the clock is
+trusted once the daemon has synchronised, or when the clock hardware reads no
+earlier than the latest time the controller has trusted. While it is not
+trusted, every line still goes out, stamped as before, and carries
+`clock_untrusted=1.0`. A trusted line does not carry the field. The poll
+collector also says so on standard error once per collection:
+
+```
+journalctl -u telegraf | grep "wall clock is not trusted"
+```
+
+A point that carries `clock_untrusted` can sit at the wrong time, often in
+the outage before the boot or over real readings from before it. Leave such
+points out of any figure that depends on when a reading was taken. To find
+them:
+
+```
+from(bucket: "<bucket>")
+  |> range(start: -30d)
+  |> filter(fn: (r) => r._field == "clock_untrusted")
+```
+
+The readings cache that load control reads is unaffected. It is stamped on
+the machine's monotonic clock, which a wrong wall clock does not move.
+
 ## Dashboards
 
 [docs/dashboards/cloud](dashboards/cloud) holds the dashboards made by hand
@@ -1069,7 +1102,7 @@ the point with no `load` tag:
 | `resync_readings_fresh` | `1.0` when every reading the shunt reset check needs is fresh: the four named under `sources`, and the cell spread when one is named. `0.0` means the check cannot see the bank, which reads the same in the full and due fields as a bank that is not full. Only on a node with a `resync` block. |
 | `resync_full_seconds` | How long the bank has read full, in seconds. `0.0` when it does not. |
 | `resync_due` | `1.0` while the bank has read full for the hold and the shunt still reads under its limit. |
-| `state_of_charge_pct`, `bms_state_of_charge_pct`, `capacity_offset_ah` (the pack) | With `capacity_ah` and `rated_ah` set on the pack's device, `state_of_charge_pct` is worked out from the pack's remaining amp-hours less the excess of `rated_ah`, or of the pack's reported rating if that is larger, over `capacity_ah`, as a fraction of `capacity_ah`, held from 0 to 100. The pack's own percent is `bms_state_of_charge_pct`, and the amount taken off is `capacity_offset_ah`. Absent when the pack gave up its amp-hours or its rating. `capacity_rating_changed` is 1 when the pack reports a rating other than `rated_ah`, and the larger of the two ratings is then taken off, because what the pack did with its count is not known. The figure can read low but not high until the node file is corrected. That holds for one change of rating between full charges. Two changes with no full charge between them can read high. The figure also reads high by the shortfall when the pack declares itself full early, on a high cell, while its low cells are short, since the pack then restarts its count at the rating. The figure reads low after the pack counts up from its low cutoff, until the next full charge. |
+| `state_of_charge_pct`, `bms_state_of_charge_pct`, `capacity_offset_ah` (the pack) | With `capacity_ah` and `rated_ah` set on the pack's device, `state_of_charge_pct` is worked out from the pack's remaining amp-hours less the excess of `rated_ah`, or of the pack's reported rating if that is larger, over `capacity_ah`, as a fraction of `capacity_ah`, held from 0 to 100. The pack's own percent is `bms_state_of_charge_pct`, and the amount taken off is `capacity_offset_ah`. Absent when the pack gave up its amp-hours or its rating. `capacity_rating_changed` is 1 when the pack reports a rating other than `rated_ah`, and the larger of the two ratings is then taken off, because what the pack did with its count is not known. The figure can read low but not high until the node file is corrected. That holds for one change of rating between full charges. Two changes with no full charge between them can read high. The figure also reads high by the shortfall when the pack declares itself full early, on a high cell, while its low cells are short, since the pack then restarts its count at the rating. The figure is worked out from one fixed capacity, `capacity_ah`. It reads low after the pack counts up from its low cutoff, until the pack next declares itself full. It can read high when the pack is cold, because cold cells deliver fewer amp-hours than that fixed capacity. |
 | `resync_ceiling_pct` | The most the bank can hold, in percent, from the monitored pack's charge and the capacity of the other packs. Absent without a fresh pack and shunt reading, or when the battery block does not name exactly one monitored pack and a capacity for every pack. |
 | `resync_clamp_percent`, `resync_clamp_requested_at` | The percent in the last request to change the shunt's count, 100 for a sync, and when it was left. Absent without a `sync` or `clamp` block, or before the first request since the controller started. |
 | `resync_over_ceiling` | `1.0` while the shunt has read above the ceiling by more than the margin for the whole hold. Absent when the ceiling is absent, so read it with `resync_ceiling_pct`. |

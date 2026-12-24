@@ -422,13 +422,44 @@ def test_a_request_time_too_large_to_convert_is_refused_and_removed(tmp_path):
     assert "too old" in out["soc_write_refused"]
 
 
-def test_a_failure_while_the_frame_is_going_out_counts_as_sent():
-    class Dies(fx.FakeClient):
-        async def write_gatt_char(self, _uuid, data, response=True):
-            self.writes.append(bytes(data))
-            raise RuntimeError("link dropped mid write")
-    client = Dies("C8:47:80:52:16:A9", 1.0)
-    assert transport_using(client).write(70) is False
+class Refuses(fx.FakeClient):
+    """A radio whose write call fails with an error, so the frame was never
+    handed over."""
+
+    async def write_gatt_char(self, _uuid, data, response=True):
+        if bytes(data)[:1] == bytes([qinglan.WRITE_PREFIX]):
+            raise RuntimeError("not connected")
+        return await fx.FakeClient.write_gatt_char(self, _uuid, data,
+                                                   response)
+
+
+def test_a_write_the_transport_refuses_is_not_sent():
+    client = Refuses("C8:47:80:52:16:A9", 1.0)
+    with pytest.raises(DriverError) as exc:
+        transport_using(client).write(70)
+    assert "nothing was sent" in str(exc.value)
+
+
+def test_a_refused_write_keeps_the_request_and_leaves_no_attempt(tmp_path):
+    """A refused write must not hold the next one off for twenty hours."""
+    client = Refuses("C8:47:80:52:16:A9", 1.0, replies=radio().replies)
+    ask(tmp_path, 70)
+    out = qinglan.QinlanDriver("shunt", {
+        "address": "C8:47:80:52:16:A9",
+        "soc_request_file": str(tmp_path / "request.json"),
+        "soc_record_file": str(tmp_path / "record.json"),
+        "client_factory": client, "settle": 0.01, "timeout": 5,
+        "clock": lambda: NOW}, {}).read()
+    assert (tmp_path / "request.json").exists()
+    assert "last_write_at" not in (record(tmp_path) or {})
+    assert "soc_write_at" not in out
+
+
+def test_a_write_still_in_flight_at_the_deadline_counts_as_sent():
+    client = fx.FakeClient("C8:47:80:52:16:A9", 0.3, hang_on_write=True)
+    transport = qinglan._BleakTransport(
+        "C8:47:80:52:16:A9", ADDRESS, 0.3, 0.01, client)
+    assert transport.write(70) is False
     assert client.writes == [qinglan.soc_write_frame(ADDRESS, 70)]
 
 

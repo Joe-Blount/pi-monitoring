@@ -351,9 +351,12 @@ class _SerialTransport:
                 "the eg4_modbus driver needs pyserial "
                 "(apt install python3-serial)")
         try:
+            # Exclusive: if telegraf already holds this port, a manual run
+            # must fail saying so rather than both readers taking each
+            # other's replies, which looks exactly like a cable fault.
             self._serial = serial.Serial(
                 self.port, self.baud, timeout=self.read_timeout,
-                write_timeout=self.read_timeout)
+                write_timeout=self.read_timeout, exclusive=True)
         except Exception as exc:                  # noqa: BLE001
             raise DriverError("cannot open %s: %s" % (self.port, exc))
         return self._serial
