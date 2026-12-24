@@ -180,6 +180,7 @@ class Loop:
             self._balance.restore(self.state.get("_balance"))
         self._balance_fields = {}
         self._balance_failing = False
+        self._push_status_failing = False
         self._push_failing = False
         # A stored push this pass found ended, to take out of the file.
         self._push_ended = None
@@ -412,12 +413,13 @@ class Loop:
                     self._push_ended = stored
             self._balance_fields.update(
                 balance.push_fields(state, end, now, trusted))
+            self._push_status_failing = False
             if state == balance.RUNNING:
                 return balance.push_limits(pushing, end)
         except Exception as exc:
-            if not self._balance_failing:
+            if not self._push_status_failing:
                 sys.stderr.write("push to top balance: %s\n" % exc)
-            self._balance_failing = True
+            self._push_status_failing = True
         return None
 
     def _save_balance(self):

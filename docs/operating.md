@@ -289,13 +289,15 @@ While the push runs:
 The push ends at the first of these:
 
 - Top balance is recorded.
-- 5 days pass. A push the controller was down for ends when it starts again.
+- 5 days pass. If the 5 days end while the controller is down, the push
+  ends when the controller starts again.
 - An operator stops it.
 
 The push only reduces load. The controller decides each load as it does
 without the push. The floor, the tiers, the low-battery guard, the overrides
 and the minimum times all apply. Then the push turns off a load that its limit
-does not let run at that time. It never turns a load on. A load the push turns off gets
+does not let run at that time. It never turns a load on. An override cannot
+bring back a load that the push holds back. A load the push turns off gets
 past its minimum run time, as a force off does. A load the push lets run does
 not get past its minimum off time.
 
