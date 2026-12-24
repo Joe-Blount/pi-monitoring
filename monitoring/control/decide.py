@@ -919,16 +919,18 @@ def _runs_at(name, spec, state, switches, when, suns):
     """
     entry = (switches.get("loads") or {}).get(name)
     stamp = when.timestamp()
+    live = False
     if isinstance(entry, dict):
         expires = entry.get("expires_epoch")
         live = (isinstance(expires, (int, float))
                 and not isinstance(expires, bool) and stamp < expires)
         if live and entry.get("force") in ("on", "off"):
             return entry["force"] == "on"
-    if not switches.get("shedding_enabled", True):
-        return True
     tiers = spec["shed_ladder"]["tiers"]
-    latched = (state or {}).get("latched") or {}
+    # With shedding off the battery gives the load every hour, and a held
+    # level is measured against that, as the decision does.
+    latched = ((state or {}).get("latched") or {}
+               if switches.get("shedding_enabled", True) else {})
     active = [tier for index, tier in enumerate(tiers)
               if latched.get(str(index))]
     if (isinstance(entry, dict) and live and entry.get("force") == "level"
@@ -940,6 +942,21 @@ def _runs_at(name, spec, state, switches, when, suns):
             active = tiers[:held[0]]
     return all(permitted_at(tier["schedule"], when, suns)
                for tier in active)
+
+
+def _followed_switches(switches, follows, states, blocked, charge_known):
+    """The switches as the loads a load follows read them: without an
+    override that adds load which the guard drops for that load."""
+    if not blocked:
+        return switches
+    for name in follows:
+        held = states.get(name) or {}
+        if not charge_known and held.get("commanded") is True:
+            # Kept as it was through a gap in the charge readings.
+            continue
+        switches, _ = _strip_expanding(switches, [name],
+                                       _depth(held.get("latched") or {}))
+    return switches
 
 
 def auto_off_window(spec, specs, states, switches, now, suns):
@@ -1201,6 +1218,10 @@ def _apply_switches(decision, name, switches, now, clock_trusted):
         return decision, True
 
     if not switches.get("shedding_enabled", True):
+        if decision.reason_code == AUTO_OFF:
+            # Auto off is the operator's own choice for this load, and only a
+            # force on gets past it. Its relay keeps its minimum times.
+            return decision, False
         if not decision.connected:
             return decision._replace(
                 connected=True, reason_code=SHEDDING_DISABLED,
@@ -1386,15 +1407,22 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
                 switches, more = _strip_expanding(switches, [name],
                                                   decision.tier)
                 dropped = dropped + more
-            if (decision.reason_code != FLOOR and decision.connected
+            # With shedding off a load the tiers shed runs, so auto off is
+            # asked about it too.
+            if (decision.reason_code != FLOOR
+                    and (decision.connected
+                         or not switches.get("shedding_enabled", True))
                     and spec.get("auto_off")
                     and (switches.get("auto_off") or {}).get(name) is True
                     and clock_trusted):
+                follows = spec["auto_off"]["follows"]
+                followed = {follow: new_state.get(follow)
+                            or state.get(follow) for follow in follows}
                 window = auto_off_window(
-                    spec, specs, {follow: new_state.get(follow)
-                                  or state.get(follow)
-                                  for follow in spec["auto_off"]["follows"]},
-                    switches, local_now, suns)
+                    spec, specs, followed,
+                    _followed_switches(switches, follows, followed, blocked,
+                                       charge_known),
+                    local_now, suns)
                 if window is not None:
                     decision = decision._replace(
                         connected=False, reason_code=AUTO_OFF,
@@ -1412,9 +1440,15 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
                 given = (decision.tier
                          if switches.get("shedding_enabled", True) else 0)
                 if held is not None and _binds(held, given):
-                    decision, operator = _level_decision(
+                    pinned = _level_decision(
                         name, spec, readings, local_now, suns, clock_trusted,
-                        held[0], decision.tier), True
+                        held[0], decision.tier)
+                    # A pin or a cap never brings back a load auto off holds
+                    # off, so it adds no load the guard does not count. A
+                    # minimum does, as a force on does.
+                    if not (decision.reason_code == AUTO_OFF
+                            and pinned.connected and held[1] != "at_least"):
+                        decision, operator = pinned, True
                 else:
                     decision, operator = _apply_switches(
                         decision, name, switches, local_now, clock_trusted)

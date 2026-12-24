@@ -3389,16 +3389,18 @@ def camera(on_from, on_to):
     return dict(SPEC, shed_ladder=ladder)
 
 
-def follow(now, cameras, switches=None, state=None, soc=40.0):
+def follow(now, cameras, switches=None, state=None, soc=40.0, blocked=False,
+           recorder=FOLLOWER):
     """The recorder's decision beside two camera loads, settled on soc."""
     specs = {"cameras_near": cameras[0], "cameras_far": cameras[1],
-             "recorder": FOLLOWER}
+             "recorder": recorder}
     held = {"shedding_enabled": True, "loads": {}, "auto_off": {"recorder": True}}
     held.update(switches or {})
     state = state or {}
     for _ in range(2):
         decisions, state = decide.decide(
-            now, 0.0, True, reading(soc, 3.30), held, specs, state, SUNS)
+            now, 0.0, True, reading(soc, 3.30), held, specs, state, SUNS,
+            blocked=blocked)
     return decisions["recorder"]
 
 
@@ -3470,3 +3472,81 @@ def test_an_untrusted_clock_leaves_the_recorder_up():
     decisions, _ = decide.decide(at(23), 0.0, False, reading(40.0, 3.30),
                                  switches, specs, {}, [])
     assert decisions["recorder"].connected is True
+
+
+def both_cameras(entry):
+    return {"cameras_near": dict(entry), "cameras_far": dict(entry)}
+
+
+def test_a_camera_force_on_the_guard_drops_does_not_keep_the_recorder_up():
+    forced = {"loads": both_cameras({"force": "on",
+                                     "expires_epoch": at(23).timestamp() + 3600})}
+    assert follow(at(23), DAY_ONLY, forced).connected is True
+    decision = follow(at(23), DAY_ONLY, forced, blocked=True)
+    assert decision.connected is False
+    assert decision.reason_code == decide.AUTO_OFF
+
+
+def test_a_camera_pinned_with_shedding_off_runs_as_its_pin_says():
+    """With shedding off the battery gives every hour, and a pin still holds
+    the camera to its level, as the decision does."""
+    pinned = {"shedding_enabled": False, "loads": {"cameras_near": {
+        "force": "level", "level": 1, "bound": "exactly",
+        "expires_epoch": at(23).timestamp() + 3600}}}
+    state = {"latched": {}}
+    assert decide._runs_at("cameras_near", DAY_ONLY[0], state, pinned, at(23),
+                           SUNS) is False
+    assert decide._runs_at("cameras_near", DAY_ONLY[0], state, pinned, at(12),
+                           SUNS) is True
+    unpinned = {"shedding_enabled": False, "loads": {}}
+    assert decide._runs_at("cameras_near", DAY_ONLY[0], {"latched": {"0": True}},
+                           unpinned, at(23), SUNS) is True
+
+
+def test_auto_off_holds_the_recorder_off_while_shedding_is_off():
+    held = dict(both_cameras({"force": "off",
+                              "expires_epoch": at(8).timestamp()}))
+    off = {"shedding_enabled": False, "loads": held}
+    decision = follow(at(6), DAY_ONLY, off)
+    assert decision.connected is False
+    assert decision.reason_code == decide.AUTO_OFF
+
+
+def test_auto_off_holds_the_recorder_off_on_a_tier_shed_while_shedding_is_off():
+    """The tiers shed the recorder too, and shedding off would run it."""
+    deep = dict(FOLLOWER, shed_ladder=dict(FOLLOWER_LADDER, tiers=[
+        {"below_pct": 50.0, "schedule": {"type": "never"}}]))
+    held = dict(both_cameras({"force": "off",
+                              "expires_epoch": at(8).timestamp()}))
+    off = {"shedding_enabled": False, "loads": held}
+    decision = follow(at(6), DAY_ONLY, off, recorder=deep)
+    assert decision.connected is False
+    assert decision.reason_code == decide.AUTO_OFF
+
+
+def test_a_recorder_force_on_gets_past_auto_off_while_shedding_is_off():
+    held = dict(both_cameras({"force": "off",
+                              "expires_epoch": at(8).timestamp()}))
+    held["recorder"] = {"force": "on", "expires_epoch": at(8).timestamp()}
+    off = {"shedding_enabled": False, "loads": held}
+    assert follow(at(6), DAY_ONLY, off).connected is True
+
+
+#: A recorder with one step that runs all day, so a level held at that step
+#: runs it.
+ALL_DAY_FOLLOWER = dict(FOLLOWER, shed_ladder=dict(FOLLOWER_LADDER, tiers=[
+    {"below_pct": 5.0, "schedule": {"type": "clock", "on_from": 0,
+                                    "on_to": 1439}}]))
+
+
+@pytest.mark.parametrize("bound", ["exactly", "at_most"])
+def test_a_pin_or_cap_on_the_recorder_does_not_bring_it_back_from_auto_off(
+        bound):
+    loads = both_cameras({"force": "off", "expires_epoch": at(8).timestamp()})
+    loads["recorder"] = {"force": "level", "level": 1, "bound": bound,
+                         "expires_epoch": at(8).timestamp()}
+    for shedding in (True, False):
+        held = {"shedding_enabled": shedding, "loads": loads}
+        decision = follow(at(6), DAY_ONLY, held, recorder=ALL_DAY_FOLLOWER)
+        assert decision.connected is False, (bound, shedding)
+        assert decision.reason_code == decide.AUTO_OFF

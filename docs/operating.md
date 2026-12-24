@@ -202,8 +202,15 @@ as it lasts. It does not forecast the battery. If a step changes and a camera
 comes back early, the recorder comes back with it. Two minimum times still
 apply to the relay: the minimum run and the minimum off time of the recorder.
 
-An operator's force on keeps the recorder up whatever the box says. A force
-off keeps it off as before. The battery floor and the low-battery guard work
+A camera override that the low-battery guard drops does not count. With
+shedding off, the cameras run every hour except where an operator's pin or
+cap holds them back, and the controller reads their hours the same way.
+
+An operator's force on keeps the recorder up whatever the box says, and so
+does a minimum on the recorder that binds. Shedding off does not: auto off
+holds the recorder off with shedding off too. A pin or a cap on the recorder
+never brings it back while auto off holds it off, so neither adds load. A
+force off keeps it off as before. The battery floor and the low-battery guard work
 as they do for any load. The reason code is 13 while auto off holds the
 recorder off, and the reason names the time it comes back.
 
