@@ -244,11 +244,17 @@ esac
 
 echo "==> directories"
 install -d -m 0755 /etc/monitoring
-install -d -m 0755 /var/lib/monitoring
 # State files are written by whatever runs the collectors. telegraf needs to be
 # able to keep a rain total or a lockout counter across a restart.
-chgrp telegraf /var/lib/monitoring 2>/dev/null || true
-chmod g+w /var/lib/monitoring 2>/dev/null || true
+#
+# The final group and mode in one step. Setting a narrower mode first and
+# widening it after leaves a moment, on every run, when a running collector
+# or controller cannot write its state.
+if getent group telegraf >/dev/null; then
+    install -d -m 0775 -g telegraf /var/lib/monitoring
+else
+    install -d -m 0755 /var/lib/monitoring
+fi
 
 echo "==> desktop audio"
 # The desktop image runs PipeWire and its session manager, wireplumber, in

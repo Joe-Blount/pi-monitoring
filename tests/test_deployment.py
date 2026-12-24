@@ -410,6 +410,14 @@ def test_the_installer_gives_telegraf_a_writable_home():
     assert "WorkingDirectory=/var/lib/monitoring" in INSTALL
 
 
+def test_the_state_directory_gets_its_group_and_mode_in_one_step():
+    """Narrowing the mode and widening it again on every run leaves a moment
+    when a running collector or controller cannot write its state."""
+    assert "install -d -m 0775 -g telegraf /var/lib/monitoring" in INSTALL_CODE
+    assert "chmod g+w /var/lib/monitoring" not in INSTALL_CODE
+    assert "chgrp telegraf /var/lib/monitoring" not in INSTALL_CODE
+
+
 def test_the_installer_pins_the_gpio_backend():
     """The sysfs backend does not release a pin when the process dies, so
     every restart finds the pin busy and the collector never recovers. The
