@@ -14,6 +14,8 @@ import os
 import pathlib
 import re
 
+import pytest
+
 from monitoring.control import files as control_files
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -274,6 +276,33 @@ def test_the_page_runs_the_installed_path_as_the_controllers_user():
 def test_the_page_may_write_only_where_the_switches_file_lives():
     assert _value("ProtectSystem", PAGE_UNIT) == "strict"
     assert _value("ReadWritePaths", PAGE_UNIT) == control_files.PERSIST_DIR
+
+
+def test_the_page_cannot_read_the_database_token():
+    """The page never sends to the database. The dash keeps a machine
+    without the file starting the page."""
+    assert _value("InaccessiblePaths", PAGE_UNIT) == (
+        "-/etc/monitoring/influx.env")
+
+
+def test_the_page_reaches_no_device_and_no_radio():
+    """It drives no pin and opens no Bluetooth socket, so neither is
+    reachable from it."""
+    assert _value("PrivateDevices", PAGE_UNIT) == "true"
+    families = set(_value("RestrictAddressFamilies", PAGE_UNIT).split())
+    assert families == {"AF_UNIX", "AF_INET", "AF_INET6"}
+
+
+@pytest.mark.parametrize("directive", [
+    "NoNewPrivileges", "PrivateTmp", "ProtectKernelTunables",
+    "ProtectKernelModules", "ProtectControlGroups", "RestrictSUIDSGID",
+    "RestrictRealtime", "LockPersonality"])
+def test_the_page_is_hardened(directive):
+    assert _value(directive, PAGE_UNIT) == "true"
+
+
+def test_the_page_can_still_reach_an_install_under_a_home_directory():
+    assert _value("ProtectHome", PAGE_UNIT) == "read-only"
 
 
 def _install_case(branch):

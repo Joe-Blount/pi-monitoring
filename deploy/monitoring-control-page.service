@@ -12,13 +12,40 @@ Requires=monitoring-control-page.socket
 User=telegraf
 ExecStart=/opt/monitoring/bin/control-page --node /etc/monitoring/node.yaml
 
-# The page writes only the switches file and its lock, both in
-# /var/lib/monitoring. Everything else is read only to it.
+# The page writes only the switches file, its lock and the temp file the
+# switches file is renamed from, all in /var/lib/monitoring. A rename needs
+# the directory, so the directory is the narrowest grant. Everything else is
+# read only to it.
+#
+# ProtectHome is read-only rather than true for the controller's reason: the
+# installer can link /opt/monitoring into a home directory, and hiding /home
+# would hide the executable.
 NoNewPrivileges=true
 ProtectHome=read-only
 ProtectSystem=strict
 ReadWritePaths=/var/lib/monitoring
 PrivateTmp=true
+
+# The page reads the node file, the published decision and the readings. It
+# never needs the database token, so the token is hidden from it. The dash
+# makes a machine without the file no error.
+InaccessiblePaths=-/etc/monitoring/influx.env
+
+# The page drives no pin and opens no radio. A private /dev hides the GPIO
+# chips, serial ports and I2C buses, and only Internet and local sockets may
+# be made: no Bluetooth, no netlink. The listening socket is handed over by
+# systemd already open, so the restriction does not touch it.
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# The kernel's own settings, modules and control groups are nothing the page
+# reads or changes.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
 
 # A crash leaves the socket listening, and the next visit starts it again.
 Restart=no
