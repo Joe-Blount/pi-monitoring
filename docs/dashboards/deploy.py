@@ -771,7 +771,13 @@ def main(argv=None, environ=None, transport=urllib_transport,
         return 2
 
     def say(text, stream=None):
-        print(redact(text, token), file=stream or sys.stdout)
+        # Text from a reply can hold characters the terminal cannot show,
+        # such as a lone surrogate. Those print as escapes and never raise,
+        # so the line that names the backup is never lost.
+        out = stream or sys.stdout
+        encoding = getattr(out, "encoding", None) or "utf-8"
+        line = redact(text, token).encode(encoding, "backslashreplace")
+        print(line.decode(encoding, "replace"), file=out)
 
     try:
         paths = select(args.names, directory)

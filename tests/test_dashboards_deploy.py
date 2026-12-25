@@ -14,6 +14,7 @@ import json
 import pathlib
 import socket
 import stat
+import sys
 import threading
 import urllib.parse
 
@@ -1434,3 +1435,25 @@ def test_a_refused_connection_becomes_a_plain_error():
 
     with pytest.raises(deploy.DeployError, match="GET /api/v2/stacks"):
         cloud.call("GET", "/api/v2/stacks")
+
+
+
+@pytest.mark.parametrize("setup", [_in_place, _in_no_stack])
+def test_reply_text_the_terminal_cannot_show_prints_as_escapes(
+        fake, tmp_path, monkeypatch, setup):
+    """A lone surrogate or a character outside the terminal's encoding must
+    not stop the run before the line that names the dashboard."""
+    import io
+    stem = setup(fake)
+    fake.edit_reply = lambda reply: dict(reply, errors=["odd \ud800 é"])
+    raw = io.BytesIO()
+    monkeypatch.setattr(
+        "sys.stdout", io.TextIOWrapper(raw, encoding="ascii", errors="strict"))
+
+    status = _run(fake, "--backup-dir", str(tmp_path / "b"), stem)
+
+    sys.stdout.flush()
+    text = raw.getvalue().decode("ascii")
+    assert status == 1
+    assert "%s: applied, but the reply holds errors: " % stem in text
+    assert "\\ud800" in text

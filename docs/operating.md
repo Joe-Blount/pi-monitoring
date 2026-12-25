@@ -817,8 +817,8 @@ then skip it with one of two lines:
 **The two files.** To make the write token, open Load Data, API Tokens in
 InfluxDB Cloud, and make a custom API token. The token needs read and write
 on the dashboards, stacks and templates resources, and read on the raw
-bucket and on organizations, as the Cloud token dialog names them. The command gets the organization's id from the raw bucket.
-Without the read on organizations, Cloud refuses a change with "read:orgs
+bucket and on organizations, as the Cloud token dialog names them. The command gets the
+organization's id from the raw bucket. Without the read on organizations, Cloud refuses a change with "read:orgs
 ... unauthorized".
 
 The deploy command reads both files with sh. Put a value that holds spaces
