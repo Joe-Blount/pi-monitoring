@@ -61,30 +61,35 @@ four numbers in the kernel log. Those are the humidity whole part, the
 humidity decimal, the temperature whole part and the temperature decimal,
 and the temperature is in Celsius, unlike everything published here.
 
-How much decimal a DHT11 is allowed differs between kernels, and some
-versions accept only zero. A DHT11 variant that reports tenths of a degree
-then falls in the gap, and reads only while the temperature happens to sit
-on a whole degree. No driver can close that gap, because the frame never
-reaches userspace.
+How much decimal a DHT11 is allowed differs between kernels, and a frame
+with the sign bit set, which is how a DHT11 variant reports a temperature
+below zero, is refused by every one of them. The sensor answered and the
+checksum held, so the four numbers are in the kernel log. The driver reads
+them from there: a refused frame that arrived while this reading was taken
+is decoded here as a whole part, tenths and a sign bit. A frame whose
+numbers cannot be one of those is not used, and the reading fails as it
+would have. Only a refusal logged between the driver's own reads counts, so
+a frame from an earlier read is never published as a current one.
 
-So read the kernel log before suspecting the wiring, and read the numbers
-rather than counting the lines. Values that suit the room, whether they
-hold still or move by a tenth, mean the sensor is answering and the kernel
-is refusing the decimal. Retrying gets past that only if the reading
-happens to land on a decimal the kernel accepts, and a different kernel
-settles it for good. Values that suit nothing mean a damaged frame that
-passed an eight-bit sum, which points back at the wiring, and which a later
-clean frame does get past. The bring-up guide has both.
+The kernel log is read through /dev/kmsg, which the service's user may read.
+Where it cannot be read, the driver behaves as it would without it.
 """
 
 import glob
 import os
+import re
 import time
 
 from .base import Driver, DriverError
 
 IIO_ROOT = "/sys/bus/iio/devices"
 DRIVER_NAME = "dht11"
+KERNEL_LOG = "/dev/kmsg"
+
+#: The line the kernel writes for a frame it received and could not place:
+#: humidity whole and decimal, then temperature whole and decimal.
+REFUSED = re.compile(r"(dht11(?:@[0-9a-f]+)?): Don't know how to decode "
+                     r"data: (\d+) (\d+) (\d+) (\d+)\s*$")
 
 #: The sensor cannot be sampled faster than this. A DHT22 converts once every
 #: two seconds; asking sooner returns the previous answer or an error.
@@ -102,6 +107,7 @@ class DhtDriver(Driver):
         self.pin = self.params.get("pin")
         self.iio_root = self.params.get("iio_root", IIO_ROOT)
         self.device = self.params.get("iio_device")
+        self.kernel_log = self.params.get("kernel_log", KERNEL_LOG)
         self.retries = int(self.params.get("retries", 3))
         self.retry_wait = float(self.params.get("retry_wait", MINIMUM_INTERVAL))
         # These sensors occasionally return a reading that is well formed and
@@ -197,6 +203,61 @@ class DhtDriver(Driver):
         except ValueError:
             raise DriverError("%s returned something that is not a number" % filename)
 
+    def _log_end(self):
+        """The kernel log, open and positioned after its last record, or
+        None where it cannot be read."""
+        try:
+            handle = os.open(self.kernel_log, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            return None
+        try:
+            os.lseek(handle, 0, os.SEEK_END)
+        except OSError:
+            os.close(handle)
+            return None
+        return handle
+
+    def _refused_frame(self, handle, label):
+        """The newest refused frame this sensor logged since the log was
+        opened, as four numbers, or None."""
+        found = None
+        try:
+            while True:
+                chunk = os.read(handle, 8192)
+                if not chunk:
+                    break
+                for line in chunk.decode("utf-8", "replace").splitlines():
+                    if line.startswith(" ") or ";" not in line:
+                        continue
+                    match = REFUSED.search(line.split(";", 1)[1])
+                    if match and ("@" not in label or "@" not in match.group(1)
+                                  or match.group(1) == label):
+                        found = tuple(int(n) for n in match.groups()[1:])
+        except OSError:
+            # Nothing more to read, or records lost to the log wrapping.
+            pass
+        return found
+
+    @staticmethod
+    def _decode_frame(frame):
+        """Celsius and percent from a refused frame, or None when its
+        numbers are not a whole part, a tenth and a sign bit."""
+        humidity_whole, humidity_tenth, temp_whole, temp_byte = frame
+        temp_tenth = temp_byte & 0x7F
+        if humidity_tenth > 9 or temp_tenth > 9 or temp_whole > 127:
+            return None
+        celsius = temp_whole + temp_tenth / 10.0
+        if temp_byte & 0x80:
+            celsius = -celsius
+        return celsius, humidity_whole + humidity_tenth / 10.0
+
+    def _label(self, path):
+        try:
+            with open(os.path.join(path, "name")) as handle:
+                return handle.read().strip()
+        except OSError:
+            return DRIVER_NAME
+
     def _attempt(self, path):
         """Both channels from one frame, or nothing.
 
@@ -206,9 +267,27 @@ class DhtDriver(Driver):
         failed read is the last frame that decoded rather than anything
         current. Keeping the channel that answered would publish that stale
         pair under a current timestamp, and it never moves.
+
+        A failed first read can be a frame the kernel received and refused.
+        Its numbers are then in the kernel log, from this attempt alone, and
+        are decoded here. The second file is not read after a refusal, since
+        it would answer from the cache.
         """
-        celsius = self._scaled(path, "in_temp_input")
-        humidity = self._scaled(path, "in_humidityrelative_input")
+        log = self._log_end()
+        try:
+            try:
+                celsius = self._scaled(path, "in_temp_input")
+                humidity = self._scaled(path, "in_humidityrelative_input")
+            except DriverError:
+                frame = (None if log is None else
+                         self._refused_frame(log, self._label(path)))
+                decoded = None if frame is None else self._decode_frame(frame)
+                if decoded is None:
+                    raise
+                celsius, humidity = decoded
+        finally:
+            if log is not None:
+                os.close(log)
         fahrenheit = round(celsius * 9.0 / 5.0 + 32.0, 1)
 
         if not 0.0 <= humidity <= self.max_humidity:

@@ -470,6 +470,16 @@ A DHT11 variant that reports tenths of a degree therefore reads normally on
 `64 0 22 6` is 64.0 % and 22.6 C, which 6.1 refuses and 6.6 reads exactly.
 The remedy is the newer kernel. Check which one is running with `uname -r`.
 
+The driver does not wait for the newer kernel. When a read fails and the
+kernel log holds a refused frame from that read, the driver decodes the four
+numbers itself: a whole part, a tenth and a sign bit for each channel. This
+reads a DHT11 variant that reports tenths on either kernel, and it reads a
+temperature below zero, which sets the sign bit (`61 0 3 128` is 61 % and
+-3.0 C) and which every kernel refuses. It uses only a frame logged during
+that read, and only when the numbers can be a whole part and a tenth. The
+service's user must be able to read `/dev/kmsg`. Where it cannot, the driver
+reads only what the kernel accepts.
+
 Watch for the matching trap while diagnosing one of these. The kernel decodes
 both values from one frame and then answers either file from that stored pair
 for two seconds without touching the sensor, and it marks the pair fresh

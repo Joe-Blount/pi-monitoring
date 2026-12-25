@@ -299,3 +299,97 @@ def test_the_unit_address_is_read_as_hexadecimal():
     assert DhtDriver._reported_pin("dht11@11") == 17
     assert DhtDriver._reported_pin("dht11@4") == 4
     assert DhtDriver._reported_pin("dht11") is None
+
+
+# -- frames the kernel received and refused ---------------------------------
+
+def refusing(tmp_path, monkeypatch, lines, before=(), name="dht11@3"):
+    """A sensor whose first read fails the way a refused frame does, with
+    `lines` logged during that read and `before` logged earlier."""
+    device = tmp_path / "iio:device0"
+    device.mkdir()
+    (device / "name").write_text(name)
+    log = tmp_path / "kmsg"
+    log.write_text("".join(before))
+    read = DhtDriver("box", {"iio_root": str(tmp_path), "retries": 0,
+                             "kernel_log": str(log)}, {})
+
+    def fails(self, path, filename):
+        with open(str(log), "a") as handle:
+            handle.write("".join(lines))
+        raise DriverError("the sensor did not answer (Invalid argument)")
+    monkeypatch.setattr(DhtDriver, "_scaled", fails)
+    return read
+
+
+def record(numbers, device="dht11@3", seq=1):
+    return ("4,%d,1000,-;dht11 %s: Don't know how to decode data: %s\n"
+            " SUBSYSTEM=platform\n DEVICE=+platform:%s\n"
+            % (seq, device, " ".join(str(n) for n in numbers), device))
+
+
+def test_a_frame_with_the_sign_bit_set_is_read_as_below_zero(tmp_path,
+                                                             monkeypatch):
+    # 22 whole, 6 tenths, sign bit: -22.6 C is -8.7 F.
+    read = refusing(tmp_path, monkeypatch, [record((61, 0, 22, 128 + 6))])
+    assert read.read() == {"temp": -8.7, "humidity": 61.0}
+
+
+def test_a_frame_with_tenths_the_kernel_refuses_is_read_exactly(tmp_path,
+                                                                monkeypatch):
+    read = refusing(tmp_path, monkeypatch, [record((64, 0, 22, 6))])
+    assert read.read() == {"temp": 72.7, "humidity": 64.0}
+
+
+def test_negative_zero_reads_as_freezing(tmp_path, monkeypatch):
+    read = refusing(tmp_path, monkeypatch, [record((61, 0, 0, 128))])
+    assert read.read() == {"temp": 32.0, "humidity": 61.0}
+
+
+def test_the_newest_refused_frame_of_the_read_is_used(tmp_path, monkeypatch):
+    read = refusing(tmp_path, monkeypatch,
+                    [record((61, 0, 3, 128), seq=2),
+                     record((62, 0, 2, 128), seq=3)])
+    assert read.read() == {"temp": 28.4, "humidity": 62.0}
+
+
+def test_a_frame_logged_before_the_read_is_never_published(tmp_path,
+                                                           monkeypatch):
+    read = refusing(tmp_path, monkeypatch, [],
+                    before=[record((61, 0, 3, 128))])
+    with pytest.raises(DriverError):
+        read.read()
+
+
+def test_a_frame_from_another_sensor_is_not_used(tmp_path, monkeypatch):
+    read = refusing(tmp_path, monkeypatch,
+                    [record((61, 0, 3, 128), device="dht11@11")])
+    with pytest.raises(DriverError):
+        read.read()
+
+
+@pytest.mark.parametrize("numbers", [
+    (61, 12, 3, 128),     # humidity decimal that cannot be a tenth
+    (61, 0, 3, 128 + 40),  # temperature decimal that cannot be a tenth
+    (61, 0, 200, 0),      # whole part beyond any sensor's range
+])
+def test_numbers_that_are_not_a_whole_part_and_a_tenth_are_not_used(
+        tmp_path, monkeypatch, numbers):
+    read = refusing(tmp_path, monkeypatch, [record(numbers)])
+    with pytest.raises(DriverError):
+        read.read()
+
+
+def test_an_unreadable_kernel_log_leaves_a_failed_read_failed(tmp_path,
+                                                              monkeypatch):
+    read = refusing(tmp_path, monkeypatch, [record((61, 0, 3, 128))])
+    read.kernel_log = str(tmp_path / "missing")
+    with pytest.raises(DriverError):
+        read.read()
+
+
+def test_a_decoded_frame_still_has_to_be_plausible(tmp_path, monkeypatch):
+    read = refusing(tmp_path, monkeypatch, [record((61, 0, 100, 128 + 5))])
+    with pytest.raises(DriverError) as exc:
+        read.read()
+    assert "not plausible" in str(exc.value)
