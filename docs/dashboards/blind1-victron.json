@@ -294,9 +294,80 @@
           ]
         },
         {
-          "name": "Battery volts",
+          "name": "Absorption manager",
           "xPos": 0,
           "yPos": 6,
+          "width": 12,
+          "height": 2,
+          "kind": "Table",
+          "queries": [
+            {
+              "query": "// The charger's absorption time as the downstairs controller manages it,\n// every column from its newest publish in the last ten minutes. \"manager\" is\n// off while it is switched off. \"target\" is the time it wants, \"charger\" the\n// time the charger reads, and \"in step\" whether they agree. \"last result\" is\n// what came of the last request the charger's reader handled. \"reason\" says\n// why the target is what it is, or why the manager does nothing. \"request\"\n// is how long ago the request on file was left. \"read\" is how long ago the\n// controller published.\n\nimport \"math\"\n\nago = (t) => string(v: duration(v: (int(v: now()) - int(v: t)) / 1000000000 * 1000000000))\nyes = (v) => if v > 0.5 then \"yes\" else \"no\"\nhours = (v) => string(v: math.round(x: v * 100.0) / 100.0) + \" h\"\n\nfrom(bucket: \"raw\")\n    |> range(start: -10m)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == \"control\"\n                and\n                (r._field == \"absorption_enabled\"\n                    or\n                    r._field == \"absorption_target_hours\"\n                    or\n                    r._field == \"absorption_charger_hours\"\n                    or\n                    r._field == \"absorption_in_sync\"\n                    or\n                    r._field == \"absorption_last_result\"\n                    or\n                    r._field == \"absorption_reason\"\n                    or\n                    r._field == \"absorption_last_request_age_s\"),\n    )\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> group()\n    |> sort(columns: [\"_time\"], desc: true)\n    |> limit(n: 1)\n    |> map(\n        fn: (r) =>\n            ({\n                read: ago(t: r._time) + \" ago\",\n                absorption_enabled:\n                    if not exists r.absorption_enabled then\n                        \"\"\n                    else if r.absorption_enabled > 0.5 then\n                        \"on\"\n                    else\n                        \"off\",\n                absorption_target_hours:\n                    if exists r.absorption_target_hours then hours(v: r.absorption_target_hours) else \"\",\n                absorption_charger_hours:\n                    if exists r.absorption_charger_hours then hours(v: r.absorption_charger_hours) else \"\",\n                absorption_in_sync:\n                    if exists r.absorption_in_sync then yes(v: r.absorption_in_sync) else \"\",\n                absorption_last_result:\n                    if not exists r.absorption_last_result then\n                        \"\"\n                    else if r.absorption_last_result == 1.0 then\n                        \"written\"\n                    else if r.absorption_last_result == 0.0 then\n                        \"failed\"\n                    else if r.absorption_last_result == -1.0 then\n                        \"refused\"\n                    else if r.absorption_last_result == -2.0 then\n                        \"skipped\"\n                    else\n                        string(v: r.absorption_last_result),\n                absorption_reason: if exists r.absorption_reason then r.absorption_reason else \"\",\n                absorption_last_request_age_s:\n                    if exists r.absorption_last_request_age_s then\n                        string(v: int(v: math.floor(x: r.absorption_last_request_age_s / 60.0))) + \" min ago\"\n                    else\n                        \"\",\n            }),\n    )\n"
+            }
+          ],
+          "timeFormat": "",
+          "decimalPlaces": 0,
+          "enforceDecimals": true,
+          "colors": [
+            {
+              "name": "laser",
+              "type": "text",
+              "hex": "#00C9FF"
+            }
+          ],
+          "tableOptions": {
+            "verticalTimeAxis": true,
+            "wrapping": "truncate",
+            "fixFirstColumn": false,
+            "sortBy": "read"
+          },
+          "fieldOptions": [
+            {
+              "fieldName": "read",
+              "displayName": "read",
+              "visible": true
+            },
+            {
+              "fieldName": "absorption_enabled",
+              "displayName": "manager",
+              "visible": true
+            },
+            {
+              "fieldName": "absorption_target_hours",
+              "displayName": "target",
+              "visible": true
+            },
+            {
+              "fieldName": "absorption_charger_hours",
+              "displayName": "charger",
+              "visible": true
+            },
+            {
+              "fieldName": "absorption_in_sync",
+              "displayName": "in step",
+              "visible": true
+            },
+            {
+              "fieldName": "absorption_last_result",
+              "displayName": "last result",
+              "visible": true
+            },
+            {
+              "fieldName": "absorption_reason",
+              "displayName": "reason",
+              "visible": true
+            },
+            {
+              "fieldName": "absorption_last_request_age_s",
+              "displayName": "request",
+              "visible": true
+            }
+          ]
+        },
+        {
+          "name": "Battery volts",
+          "xPos": 0,
+          "yPos": 8,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -343,7 +414,7 @@
         {
           "name": "Charge current",
           "xPos": 4,
-          "yPos": 6,
+          "yPos": 8,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -390,7 +461,7 @@
         {
           "name": "Charge power",
           "xPos": 8,
-          "yPos": 6,
+          "yPos": 8,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -437,7 +508,7 @@
         {
           "name": "Panel volts",
           "xPos": 0,
-          "yPos": 9,
+          "yPos": 11,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -484,7 +555,7 @@
         {
           "name": "Panel current",
           "xPos": 4,
-          "yPos": 9,
+          "yPos": 11,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -531,7 +602,7 @@
         {
           "name": "Panel power",
           "xPos": 8,
-          "yPos": 9,
+          "yPos": 11,
           "width": 4,
           "height": 3,
           "kind": "Xy",
@@ -578,7 +649,7 @@
         {
           "name": "Yield by day",
           "xPos": 0,
-          "yPos": 12,
+          "yPos": 14,
           "width": 12,
           "height": 3,
           "kind": "Xy",

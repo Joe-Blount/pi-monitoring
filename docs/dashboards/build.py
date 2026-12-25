@@ -1533,6 +1533,77 @@ VICTRON_SETTINGS_COLUMNS = [
     ("cfg_write_result", "write result"),
 ]
 
+VICTRON_ABSORPTION = """\
+// The charger's absorption time as the downstairs controller manages it,
+// every column from its newest publish in the last ten minutes. "manager" is
+// off while it is switched off. "target" is the time it wants, "charger" the
+// time the charger reads, and "in step" whether they agree. "last result" is
+// what came of the last request the charger's reader handled. "reason" says
+// why the target is what it is, or why the manager does nothing. "request"
+// is how long ago the request on file was left. "read" is how long ago the
+// controller published.
+
+import "math"
+
+ago = (t) => string(v: duration(v: (int(v: now()) - int(v: t)) / 1000000000 * 1000000000))
+yes = (v) => if v > 0.5 then "yes" else "no"
+hours = (v) => string(v: math.round(x: v * 100.0) / 100.0) + " h"
+
+""" + chins_control_newest(
+    ["absorption_enabled", "absorption_target_hours",
+     "absorption_charger_hours", "absorption_in_sync",
+     "absorption_last_result", "absorption_reason",
+     "absorption_last_request_age_s"]) + """\
+    |> map(
+        fn: (r) =>
+            ({
+                read: ago(t: r._time) + " ago",
+                absorption_enabled:
+                    if not exists r.absorption_enabled then
+                        ""
+                    else if r.absorption_enabled > 0.5 then
+                        "on"
+                    else
+                        "off",
+                absorption_target_hours:
+                    if exists r.absorption_target_hours then hours(v: r.absorption_target_hours) else "",
+                absorption_charger_hours:
+                    if exists r.absorption_charger_hours then hours(v: r.absorption_charger_hours) else "",
+                absorption_in_sync:
+                    if exists r.absorption_in_sync then yes(v: r.absorption_in_sync) else "",
+                absorption_last_result:
+                    if not exists r.absorption_last_result then
+                        ""
+                    else if r.absorption_last_result == 1.0 then
+                        "written"
+                    else if r.absorption_last_result == 0.0 then
+                        "failed"
+                    else if r.absorption_last_result == -1.0 then
+                        "refused"
+                    else if r.absorption_last_result == -2.0 then
+                        "skipped"
+                    else
+                        string(v: r.absorption_last_result),
+                absorption_reason: if exists r.absorption_reason then r.absorption_reason else "",
+                absorption_last_request_age_s:
+                    if exists r.absorption_last_request_age_s then
+                        string(v: int(v: math.floor(x: r.absorption_last_request_age_s / 60.0))) + " min ago"
+                    else
+                        "",
+            }),
+    )
+"""
+
+VICTRON_ABSORPTION_COLUMNS = [
+    ("read", "read"), ("absorption_enabled", "manager"),
+    ("absorption_target_hours", "target"),
+    ("absorption_charger_hours", "charger"),
+    ("absorption_in_sync", "in step"),
+    ("absorption_last_result", "last result"),
+    ("absorption_reason", "reason"),
+    ("absorption_last_request_age_s", "request"),
+]
+
 VICTRON_DAILY = """\
 // The controller's yield by local day, from its lifetime total, the way the
 // daily energy query works out solar_wh. Each day is drawn from its midnight
@@ -1591,13 +1662,15 @@ def build_victron():
                                    VICTRON_STATUS_COLUMNS)),
         (0, 4, 12, 2, status_table("Charge settings", VICTRON_SETTINGS,
                                    "cfg_battery_type", VICTRON_SETTINGS_COLUMNS)),
-        (0, 6, 4, 3, xy("Battery volts", victron_graph("battery_volts"), "V")),
-        (4, 6, 4, 3, xy("Charge current", victron_graph("battery_amps"), "A")),
-        (8, 6, 4, 3, xy("Charge power", victron_graph("battery_watts"), "W")),
-        (0, 9, 4, 3, xy("Panel volts", victron_graph("pv_volts"), "V")),
-        (4, 9, 4, 3, xy("Panel current", victron_graph("pv_amps"), "A")),
-        (8, 9, 4, 3, xy("Panel power", victron_graph("pv_watts"), "W")),
-        (0, 12, 12, 3, xy("Yield by day", VICTRON_DAILY, "kWh")),
+        (0, 6, 12, 2, status_table("Absorption manager", VICTRON_ABSORPTION,
+                                   "read", VICTRON_ABSORPTION_COLUMNS)),
+        (0, 8, 4, 3, xy("Battery volts", victron_graph("battery_volts"), "V")),
+        (4, 8, 4, 3, xy("Charge current", victron_graph("battery_amps"), "A")),
+        (8, 8, 4, 3, xy("Charge power", victron_graph("battery_watts"), "W")),
+        (0, 11, 4, 3, xy("Panel volts", victron_graph("pv_volts"), "V")),
+        (4, 11, 4, 3, xy("Panel current", victron_graph("pv_amps"), "A")),
+        (8, 11, 4, 3, xy("Panel power", victron_graph("pv_watts"), "W")),
+        (0, 14, 12, 3, xy("Yield by day", VICTRON_DAILY, "kWh")),
     ]
     return dashboard(
         "blind1-victron", "Blind1: Victron",

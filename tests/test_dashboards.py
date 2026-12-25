@@ -202,10 +202,25 @@ def test_the_chins_push_columns_come_from_one_publish():
 
 
 def test_the_victron_dashboard_reads_only_fields_the_controller_publishes():
+    """The charge controller's cells read its fields. The absorption manager
+    table reads the load controller, and only the fields it publishes."""
+    from monitoring.control import absorption
     from monitoring.drivers import vedirect
     from tests.test_node_files import known_driver_fields
     settings = {field for field, *_ in vedirect.SETTINGS}
-    _assert_reads_only(VICTRON, set(known_driver_fields()["vedirect"]) | settings)
+    _assert_reads_only(
+        VICTRON, set(known_driver_fields()["vedirect"]) | settings,
+        extra={"Absorption manager": set(absorption.PUBLISHED_FIELDS)})
+
+
+def test_the_victron_absorption_manager_table_reads_the_load_controller():
+    charts = {chart["name"]: chart for chart in _charts(VICTRON)}
+    text = charts["Absorption manager"]["queries"][0]["query"]
+    assert 'r.device == "control"' in text
+    assert 'r.device == "mppt"' not in text
+    from monitoring.control import absorption
+    for field in absorption.PUBLISHED_FIELDS:
+        assert 'r._field == "%s"' % field in text, field
 
 
 def test_the_sok_dashboard_reads_only_fields_the_packs_publish():
