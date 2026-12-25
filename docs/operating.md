@@ -278,7 +278,8 @@ sudo control balance status
 
 The page shows a Top balance box. It gives the last top balance, whether one
 is due, the highest cell and the spread, and the time left in a hold. Its
-button starts or stops the push. Each load the push holds back says so.
+button starts or stops the push. When no balance is due, the box says so
+beside the start button. Each load the push holds back says so.
 
 While the push runs:
 
@@ -293,13 +294,35 @@ The push ends at the first of these:
   ends when the controller starts again.
 - An operator stops it.
 
+A push started while the cells still hold at the top after a completed hold
+ends on the next pass. The controller records that time as the last top
+balance again. This also ends a push when the clock stepped back between its
+start and the hold.
+
 The push only reduces load. The controller decides each load as it does
 without the push. The floor, the tiers, the low-battery guard, the overrides
 and the minimum times all apply. Then the push turns off a load that its limit
-does not let run at that time. It never turns a load on. An override cannot
-bring back a load that the push holds back. A load the push turns off gets
-past its minimum run time, as a force off does. A load the push lets run does
-not get past its minimum off time.
+does not let run at that time. A load the push turns off gets past its minimum
+run time, as a force off does. A load the push lets run does not get past its
+minimum off time.
+
+That rule holds on each pass: a pass with the push never turns on a load that
+the same pass without it keeps off. Over hours the minimum times carry the
+push's effect from pass to pass. A load that the push let come on can stay on
+for up to its minimum run time. A load that the push turned off early can come
+back up to its minimum off time sooner than it would without the push.
+
+Overrides during the push:
+
+- A force on of the recorder still runs it. A force on gets past auto off,
+  and the push limits only the cameras.
+- The cameras that the push limits ignore a force on. A force on, a minimum,
+  or a pin at a level that runs them more than the push's level runs them no
+  more than the push lets them: the far cameras stay off, and the near
+  cameras run at dawn and dusk only. The page shows a notice when it saves
+  such an override, and beside the override while the push runs.
+- A force off, a limit, or a pin at the push's level or deeper applies as it
+  does without the push.
 
 The push does not change the overrides or the auto off box. When the push
 ends, the switches file applies as it stands:
@@ -321,12 +344,24 @@ a running push holds: the far cameras stay off, as a force off does. The
 dawn and dusk hours of the near cameras need the clock, so they are not
 applied then. Stopping a push is always allowed.
 
-The Chins dashboard shows the last top balance, the days since, whether one
-is due, the push and its hours left, the time left in the hold, and the
-highest cell and the spread against 3.50 V and 10 mV.
+The end time cannot be judged on a clock that is not trusted. So the
+controller also counts how long the clock has been untrusted without a break
+since the controller started. When that reaches 5 days, the push ends and
+holds nothing back. No top balance is recorded then. A trusted pass starts
+the count again, and so does a restart of the controller.
 
-The controller does not write to the charge controller. To reach the top, the
-charge controller's absorption must hold the pack at the top long enough.
+The record of a top balance goes to the card before the controller's state.
+If the card refuses the record, or the controller stops between the two, a
+restart does not take the hold as completed. The hold starts again, and the
+next one records the balance.
+
+The Chins dashboard shows the last top balance, the days since, whether one
+is due, the push with its end and its hours left, the time left in the hold,
+and the highest cell and the spread against 3.50 V and 10 mV.
+
+The push does not write to the charge controller. To reach the top, the
+charge controller's absorption must hold the pack at the top long enough. See
+"The charger's absorption time".
 
 ## A reboot keeps the floor and tier latches
 
@@ -698,12 +733,14 @@ them into Cloud with one command, see "Deploy the built dashboards" below.
   a front end chip error, switches locked), the cells it is balancing, and
   how long ago it last answered. A switch reading OFF while an alarm shows
   is the pack protecting itself. The rows below it are top balance, as the
-  downstairs controller judges it: the last top balance in the browser's
-  time, whether one is due, the push to top balance and its hours left, the
-  time left in the hold, and the highest cell and the spread against 3.50 V
-  and 10 mV. These read the controller's newest figures in the last ten
-  minutes, so they are empty while it is not publishing. See "Top balance
-  for the Chins pack".
+  downstairs controller judges it: the last top balance and the end of the
+  push in the browser's time, whether one is due, the push to top balance and
+  its hours left, the time left in the hold, and the highest cell and the
+  spread against 3.50 V and 10 mV. These read the controller's newest figures
+  in the last ten minutes, so they are empty while it is not publishing. The
+  Top balance table takes every column from the same publish. Its "hold
+  left" says "done" once a hold has completed and still stands. See "Top
+  balance for the Chins pack".
 - [blind1-victron.json](dashboards/blind1-victron.json): the blind's charge
   controller. The top row is the newest reading in the last ten minutes. The
   controller reports every thirty seconds, so an empty cell means it
@@ -1486,7 +1523,8 @@ the point with no `load` tag:
 | `balance_days_since` | The days since the last top balance. Absent while none is recorded or the clock is not trusted. |
 | `balance_due` | `1.0` when a top balance is due: the last one is more than 15 days ago, or none is recorded. Absent while the clock is not trusted, unless none is recorded. |
 | `balance_target_met` | `1.0` when the newest fresh reading has the highest cell at the target or above and the spread under its limit. `0.0` otherwise. |
-| `hold_remaining_s` | The seconds the cells still have to hold at the target. `0.0` when no hold runs, and once the running one has completed. |
+| `hold_remaining_s` | The seconds the cells still have to hold at the target. `0.0` when no hold runs, and once the running one has completed. `balance_hold_done` tells the two apart. |
+| `balance_hold_done` | `1.0` while a completed hold still stands: no failing reading, no gap and no untrusted pass since it completed. `0.0` otherwise. |
 | `balance_cell_max_volts`, `balance_cell_spread_volts` | The highest cell and the spread, in volts, as the controller read them. Absent without a fresh reading. |
 | `push_active` | `1.0` while the push to top balance runs. |
 | `push_ends_at` | The epoch seconds at which the push ends on its own. Absent while no push runs. |

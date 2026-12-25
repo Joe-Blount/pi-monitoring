@@ -1327,9 +1327,9 @@ def _apply_push(decision, spec, level, now, suns, clock_trusted):
 
     `level` is the level the push holds the load to at most, or None for
     off. A load the decision runs is turned off when the push's level does
-    not let it run at that moment, and is otherwise left exactly as it was. So the push
-    can only take a load off, never put one on, whatever the battery, the
-    operator's switches and the timers decided.
+    not let it run at that moment, and is otherwise left exactly as it was.
+    So on each pass the push can only take a load off, never put one on,
+    whatever the battery, the operator's switches and the timers decided.
 
     Returns the decision and whether the push turned it off. A load the push
     turns off gets past its minimum run time, as a force off does.
@@ -1466,15 +1466,21 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
                 follows = spec["auto_off"]["follows"]
                 followed = {follow: new_state.get(follow)
                             or state.get(follow) for follow in follows}
-                # The hours the loads it follows hold, the push's limits
-                # among them.
-                hours = switches if push is None else balance.merge(
-                    switches, push, specs, local_now, clock_trusted)
-                window = auto_off_window(
-                    spec, specs, followed,
-                    _followed_switches(hours, follows, followed, blocked,
-                                       charge_known),
-                    local_now, suns)
+                hours = _followed_switches(switches, follows, followed,
+                                           blocked, charge_known)
+                if push is not None:
+                    # The hours the loads it follows hold, the push's limits
+                    # among them. Laid over the overrides the guard leaves,
+                    # at the level the battery has put each load.
+                    enabled = switches.get("shedding_enabled", True)
+                    hours = balance.merge(
+                        hours, push, specs, local_now, clock_trusted,
+                        depths={follow: _depth(
+                            (held or {}).get("latched") or {})
+                            if enabled else 0
+                            for follow, held in followed.items()})
+                window = auto_off_window(spec, specs, followed, hours,
+                                         local_now, suns)
                 if window is not None:
                     decision = decision._replace(
                         connected=False, reason_code=AUTO_OFF,

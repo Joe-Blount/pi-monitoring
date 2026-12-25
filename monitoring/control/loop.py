@@ -182,8 +182,17 @@ class Loop:
         self._balance_failing = False
         self._push_status_failing = False
         self._push_failing = False
-        # A stored push this pass found ended, to take out of the file.
+        # A stored push this pass found ended, to take out of the file, and
+        # whether top balance ended it.
         self._push_ended = None
+        self._push_reached = False
+        # The stored push a standing hold has recorded a balance for, so it
+        # is recorded once for each push.
+        self._renewed_for = None
+        # When this process first found the clock untrusted, on the monotonic
+        # clock, or None while it is trusted. A push is not held for longer
+        # than its longest by a clock that stays untrusted.
+        self._untrusted_since = None
         self.started = self._monotonic()
         self.passes = 0
         #: The level this process has driven on each pin. Not the stored
@@ -294,11 +303,13 @@ class Loop:
         if persist and self._runway is not None:
             self._watch_runway(readings, local_now, suns)
         if persist:
+            # The last top balance goes to the card before the state that
+            # says its hold completed. See Tracker.restore.
+            self._save_balance()
             self._keep("the loop state", files.write_state, self.state,
                        self._state_path, boot=self._boot)
             self._save_persisted()
             self._save_latches()
-            self._save_balance()
             self._end_stored_push(switches)
             self._publish_state(decisions, local_now, mono_now, verdict)
             if verdict.trusted:
@@ -379,24 +390,55 @@ class Loop:
         again. A failure to work out the push leaves no push in force: it
         only ever reduces load, so dropping it adds no risk the rules
         without it do not already take.
+
+        A completed hold that still stands ends a running push: the cells
+        are at top balance, so the time is recorded again. That covers a
+        push started after the hold completed, and a clock that stepped back
+        between the start and the hold.
         """
         self._balance_fields = {}
         self._push_ended = None
+        self._push_reached = False
+        trusted = verdict.trusted
+        if trusted:
+            self._untrusted_since = None
+        elif self._untrusted_since is None:
+            self._untrusted_since = mono_now
         if self._balance is None:
             return None
         tracker = self._balance
-        trusted = verdict.trusted
         now = local_now.timestamp()
         wall = now if trusted else None
         try:
             tracker.observe(mono_now, wall, readings)
-            self._balance_fields = tracker.fields(wall)
-            self._balance_failing = False
+            observed = True
         except Exception as exc:
-            tracker.lost()
-            if not self._balance_failing:
-                sys.stderr.write("top balance: %s\n" % exc)
-            self._balance_failing = True
+            observed = False
+            self._tracker_failed(exc)
+        limits, pushed = self._work_out_push(switches, mono_now, now,
+                                             trusted)
+        if observed:
+            # Read once the push is worked out, since ending one can record
+            # a balance.
+            try:
+                self._balance_fields = tracker.fields(wall)
+                self._balance_failing = False
+            except Exception as exc:
+                self._tracker_failed(exc)
+        self._balance_fields.update(pushed)
+        return limits
+
+    def _tracker_failed(self, exc):
+        """Forget the hold, and report the failure once."""
+        self._balance.lost()
+        if not self._balance_failing:
+            sys.stderr.write("top balance: %s\n" % exc)
+        self._balance_failing = True
+
+    def _work_out_push(self, switches, mono_now, now, trusted):
+        """Where the stored push stands. Returns its limits for the
+        decision while it runs, or None, and its published fields."""
+        tracker = self._balance
         try:
             pushing = tracker.spec["push"]
             stored = switches.get("balance_push")
@@ -407,20 +449,29 @@ class Loop:
                 if stored is not None and trusted:
                     self._push_ended = stored
             else:
+                untrusted_for = (None if trusted
+                                 else mono_now - self._untrusted_since)
                 state, end = balance.push_status(
-                    stored, tracker.last, now, trusted, pushing["longest"])
+                    stored, tracker.last, now, trusted, pushing["longest"],
+                    untrusted_for=untrusted_for)
+                if state == balance.RUNNING and tracker.standing and trusted:
+                    if self._renewed_for != stored:
+                        tracker.renew(now)
+                        self._renewed_for = stored
+                    state = balance.REACHED
                 if state in (balance.EXPIRED, balance.REACHED):
                     self._push_ended = stored
-            self._balance_fields.update(
-                balance.push_fields(state, end, now, trusted))
+                    self._push_reached = state == balance.REACHED
+            fields = balance.push_fields(state, end, now, trusted)
             self._push_status_failing = False
             if state == balance.RUNNING:
-                return balance.push_limits(pushing, end)
+                return balance.push_limits(pushing, end), fields
+            return None, fields
         except Exception as exc:
             if not self._push_status_failing:
                 sys.stderr.write("push to top balance: %s\n" % exc)
             self._push_status_failing = True
-        return None
+            return None, {}
 
     def _save_balance(self):
         """Write the last top balance to the card when it differs from what
@@ -456,12 +507,9 @@ class Loop:
         ended = self._push_ended
         if ended is None:
             return
-        if self._balance_path and self._balance.spec["push"] is not None:
-            saved = self._balance_saved
-            reached = (self._balance.last is not None
-                       and self._balance.last >= ended["started_epoch"])
-            if reached and (saved is None or saved < ended["started_epoch"]):
-                return
+        if (self._push_reached and self._balance_path
+                and self._balance_saved != self._balance.last):
+            return
         try:
             if self._end_push(ended) is False:
                 raise OSError("the switches file cannot be read")

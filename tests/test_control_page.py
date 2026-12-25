@@ -922,7 +922,8 @@ def test_starting_the_push_from_the_page_stores_it(balancing):
     _, text = request(server, "GET", "/")
     assert "<b>Push to top balance is on</b>" in text
     assert "<button name=state value=stop>Stop the push</button>" in text
-    assert "Held back by the push to top balance until it ends." in text
+    assert ("Held back by the push to top balance until it ends: limited "
+            "to day only (on 05:00 to 22:00, off at night).") in text
 
 
 def test_stopping_the_push_from_the_page_removes_it(balancing):
@@ -982,3 +983,67 @@ def test_the_page_shows_the_last_balance_and_the_cells(balancing):
     assert "Highest cell <b>3.512 V</b>, spread <b>7 mV</b>" in text
     assert "at least 3.50 V and under 10 mV, for 2 h 00 min" in text
     assert "Holding at the top: 30 min to go." in text
+
+
+def test_a_force_on_saved_during_a_push_says_the_push_holds_the_load(
+        balancing):
+    server, paths = balancing
+    request(server, "POST", "/balance", {"state": "start"})
+    status, text = request(server, "POST", "/force",
+                           {"load": "cameras", "state": "on", "for": "1h"})
+    assert status == 200
+    cut = ("The push to top balance holds cameras to day only (on 05:00 to "
+           "22:00, off at night) until it ends. This override runs it no "
+           "more than that until then.")
+    assert cut in text
+    assert switches(paths)["loads"]["cameras"]["force"] == "on"
+    _, text = request(server, "GET", "/")
+    assert "<div class=notice>%s</div>" % cut in text
+
+
+@pytest.mark.parametrize("form, stopped", [
+    ({"state": "off", "for": "1h"}, False),
+    ({"state": "on", "for": "1h"}, True)])
+def test_an_override_the_push_does_not_cut_is_saved_without_a_notice(
+        balancing, form, stopped):
+    server, _ = balancing
+    request(server, "POST", "/balance", {"state": "start"})
+    if stopped:
+        request(server, "POST", "/balance", {"state": "stop"})
+    status, _ = request(server, "POST", "/force", dict(form, load="cameras"))
+    assert status == 303
+    _, text = request(server, "GET", "/")
+    assert "The push to top balance holds cameras" not in text
+
+
+def test_a_cap_saved_during_a_push_has_no_notice(balancing):
+    server, _ = balancing
+    request(server, "POST", "/balance", {"state": "start"})
+    status, _ = request(server, "POST", "/band",
+                        {"load": "cameras", "mode": "at_most", "level": "1",
+                         "for": "1h"})
+    assert status == 303
+
+
+def test_start_offered_while_no_balance_is_due_says_so(balancing):
+    server, paths = balancing
+    files.write_balance(time.time() - 2 * 86400, paths.balance)
+    _, text = request(server, "GET", "/")
+    assert "Not due yet." in text
+    assert "No top balance is due yet." in text
+    files.write_balance(time.time() - 20 * 86400, paths.balance)
+    _, text = request(server, "GET", "/")
+    assert "No top balance is due yet." not in text
+
+
+def test_the_page_says_when_a_completed_hold_still_stands(balancing):
+    server, paths = balancing
+    files.write_json(paths.published, {
+        "fields": {"passes": 1.0, "balance_cell_max_volts": 3.512,
+                   "balance_cell_spread_volts": 0.007,
+                   "hold_remaining_s": 0.0, "balance_hold_done": 1.0},
+        "boot_id": BOOT, "monotonic": files.monotonic(),
+        "loads": {"cameras": {"powered": 1.0, "reason": "all tiers clear"}}})
+    _, text = request(server, "GET", "/")
+    assert "The cells held at the top for the whole hold" in text
+    assert "Holding at the top" not in text

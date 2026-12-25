@@ -1476,6 +1476,8 @@ def _push(where, raw, loads, longest_shed):
         if not (loads.get(name) or {}).get("auto_off"):
             _fail(where, "auto_off names %r, which is not an enabled load "
                          "with an auto_off block" % (name,))
+        if auto.count(name) > 1:
+            _fail(where, "auto_off names %r more than once" % (name,))
     if not limit and not auto:
         _fail(where, "needs a limit or an auto_off, or it holds nothing back")
     return {"longest": longest, "limit": limit, "auto_off": list(auto)}

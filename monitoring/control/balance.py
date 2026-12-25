@@ -28,6 +28,11 @@ of passing readings records one balance however long it lasts. A balance is
 due when the last one is more than BALANCE_INTERVAL_DAYS days ago, or none is
 recorded.
 
+The record goes to the card before the loop state that says the hold
+completed. A hold that a restart finds completed counts as completed only
+when the balance it recorded is the one on the card. Otherwise the record
+was lost, so the hold starts again and the next one records it.
+
 The push to top balance
 -----------------------
 An operator can start a push. While it runs, the loads its block names are
@@ -46,9 +51,17 @@ time, as a force off does. A load the push lets run waits out its minimum off
 time as it would without the push. The loads named for auto off go off with
 the loads they follow, whose hours are read with the push's limits.
 
+That holds for each pass, not for a whole day. The timers carry the push's
+effect from one pass to the next: a load the push let come on can be held on
+for up to its minimum run time, and a load the push took off early can come
+back up to its minimum off time sooner than it would have without the push.
+
 While the clock is not trusted, a limit to a level whose hours need the clock
 lets the load run, since those hours cannot be placed, and a limit to off
-still holds, as a force off does.
+still holds, as a force off does. The end time is not judged either, so the
+loop also counts how long the clock has been untrusted without a break in
+its own process. Once that reaches the push's longest, the push ends and
+holds nothing back, and no balance is recorded.
 
 The push never writes the switches it is laid over. When it ends, the
 switches apply again as they stand: an override still in force binds again,
@@ -56,7 +69,10 @@ one that reached its end during the push has gone, one set during the push
 stands, and auto off is as its box says.
 
 A push ends at the first of these: top balance is recorded at or after its
-start, it reaches its end time, or an operator stops it. Its start and its end
+start, it reaches its end time, or an operator stops it. A push started while
+a completed hold still stands ends on the next pass: the cells are at top
+balance, so that time is recorded again. The same holds when the clock
+stepped back between the start and the hold. Its start and its end
 time are kept in the switches file on the card, and whether it runs is worked
 out again on every pass from that and the last top balance, so a restart
 cannot lose it or leave it half applied.
@@ -98,9 +114,9 @@ NONE, RUNNING, EXPIRED, REACHED = "none", "running", "expired", "reached"
 #: push_fields.
 PUBLISHED_FIELDS = (
     "last_balance_time", "balance_days_since", "balance_due",
-    "balance_target_met", "hold_remaining_s", "balance_cell_max_volts",
-    "balance_cell_spread_volts", "push_active", "push_ends_at",
-    "push_hours_left",
+    "balance_target_met", "hold_remaining_s", "balance_hold_done",
+    "balance_cell_max_volts", "balance_cell_spread_volts", "push_active",
+    "push_ends_at", "push_hours_left",
 )
 
 _DAY = 86400.0
@@ -166,22 +182,33 @@ class Tracker:
 
     def snapshot(self):
         """What a restart of the loop within one boot keeps, for the state
-        file. The stamps are on the monotonic clock."""
+        file. The stamps are on the monotonic clock. `last` is the top
+        balance a completed hold recorded."""
         return {"since": self._since, "seen": self._seen,
-                "stamp": self._stamp, "done": self._done}
+                "stamp": self._stamp, "done": self._done, "last": self.last}
 
     def restore(self, held):
         """Take back what `snapshot` returned. A record that does not hold
-        together is ignored, and the hold starts afresh."""
+        together is ignored, and the hold starts afresh.
+
+        A completed hold comes back as completed only when the balance it
+        recorded is the one on the card, which this tracker was made with.
+        Otherwise that balance never reached the card, so the hold counts as
+        not completed and starts again, and the next one records it.
+        """
         if not isinstance(held, dict):
             return
         since, seen = _epoch(held.get("since")), _epoch(held.get("seen"))
         if (since is None) != (seen is None) or (
                 since is not None and seen < since):
             return
+        done = held.get("done") is True and since is not None
+        if done and (self.last is None
+                     or _epoch(held.get("last")) != self.last):
+            return
         self._since, self._seen = since, seen
         self._stamp = _epoch(held.get("stamp"))
-        self._done = held.get("done") is True and since is not None
+        self._done = done
 
     def _reading(self, readings):
         """The pack's reading: (usable, cell_max, spread, taken)."""
@@ -240,6 +267,20 @@ class Tracker:
         """Whether a hold is running and has not yet completed."""
         return self._since is not None and not self._done
 
+    @property
+    def standing(self):
+        """Whether a hold has completed and nothing has broken it since: no
+        failing reading, no gap, no pass on an untrusted clock."""
+        return self._done
+
+    def renew(self, wall):
+        """Record `wall`, a trusted wall time, as the last top balance again,
+        while a completed hold still stands. Returns whether it did."""
+        if not self._done or _epoch(wall) is None:
+            return False
+        self.last = float(wall)
+        return True
+
     def remaining(self):
         """Seconds the hold still needs, 0 when no hold is running or the
         running one has completed."""
@@ -255,9 +296,14 @@ class Tracker:
         it, and whether one is due, need the clock, so they are absent while
         it is not trusted, except that a balance is always due while none is
         recorded. The cells are absent without a fresh reading.
+
+        `hold_remaining_s` is 0 both while no hold runs and once the running
+        one has completed. `balance_hold_done` tells the two apart: 1 while a
+        completed hold still stands.
         """
         out = {"balance_target_met": 1.0 if self.met else 0.0,
-               "hold_remaining_s": float(self.remaining())}
+               "hold_remaining_s": float(self.remaining()),
+               "balance_hold_done": 1.0 if self._done else 0.0}
         if self.cell_max is not None:
             out["balance_cell_max_volts"] = float(self.cell_max)
             out["balance_cell_spread_volts"] = float(self.spread)
@@ -286,15 +332,20 @@ def push_entry(value):
     return {"started_epoch": started, "expires_epoch": expires}
 
 
-def push_status(entry, last_balance_time, now, trusted, longest):
+def push_status(entry, last_balance_time, now, trusted, longest,
+                untrusted_for=None):
     """Where a stored push stands: (state, end).
 
     `state` is NONE with nothing stored, REACHED once top balance is recorded
     at or after its start, EXPIRED once a trusted clock reaches its end, and
     RUNNING otherwise. `end` is its end time, which is never more than
-    `longest` after its start, however the file was edited. While the clock
-    is not trusted a push is not expired, since its end cannot be placed, so
-    it keeps holding load back.
+    `longest` after its start, however the file was edited.
+
+    While the clock is not trusted the end cannot be placed, so the end time
+    does not expire a push. `untrusted_for` is how long the clock has been
+    untrusted without a break, in seconds on the monotonic clock, or None.
+    Once that reaches `longest`, the push has run at least that long, and it
+    is EXPIRED.
     """
     entry = push_entry(entry)
     if entry is None:
@@ -305,6 +356,9 @@ def push_status(entry, last_balance_time, now, trusted, longest):
     if last is not None and last >= started:
         return REACHED, end
     if trusted and now >= end:
+        return EXPIRED, end
+    if (not trusted and untrusted_for is not None
+            and untrusted_for >= float(longest)):
         return EXPIRED, end
     return RUNNING, end
 
@@ -360,14 +414,36 @@ def _no_more(entry, limit, tiers, now, clock_trusted):
             and level >= limit)
 
 
-def merge(switches, push, specs, now, clock_trusted):
+def _raised(entry, depth, tiers, now, clock_trusted):
+    """The level an operator's override in force holds a load at, whatever
+    the battery does, or None: 0 for a force on, the level for a level held
+    exactly, and the level for a minimum while the battery's level `depth`
+    is deeper than it."""
+    if not isinstance(entry, dict) or not _live(entry, now, clock_trusted):
+        return None
+    force = entry.get("force")
+    if force == "on":
+        return 0
+    if force != "level" or not levels.valid(entry.get("level"), tiers):
+        return None
+    level, bound = entry["level"], entry.get("bound", "exactly")
+    if bound == "exactly" or (bound == "at_least" and depth > level):
+        return level
+    return None
+
+
+def merge(switches, push, specs, now, clock_trusted, depths=None):
     """The switches with a running push laid over them, as the hours of the
     loads it limits are read when another load follows them.
 
-    Each load the push limits gets the push's limit, unless the operator's
-    own override already holds it there or below. The push's limit is a cap
-    at a level, or a force off, that ends when the push does. Auto off is on
-    for the loads the push names. The switches given are not changed.
+    `depths` gives each load's level as the battery has put it, 0 for one
+    not given. Each load the push limits is held to what runs it with the
+    push: the operator's own override when it already holds the load at the
+    limit or below; the deeper of the two levels, held exactly, when the
+    override raises the load above the battery's level; and otherwise the
+    push's limit, as a cap at a level, or a force off. Each ends when the
+    push does. Auto off is on for the loads the push names. The switches
+    given are not changed.
 
     The decision itself does not read these: it decides each load as it
     would without the push and then applies the push's limit to what came
@@ -379,11 +455,17 @@ def merge(switches, push, specs, now, clock_trusted):
         if spec is None or "shed_ladder" not in spec:
             continue
         tiers = spec["shed_ladder"]["tiers"]
-        if _no_more(loads.get(name), level, tiers, now, clock_trusted):
+        held = loads.get(name)
+        if _no_more(held, level, tiers, now, clock_trusted):
             continue
         entry = {"expires_epoch": push["ends_epoch"]}
+        raised = _raised(held, (depths or {}).get(name, 0), tiers, now,
+                         clock_trusted)
         if level is None:
             entry["force"] = "off"
+        elif raised is not None:
+            entry.update(force="level", level=max(raised, int(level)),
+                         bound="exactly")
         else:
             entry.update(force="level", level=int(level), bound="at_most")
         loads[name] = entry
@@ -394,13 +476,34 @@ def merge(switches, push, specs, now, clock_trusted):
     return dict(switches, loads=loads, auto_off=auto_off)
 
 
+def cuts(limit, entry):
+    """Whether a push's limit, a level or None for off, runs a load less
+    than an operator's override asks for: a force on, or a minimum or a pin
+    at a level that runs the load more than the limit's. A force off, a cap,
+    and a level at the limit or deeper are not cut."""
+    if not isinstance(entry, dict):
+        return False
+    force = entry.get("force")
+    if force == "on":
+        return True
+    if force != "level" or entry.get("bound", "exactly") == "at_most":
+        return False
+    level = entry.get("level")
+    return limit is None or (isinstance(level, int)
+                             and not isinstance(level, bool)
+                             and level < limit)
+
+
+def limit_words(push, name):
+    """What a push's limit holds one load to, in words."""
+    words = push["limit"][name]["words"]
+    return ("off" if words == "Off"
+            else "limited to " + words[:1].lower() + words[1:])
+
+
 def describe(push):
     """What a push does, in words, one phrase per load."""
-    out = []
-    for name in sorted(push["limit"]):
-        words = push["limit"][name]["words"]
-        out.append("%s %s" % (name, "off" if words == "Off"
-                              else "limited to " + words[:1].lower()
-                              + words[1:]))
+    out = ["%s %s" % (name, limit_words(push, name))
+           for name in sorted(push["limit"])]
     out.extend("%s on auto off" % name for name in push["auto_off"])
     return out
