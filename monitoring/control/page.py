@@ -388,6 +388,17 @@ def _hours_text(seconds):
     return "%d h %02d min" % (hours, rest) if hours else "%d min" % rest
 
 
+def push_cut_words(push, name):
+    """What a page says of an override that a running push cuts back."""
+    if push["limit"][name]["level"] is None:
+        return ("The push to top balance keeps %s off until it ends. This "
+                "override does not run it until then." % name)
+    return ("The push to top balance holds %s to %s until it ends. This "
+            "override runs it no more than that until then."
+            % (name, push["limit"][name]["words"][:1].lower()
+               + push["limit"][name]["words"][1:]))
+
+
 def _balance_section(view, now):
     """When the pack last reached top balance, whether one is due, what the
     cells read, and the push, with its button."""
@@ -425,6 +436,9 @@ def _balance_section(view, now):
         if left > 0:
             parts.append("<div>Holding at the top: %s to go.</div>"
                          % esc(_hours_text(left)))
+        elif view.fields.get("balance_hold_done"):
+            parts.append("<div>The cells held at the top for the whole hold, "
+                         "and still do.</div>")
     else:
         parts.append("<div class=muted>No fresh cell reading from the "
                      "controller.</div>")
@@ -448,6 +462,11 @@ def _balance_section(view, now):
                 "<form method=post action=/balance>Push to top balance is "
                 "<b>off</b>. <button name=state value=start>Start the "
                 "push</button></form>")
+            if (view.trusted and last is not None
+                    and not balance.balance_due(last, now)):
+                parts.append("<div>No top balance is due yet. A push "
+                             "started before one is due still holds load "
+                             "back until the pack reaches one.</div>")
             parts.append("<div class=muted>A push holds back: %s. It ends "
                          "at top balance, or after %s.</div>"
                          % (esc("; ".join(balance.describe(push))),
@@ -523,10 +542,8 @@ def render(view, message=None, notice=None):
            "off" if shedding else "on"))
     now = time.time()
     parts.extend(_balance_section(view, now))
-    pushed = set()
-    if view.push_state == balance.RUNNING:
-        push = view.balance["push"]
-        pushed = set(push["limit"]) | set(push["auto_off"])
+    push = (view.balance["push"] if view.push_state == balance.RUNNING
+            else None)
 
     def choices(durations):
         return "".join("<option>%s</option>" % d for d in durations) + (
@@ -637,9 +654,17 @@ def render(view, message=None, notice=None):
                    esc(" and ".join(rule["follows"])),
                    esc(override._span(rule["min_gap"])), esc(override._span(rule["lead"])),
                    esc(override._span(rule["lead"]))))
-        if name in pushed:
+        if push is not None and name in push["limit"]:
             parts.append("<div class=muted>Held back by the push to top "
-                         "balance until it ends.</div>")
+                         "balance until it ends: %s.</div>"
+                         % esc(balance.limit_words(push, name)))
+            if forced and balance.cuts(push["limit"][name]["level"], entry):
+                parts.append("<div class=notice>%s</div>"
+                             % esc(push_cut_words(push, name)))
+        elif push is not None and name in push["auto_off"]:
+            parts.append("<div class=muted>On auto off while the push to "
+                         "top balance runs. A force on still runs it."
+                         "</div>")
         if lines.why:
             parts.append("<div class=muted>Why: %s</div>" % esc(lines.why))
         if kind == "run":
@@ -889,6 +914,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         expires, longer = override.shorten(
             expires, now, _longest(view, lasting), lasting)
         note = note or longer
+        if view.push_state == balance.RUNNING:
+            # Saved as asked, but the push runs the load less than that
+            # while it lasts. Said, so the override does not look ignored.
+            push = view.balance["push"]
+            if name in push["limit"] and balance.cuts(
+                    push["limit"][name]["level"],
+                    {"force": state, "level": level, "bound": bound}):
+                cut = push_cut_words(push, name)
+                note = cut if note is None else "%s %s" % (note, cut)
 
         if state in override.STATES:
             override.force(name, state, expires, path=path,

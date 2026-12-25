@@ -231,6 +231,60 @@ def test_a_snapshot_that_does_not_hold_together_starts_afresh(held):
     assert not track.holding
 
 
+def test_a_reading_after_a_gap_with_no_pass_between_starts_the_hold_again():
+    """Nothing vouches for the cells across the gap, even when no pass
+    looked during it."""
+    track = tracker()
+    run(track, 0.0, 1.5 * HOUR)
+    back = 1.5 * HOUR + SPEC["stale_after"] + 60
+    track.observe(back, WALL + back, cells(taken=back))
+    assert track.holding and track.remaining() == SPEC["hold"]
+    assert run(track, back + 60, back + 3 * HOUR) == [back + 2 * HOUR]
+
+
+def test_a_completed_hold_comes_back_when_its_balance_is_on_the_card():
+    track = tracker()
+    run(track, 0.0, 2 * HOUR)
+    again = tracker(last=track.last)
+    again.restore(json.loads(json.dumps(track.snapshot())))
+    assert again.standing and not again.holding
+    assert run(again, 2 * HOUR + 60, 6 * HOUR) == []
+    assert again.last == WALL + 2 * HOUR
+
+
+@pytest.mark.parametrize("card", [None, WALL - 20 * DAY])
+def test_a_completed_hold_whose_balance_missed_the_card_starts_again(card):
+    track = tracker(last=card)
+    run(track, 0.0, 2 * HOUR)
+    again = tracker(last=card)
+    again.restore(json.loads(json.dumps(track.snapshot())))
+    assert not again.standing and not again.holding
+    start = 2 * HOUR + 60
+    assert run(again, start, start + 3 * HOUR) == [start + 2 * HOUR]
+    assert again.last == WALL + start + 2 * HOUR
+
+
+def test_a_standing_hold_records_a_balance_again_when_asked():
+    track = tracker()
+    assert track.renew(WALL) is False and track.last is None
+    run(track, 0.0, 2 * HOUR)
+    assert track.standing
+    assert track.renew(WALL + 3 * HOUR) is True
+    assert track.last == WALL + 3 * HOUR
+    later = 2 * HOUR + 60
+    track.observe(later, WALL + later, cells(high=3.40, taken=later))
+    assert not track.standing
+    assert track.renew(WALL + 4 * HOUR) is False
+    assert track.last == WALL + 3 * HOUR
+
+
+def test_a_hold_seen_on_an_untrusted_clock_no_longer_stands():
+    track = tracker()
+    run(track, 0.0, 2 * HOUR)
+    track.observe(2 * HOUR + 60, None, cells(taken=2 * HOUR + 60))
+    assert not track.standing
+
+
 # -- what the tracker publishes ------------------------------------------------
 
 def test_with_none_recorded_a_balance_is_due_and_no_time_is_published():
@@ -275,6 +329,24 @@ def test_with_no_reading_the_cells_are_left_out():
     assert fields["balance_target_met"] == 0.0
 
 
+def test_the_days_since_are_never_below_zero():
+    track = tracker(last=WALL + DAY)
+    track.observe(0.0, WALL, {})
+    assert track.fields(WALL)["balance_days_since"] == 0.0
+
+
+def test_a_completed_hold_is_told_apart_from_no_hold():
+    track = tracker()
+    track.observe(0.0, WALL, {})
+    fields = track.fields(WALL)
+    assert (fields["hold_remaining_s"], fields["balance_hold_done"]) == (
+        0.0, 0.0)
+    run(track, 60.0, 60.0 + 2 * HOUR)
+    fields = track.fields(WALL)
+    assert (fields["hold_remaining_s"], fields["balance_hold_done"]) == (
+        0.0, 1.0)
+
+
 # -- where a push stands -------------------------------------------------------
 
 PUSHED = {"started_epoch": WALL, "expires_epoch": WALL + 5 * DAY}
@@ -306,9 +378,26 @@ def test_a_push_ends_at_a_top_balance_recorded_after_it_started():
                                5 * DAY)[0] == balance.RUNNING
 
 
+def test_a_push_ends_at_a_top_balance_recorded_at_its_start():
+    assert balance.push_status(PUSHED, WALL, WALL + 60, True,
+                               5 * DAY)[0] == balance.REACHED
+
+
 def test_on_an_untrusted_clock_a_push_is_not_expired():
     assert balance.push_status(PUSHED, None, WALL + 30 * DAY, False,
                                5 * DAY)[0] == balance.RUNNING
+
+
+def test_a_push_expires_once_the_clock_has_been_untrusted_for_its_longest():
+    longest = 5 * DAY
+    assert balance.push_status(PUSHED, None, WALL, False, longest,
+                               untrusted_for=longest - 1)[0] == (
+        balance.RUNNING)
+    assert balance.push_status(PUSHED, None, WALL, False, longest,
+                               untrusted_for=longest)[0] == balance.EXPIRED
+    # A trusted clock judges the end time, not the untrusted time.
+    assert balance.push_status(PUSHED, None, WALL + 60, True, longest,
+                               untrusted_for=longest)[0] == balance.RUNNING
 
 
 def test_a_push_never_runs_longer_than_the_longest_however_it_was_written():
@@ -464,6 +553,7 @@ def _changed(**changes):
     (_changed(push={"limit": {"heater": "off"}}), "heater"),
     (_changed(push={"limit": {"cameras_far": False}}), "quotes"),
     (_changed(push={"auto_off": ["cameras_near"]}), "auto_off"),
+    (_changed(push={"auto_off": ["nvr", "nvr"]}), "more than once"),
     (_changed(push={}), "holds nothing back"),
     (_changed(push={"limit": {"cameras_far": "off"}, "longest": "8d"}),
      "longest"),
@@ -565,6 +655,22 @@ def test_the_record_is_written_durably(tmp_path, monkeypatch):
 
 # -- the push in the switches file ---------------------------------------------
 
+def test_the_switches_are_written_durably(tmp_path, monkeypatch):
+    """The push and a force off are both kept across a power cut."""
+    synced = []
+    real = files.os.fsync
+
+    def spy(descriptor):
+        synced.append(descriptor)
+        real(descriptor)
+    monkeypatch.setattr(files.os, "fsync", spy)
+    files.write_json(str(tmp_path / "plain.json"), {"x": 1})
+    plain = len(synced)
+    files.write_switches({"loads": {}, "balance_push": PUSHED},
+                         str(tmp_path / "switches.json"))
+    assert len(synced) == 2 * plain + 1
+
+
 def test_a_stored_push_round_trips_through_the_switches_file(tmp_path):
     path = str(tmp_path / "switches.json")
     files.write_switches({"loads": {}, "balance_push": PUSHED}, path)
@@ -635,12 +741,24 @@ def test_ending_a_push_leaves_a_file_it_cannot_read(tmp_path):
 def test_every_other_change_to_the_switches_keeps_the_push(tmp_path):
     path = str(tmp_path / "switches.json")
     override.start_push(WALL, 5 * DAY, path=path)
-    override.force("cameras_far", "on", WALL - 1, path=path)
-    override.set_shedding(False, path=path)
-    override.set_auto_off("nvr", True, path=path)
-    override.clear_all(path=path)
-    override.prune_expired(WALL, path=path)
-    assert files.read_switches(path)["balance_push"] == PUSHED
+    changes = [
+        lambda: override.force("cameras_far", "on", WALL - 1, path=path),
+        lambda: override.hold_level("cameras_near", 2, WALL + HOUR,
+                                    path=path),
+        lambda: override.clear("cameras_near", path=path),
+        lambda: override.force("cameras_near", "off", WALL + HOUR,
+                               path=path),
+        lambda: override.clear_if_unchanged(
+            files.read_switches(path)["loads"], path=path),
+        lambda: override.clear_lockout("pump", WALL, path=path),
+        lambda: override.set_shedding(False, path=path),
+        lambda: override.set_auto_off("nvr", True, path=path),
+        lambda: override.clear_all(path=path),
+        lambda: override.prune_expired(WALL, path=path),
+    ]
+    for change in changes:
+        change()
+        assert files.read_switches(path)["balance_push"] == PUSHED
 
 
 # -- the push in the decision --------------------------------------------------
@@ -821,6 +939,89 @@ def test_merging_a_push_leaves_the_switches_as_they_were():
     assert switches == before
 
 
+def _level(level, bound, expires=AHEAD):
+    return {"force": "level", "level": level, "bound": bound,
+            "expires_epoch": expires}
+
+
+KEPT = "kept"
+
+
+@pytest.mark.parametrize("name, held, depth, merged", [
+    # The near cameras, limited to level 2.
+    ("cameras_near", None, 0, ("at_most", 2)),
+    ("cameras_near", {"force": "on", "expires_epoch": AHEAD}, 3,
+     ("exactly", 2)),
+    ("cameras_near", {"force": "on", "expires_epoch": 1.0}, 3,
+     ("at_most", 2)),
+    ("cameras_near", {"force": "off", "expires_epoch": AHEAD}, 0, KEPT),
+    ("cameras_near", {"force": "off", "expires_epoch": 1.0}, 0,
+     ("at_most", 2)),
+    ("cameras_near", _level(1, "exactly"), 3, ("exactly", 2)),
+    ("cameras_near", _level(2, "exactly"), 0, KEPT),
+    ("cameras_near", _level(3, "exactly"), 0, KEPT),
+    ("cameras_near", _level(1, "at_least"), 3, ("exactly", 2)),
+    ("cameras_near", _level(1, "at_least"), 1, ("at_most", 2)),
+    ("cameras_near", _level(3, "at_least"), 0, ("at_most", 2)),
+    ("cameras_near", _level(1, "at_most"), 0, ("at_most", 2)),
+    ("cameras_near", _level(3, "at_most"), 0, KEPT),
+    ("cameras_near", _level(3, "at_most", expires=1.0), 0, ("at_most", 2)),
+    # The far cameras, kept off.
+    ("cameras_far", None, 0, ("off",)),
+    ("cameras_far", {"force": "on", "expires_epoch": AHEAD}, 3, ("off",)),
+    ("cameras_far", {"force": "off", "expires_epoch": AHEAD}, 0, KEPT),
+    ("cameras_far", _level(1, "at_least"), 3, ("off",)),
+])
+def test_a_push_is_laid_over_an_override_as_the_load_then_runs(
+        name, held, depth, merged):
+    """The hours another load follows are those the load runs with the push
+    and the override together, at the battery's level."""
+    when = datetime.datetime(2026, 6, 21, 12, tzinfo=ZONE)
+    switches = {"loads": {} if held is None else {name: held}, "auto_off": {}}
+    out = balance.merge(switches, _limits(), SPECS, when, True,
+                        depths={name: depth})
+    entry = out["loads"][name]
+    if merged == KEPT:
+        assert entry == held
+    elif merged == ("off",):
+        assert entry == {"force": "off", "expires_epoch": AHEAD}
+    else:
+        assert entry == _level(merged[1], merged[0])
+
+
+def test_the_recorder_stays_on_while_cameras_forced_on_run_under_a_push():
+    """The near cameras are forced on, the battery has latched all three of
+    their tiers, and it is dawn. The push lets them run, so the recorder
+    that follows them stays on."""
+    switches = {"loads": {"cameras_near": {"force": "on",
+                                           "expires_epoch": AHEAD}},
+                "auto_off": {}}
+    decisions = _decide(switches, 8.0, 6, True, push=_limits())
+    assert decisions["cameras_near"].tier == 3
+    assert decisions["cameras_near"].connected
+    assert not decisions["cameras_far"].connected
+    assert decisions["nvr"].connected, decisions["nvr"].reason
+
+
+@pytest.mark.parametrize("shedding", [True, False])
+def test_under_a_push_the_recorder_is_never_off_while_a_camera_runs(shedding):
+    """Over every operator override, charge and hour, with no timer in play:
+    auto off under the push keeps the recorder off only while every camera
+    it follows is off."""
+    for entry, soc, hour in itertools.product(OPERATOR, CHARGES + (8.0,),
+                                              HOURS):
+        loads = {} if entry is None else {
+            "cameras_near": entry, "cameras_far": entry}
+        switches = {"shedding_enabled": shedding, "loads": loads,
+                    "auto_off": {}}
+        decisions = _decide(switches, soc, hour, True, push=_limits())
+        running = [name for name in ("cameras_near", "cameras_far")
+                   if decisions[name].connected]
+        if running:
+            assert decisions["nvr"].reason_code != decide.AUTO_OFF, (
+                entry, soc, hour, running, decisions["nvr"].reason)
+
+
 # -- the push and the hold in the loop -----------------------------------------
 
 NOON = datetime.datetime(2026, 6, 21, 12, tzinfo=ZONE)
@@ -841,6 +1042,12 @@ class World:
         self.record = str(tmp_path / "top-balance.json")
         self.boot = BOOT
         self.write_balance = files.write_balance
+        self.end_push = None
+
+    def _end_push(self, seen):
+        if self.end_push is not None:
+            return self.end_push(seen)
+        return override.end_push_if_unchanged(seen, path=self.switches)
 
     def machine(self):
         relays = {name: relay.Pretend(load["control_pin"],
@@ -866,9 +1073,7 @@ class World:
                 seen, path=self.switches),
             restore_shedding=lambda: override.set_shedding(
                 True, path=self.switches),
-            balance_path=self.record,
-            end_push=lambda seen: override.end_push_if_unchanged(
-                seen, path=self.switches))
+            balance_path=self.record, end_push=self._end_push)
 
     def advance(self, seconds, reading=True, **fields):
         self.now += datetime.timedelta(seconds=seconds)
@@ -926,9 +1131,9 @@ def test_the_loop_records_a_top_balance_and_writes_it_once(tmp_path,
 def test_the_loop_publishes_only_the_fields_it_names():
     assert set(balance.PUBLISHED_FIELDS) == {
         "last_balance_time", "balance_days_since", "balance_due",
-        "balance_target_met", "hold_remaining_s", "balance_cell_max_volts",
-        "balance_cell_spread_volts", "push_active", "push_ends_at",
-        "push_hours_left"}
+        "balance_target_met", "hold_remaining_s", "balance_hold_done",
+        "balance_cell_max_volts", "balance_cell_spread_volts", "push_active",
+        "push_ends_at", "push_hours_left"}
 
 
 def test_every_published_balance_field_is_named(tmp_path):
@@ -1154,7 +1359,7 @@ def test_on_an_untrusted_clock_a_push_holds_and_nothing_is_recorded(tmp_path):
     machine = world.machine()
     machine.once()
     decisions = passes(world, machine, 3 * HOUR)
-    world.advance(6 * DAY)
+    world.advance(4 * DAY)
     decisions = machine.once()
     assert not decisions["cameras_far"].connected
     assert world.stored_push() is not None
@@ -1182,6 +1387,251 @@ def test_a_push_on_a_node_whose_block_has_no_push_is_taken_out(tmp_path):
     assert world.fields["push_active"] == 0.0
     assert world.stored_push() is None
     assert decisions["cameras_far"].connected
+
+
+def test_a_push_on_a_node_with_no_push_is_kept_until_the_clock_is_trusted(
+        tmp_path):
+    world = World(tmp_path, block={"sources": BLOCK["sources"]},
+                  trusted=False)
+    world.start()
+    machine = world.machine()
+    machine.once()
+    assert world.stored_push() is not None
+    world.trusted = True
+    world.advance(60)
+    machine.once()
+    assert world.stored_push() is None
+
+
+def test_the_record_reaches_the_card_before_the_state_that_completes_it(
+        tmp_path, monkeypatch):
+    world = World(tmp_path)
+    order = []
+    record, state = files.write_balance, files.write_state
+
+    def recorded(*args, **kwargs):
+        order.append("record")
+        return record(*args, **kwargs)
+
+    def stated(*args, **kwargs):
+        order.append("state")
+        return state(*args, **kwargs)
+    monkeypatch.setattr(files, "write_balance", recorded)
+    monkeypatch.setattr(files, "write_state", stated)
+    machine = world.machine()
+    machine.once()
+    passes(world, machine, 2 * HOUR - 60)
+    order.clear()
+    passes(world, machine, 60)
+    assert world.fields["balance_hold_done"] == 1.0
+    assert order == ["record", "state"]
+
+
+def test_a_balance_the_card_refused_is_recorded_after_a_restart(
+        tmp_path, monkeypatch):
+    """The hold completed, the card refused the record, and the service
+    restarted. The restarted loop does not take the hold as completed, so
+    the next hold records the balance."""
+    world = World(tmp_path)
+
+    def refuse(last, path=None):
+        raise OSError("card is read only")
+    monkeypatch.setattr(files, "write_balance", refuse)
+    first = world.machine()
+    first.once()
+    passes(world, first, 2 * HOUR + 120)
+    assert world.fields["balance_hold_done"] == 1.0
+    monkeypatch.undo()
+    second = world.machine()
+    passes(world, second, 60)
+    assert world.fields["balance_hold_done"] == 0.0
+    assert world.fields["hold_remaining_s"] == 2 * HOUR
+    passes(world, second, 2 * HOUR)
+    assert files.read_balance(world.record)["last_balance_time"] == (
+        world.now.timestamp())
+
+
+def test_a_restart_between_the_record_and_the_state_keeps_the_balance(
+        tmp_path):
+    """The process stops after the record reaches the card and before the
+    state and the switches are written. The restarted loop finds the
+    balance on the card and ends the push."""
+    world = World(tmp_path)
+    pushed = world.start()
+    first = world.machine()
+    first.once()
+    passes(world, first, 2 * HOUR - 60)
+    state = world.tmp / "state.json"
+    before = state.read_text()
+    passes(world, first, 60)
+    reached = NOON.timestamp() + 2 * HOUR
+    assert files.read_balance(world.record)["last_balance_time"] == reached
+    state.write_text(before)
+    files.write_switches(dict(files.read_switches(world.switches),
+                              balance_push=pushed), world.switches)
+    world.advance(60)
+    decisions = world.machine().once()
+    assert world.stored_push() is None
+    assert world.fields["push_active"] == 0.0
+    assert world.fields["last_balance_time"] >= reached
+    assert decisions["cameras_far"].connected
+
+
+def test_a_push_started_while_a_completed_hold_stands_ends_on_the_next_pass(
+        tmp_path):
+    world = World(tmp_path)
+    machine = world.machine()
+    machine.once()
+    passes(world, machine, 3 * HOUR)
+    assert files.read_balance(world.record)["last_balance_time"] == (
+        NOON.timestamp() + 2 * HOUR)
+    world.start()
+    decisions = passes(world, machine, 60)
+    assert world.stored_push() is None
+    assert world.fields["push_active"] == 0.0
+    assert files.read_balance(world.record)["last_balance_time"] == (
+        world.now.timestamp())
+    assert decisions["cameras_far"].connected
+
+
+def test_a_push_ends_at_top_balance_when_the_clock_stepped_back_after_it(
+        tmp_path, monkeypatch):
+    """A trusted clock that steps back puts the hold's wall time before the
+    push's start. The hold still ends the push, and is recorded once."""
+    world = World(tmp_path)
+    world.start()
+    writes = []
+    real = files.write_balance
+
+    def counted(last, path=None):
+        writes.append(last)
+        real(last, path)
+    monkeypatch.setattr(files, "write_balance", counted)
+    machine = world.machine()
+    machine.once()
+    world.now -= datetime.timedelta(hours=6)
+    passes(world, machine, 2 * HOUR - 60)
+    assert world.stored_push() is not None
+    decisions = passes(world, machine, 60)
+    reached = world.now.timestamp()
+    assert reached < NOON.timestamp()
+    assert world.stored_push() is None
+    assert world.fields["push_active"] == 0.0
+    assert decisions["cameras_far"].connected
+    passes(world, machine, HOUR)
+    assert writes == [reached]
+
+
+def test_a_push_left_in_the_file_has_its_balance_recorded_once(
+        tmp_path, monkeypatch):
+    """A standing hold records its balance once for a push, however many
+    passes the push cannot be taken out of the file."""
+    world = World(tmp_path)
+    world.start()
+    world.end_push = lambda seen: False
+    writes = []
+    real = files.write_balance
+
+    def counted(last, path=None):
+        writes.append(last)
+        real(last, path)
+    monkeypatch.setattr(files, "write_balance", counted)
+    machine = world.machine()
+    machine.once()
+    world.now -= datetime.timedelta(hours=6)
+    passes(world, machine, 3 * HOUR)
+    assert len(writes) == 1
+    assert world.stored_push() is not None
+    assert world.fields["push_active"] == 0.0
+
+
+def test_a_push_that_cannot_be_taken_out_is_reported_once_and_tried_again(
+        tmp_path, capsys):
+    world = World(tmp_path)
+    world.start()
+    world.end_push = lambda seen: False
+    machine = world.machine()
+    world.readings = cells(high=3.40, taken=world.mono)
+    machine.once()
+    world.advance(5 * DAY, high=3.40)
+    machine.once()
+    passes(world, machine, 300, high=3.40)
+    assert capsys.readouterr().err.count("could not end the push") == 1
+    assert world.stored_push() is not None
+    assert world.fields["push_active"] == 0.0
+    world.end_push = None
+    passes(world, machine, 60, high=3.40)
+    assert world.stored_push() is None
+
+
+def test_a_tracker_that_fails_forgets_its_hold_and_says_so_once(
+        tmp_path, monkeypatch, capsys):
+    world = World(tmp_path)
+    machine = world.machine()
+    machine.once()
+    passes(world, machine, HOUR)
+
+    def broken(self, readings):
+        raise ValueError("unreadable cells")
+    real = balance.Tracker._reading
+    monkeypatch.setattr(balance.Tracker, "_reading", broken)
+    passes(world, machine, 180)
+    assert capsys.readouterr().err.count("unreadable cells") == 1
+    assert "hold_remaining_s" not in world.fields
+    monkeypatch.setattr(balance.Tracker, "_reading", real)
+    passes(world, machine, 60)
+    assert world.fields["hold_remaining_s"] == 2 * HOUR
+
+
+def test_a_clock_untrusted_for_as_long_as_the_push_ends_it(tmp_path):
+    world = World(tmp_path)
+    world.start()
+    world.trusted = False
+    machine = world.machine()
+    world.readings = cells(high=3.40, taken=world.mono)
+    machine.once()
+    world.advance(5 * DAY - 60, high=3.40)
+    decisions = machine.once()
+    assert world.fields["push_active"] == 1.0
+    assert not decisions["cameras_far"].connected
+    world.advance(60, high=3.40)
+    decisions = machine.once()
+    assert world.fields["push_active"] == 0.0
+    assert decisions["cameras_far"].connected
+    assert world.stored_push() is None
+    assert files.read_balance(world.record)["last_balance_time"] is None
+
+
+def test_the_untrusted_time_that_ends_a_push_has_no_break(tmp_path):
+    world = World(tmp_path)
+    world.start()
+    world.trusted = False
+    machine = world.machine()
+    world.readings = cells(high=3.40, taken=world.mono)
+    machine.once()
+    world.advance(3 * DAY, high=3.40)
+    machine.once()
+    world.trusted = True
+    world.advance(60, high=3.40)
+    machine.once()
+    assert world.fields["push_active"] == 1.0
+    world.trusted = False
+    world.advance(3 * DAY, high=3.40)
+    decisions = machine.once()
+    assert world.fields["push_active"] == 1.0
+    assert not decisions["cameras_far"].connected
+
+
+def test_the_guide_gives_the_longest_push_the_node_file_sets():
+    guide = (REPO / "docs" / "operating.md").read_text()
+    days = load_block()["push"]["longest"] / DAY
+    assert days == balance.PUSH_SECONDS / DAY
+    node = config.load(DOWNSTAIRS, known_drivers=drivers.names())
+    longest = spec.load_balance(node, spec.load_control(node))["push"][
+        "longest"]
+    assert longest == days * DAY
+    assert "- %d days pass." % days in guide
+    assert "When that reaches %d days, the push" % days in guide
 
 
 def test_the_documented_block_is_the_downstairs_block():
