@@ -378,8 +378,8 @@ if [[ "$CONTROL_WANTED" == "yes" ]]; then
         echo "    ERROR: the controller refuses the control block in" >&2
         echo "    $NODE_FILE:" >&2
         printf '%s\n' "$control_refusal" | sed "s/^/    /" >&2
-        echo "    No service was restarted. A controller that runs keeps the" >&2
-        echo "    block it started with. Fix the node file and run this again." >&2
+        echo "    No service was changed by this check. A controller that runs" >&2
+        echo "    keeps the block it started with. Fix the node file and run this again." >&2
         exit 1
     fi
     echo "    the controller reads the control block"

@@ -427,37 +427,6 @@ def test_a_request_and_a_switch_in_one_file_are_refused(tmp_path):
         assert not os.path.exists(request)
 
 
-@pytest.mark.parametrize("request_body,record_body,expected", [
-    (None, None, 0),
-    ({"id": 7, "absorption_time_hours": 8.0}, None, 8),
-    (None, {"handled": 9, "id": 12, "result": -1.0}, 13),
-    ({"id": 3}, {"handled": 9, "id": 9, "result": 1.0}, 10),
-    (None, {"id": 5, "result": 0.0}, 6),
-    (None, {"handled": None, "id": -1, "result": -1.0}, 0),
-    ({"id": True}, {"handled": "9", "id": 2.0}, 0),
-    ({"id": 2 ** 60}, {"handled": 4}, 5),
-    ("{", "[1, 2]", 0)])
-def test_the_next_request_id_is_above_every_id_in_either_file(
-        tmp_path, request_body, record_body, expected):
-    request = tmp_path / "request.json"
-    record = tmp_path / "record.json"
-    for path, body in ((request, request_body), (record, record_body)):
-        if body is not None:
-            path.write_text(body if isinstance(body, str)
-                            else json.dumps(body))
-    assert absorption.next_request_id(str(request), str(record)) == expected
-
-
-def test_no_request_id_is_left_after_the_last_one(tmp_path):
-    record = tmp_path / "record.json"
-    record.write_text(json.dumps({"handled": vedirect.MAX_REQUEST_ID,
-                                  "id": vedirect.MAX_REQUEST_ID,
-                                  "result": 1.0}))
-    with pytest.raises(ValueError, match="no request id is left"):
-        absorption.next_request_id(str(tmp_path / "request.json"),
-                                   str(record))
-
-
 def test_a_switch_turned_off_during_the_write_removes_the_request(
         tmp_path, monkeypatch):
     """Off lands after the switch was read and before the request is on

@@ -21,7 +21,11 @@ fresh state of charge or no top balance reading. Otherwise it calls
 decide(). A request is left when the target changes. It is also left
 when the charger reads a time other than the target and no request for
 the target younger than RESEND_SECONDS stands, so a request the collector
-skipped, failed or never saw is asked again, at most once an hour.
+skipped, failed or never saw is asked again, at most once an hour. A write
+that keeps failing is asked again less often: the wait doubles with each
+failure in a row, up to a day. A running push to top balance counts as a
+balance due, so it keeps the long time. When the first target is already
+the time the charger holds, it is kept with no request.
 
 The rule
 --------
@@ -51,10 +55,10 @@ then stays on the charger: off leaves the charger at the last time written.
 The request ids
 ---------------
 The collector handles each id once, and only an id above the last one it
-handled. next_request_id gives the id to start from, read from the request
-file and the collector's record, so a controller that starts again does not
-reuse an id. It is read when the controller starts, and the ids count up
-from there.
+handled. highest_id reads the highest id in the request file and the
+collector's record, and id_after gives the next one, so a controller that
+starts again does not reuse an id. The state file and the id the collector
+publishes are counted too, and the ids count up from there.
 """
 
 import collections
@@ -639,31 +643,6 @@ def clear_request_if_off(request_path, switch_path):
         return False
     _remove(request_path)
     return True
-
-
-def next_request_id(request_path, record_path):
-    """The id to start from: one above the highest id in the request file
-    and the collector's record, or 0 where neither holds one.
-
-    The way to seed the ids when the controller starts. Both files are read
-    tolerantly: a missing, damaged or partly readable file gives what ids it
-    can, and nothing else. Raises ValueError when no id is left above
-    vedirect.MAX_REQUEST_ID. Removing both files then starts the ids again
-    from 0.
-    """
-    request = files.read_json(request_path) or {}
-    record = files.read_json(record_path) or {}
-    found = [value for value in (request.get("id"), record.get("handled"),
-                                 record.get("id"))
-             if not isinstance(value, bool) and isinstance(value, int)
-             and 0 <= value <= vedirect.MAX_REQUEST_ID]
-    following = max(found) + 1 if found else 0
-    if following > vedirect.MAX_REQUEST_ID:
-        raise ValueError("no request id is left above %d; remove %s and %s "
-                         "to start the ids again from 0"
-                         % (vedirect.MAX_REQUEST_ID, request_path,
-                            record_path))
-    return following
 
 
 def _same_file(first, second):

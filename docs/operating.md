@@ -303,7 +303,10 @@ When a trusted clock steps back to before the push's start, the controller
 counts the push as started at the first pass that finds the clock there. The
 push then ends 5 days after that pass, not 5 days after its stored start. The
 page and `control balance status` still show the stored end. The
-`push_ends_at` field shows the end the controller uses.
+`push_ends_at` field shows the end the controller uses. The controller keeps
+that start in memory only. After a restart the count begins again from the
+next pass that finds the clock behind the start, and the stored end still
+bounds the push.
 
 The push only reduces load. The controller decides each load as it does
 without the push. The floor, the tiers, the low-battery guard, the overrides

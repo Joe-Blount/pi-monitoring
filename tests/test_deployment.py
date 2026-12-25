@@ -1431,7 +1431,16 @@ def test_a_control_block_the_controller_refuses_stops_the_install(tmp_path):
     assert "ERROR: the controller refuses the control block" in result.stderr
     assert str(node) in result.stderr
     assert "needs a balance block" in result.stderr
-    assert "No service was restarted" in result.stderr
+    assert "No service was changed by this check" in result.stderr
+
+
+def test_a_loop_interval_the_controller_refuses_stops_the_install(tmp_path):
+    node, result = _run_the_control_check(
+        tmp_path, _controlled_text(tmp_path, "  loop_interval: banana\n"))
+    assert result.returncode == 1
+    assert "REACHED" not in result.stdout
+    assert "ERROR: the controller refuses the control block" in result.stderr
+    assert "loop_interval" in result.stderr
 
 
 def test_a_control_block_the_controller_reads_lets_the_install_go_on(

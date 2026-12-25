@@ -921,8 +921,8 @@ def test_files_nested_too_deep_read_as_damaged(tmp_path):
     for key in ("request_file", "record_file", "state_file", "switch_file"):
         pathlib.Path(where[key]).write_text(NESTED)
     assert files.read_json(where["request_file"]) is None
-    assert absorption.next_request_id(where["request_file"],
-                                      where["record_file"]) == 0
+    assert absorption.highest_id(where["request_file"],
+                                 where["record_file"]) is None
     assert absorption.standing_request(where["request_file"], BOOT,
                                        10.0) is None
     assert absorption.read_state(where["state_file"], BOOT) == {
@@ -1438,8 +1438,9 @@ def test_the_page_offers_the_switch_ticked_while_the_manager_is_on(
     assert ("<input type=checkbox name=state value=on checked "
             "onchange='this.form.submit()'> Set the absorption time") in text
     assert ("asks the charger for 8 hours of absorption while the pack reads "
-            "under 98% or a top balance is due, and for 2 hours once it "
-            "reads 98% or more with none due.") in text
+            "under 98% or a top balance is due or a push to top balance "
+            "runs, and for 2 hours once it reads 98% or more with none "
+            "due.") in text
     assert ("no request is left after that, and one that waits is "
             "withdrawn. The charger keeps the last time it was given. The "
             "controller never changes a voltage.") in text

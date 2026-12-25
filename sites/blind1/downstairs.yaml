@@ -406,8 +406,9 @@ control:
   # balance there. Short once it reads short_at_pct or more with none due,
   # so a full pack does not sit at the absorption voltage. A short target
   # goes long again only under long_below_pct, and the target changes at
-  # most once in six hours. The charge is the one the ladders read, with
-  # the same stale limit. The controller leaves a request in the mppt
+  # most once in six hours. A running push to top balance counts as a top
+  # balance due. The charge is the one the ladders read, with the same
+  # stale limit. The controller leaves a request in the mppt
   # device's request_file, and that device's collector writes the time
   # and nothing else, only while the charger is user defined. Turn it off
   # on the override page or with sudo control absorption off. See

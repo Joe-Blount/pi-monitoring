@@ -499,8 +499,8 @@ def _absorption_section(view):
         "</form>" % (" checked" if view.absorption_enabled else ""),
         "<div class=muted>While this is ticked, the controller asks the "
         "charger for %s of absorption while the pack reads under %g%% or a "
-        "top balance is due, and for %s once it reads %g%% or more with none "
-        "due. Untick it to stop: no request is left after that, and one that "
+        "top balance is due or a push to top balance runs, and for %s once it "
+        "reads %g%% or more with none due. Untick it to stop: no request is left after that, and one that "
         "waits is withdrawn. The charger keeps the last time it was given. "
         "The controller never changes a voltage.</div>" % (
             esc(override._span(settings["long_hours"] * 3600)),

@@ -1514,8 +1514,9 @@ def load_absorption(node, loads):
     `record_file` is where that collector keeps the id it last handled.
     `switch_file` is the off switch and `state_file` the target kept across
     a restart. The four files must be different files, and none of them
-    the overrides file or the top balance record. `long_hours`, `short_hours`, `long_below_pct` and
-    `short_at_pct` are as absorption.resolve_settings reads them. The block
+    the overrides file or the top balance record. `long_hours`,
+    `short_hours`, `long_below_pct` and `short_at_pct` are as
+    absorption.resolve_settings reads them. The block
     needs a balance block, since a top balance due decides the target. See
     monitoring/control/absorption.py.
     """

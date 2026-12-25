@@ -423,6 +423,9 @@ def cmd_once(args):
 def cmd_dry_run(args):
     try:
         node = config.load(args.node, known_drivers=driver_registry.names())
+        # The same refusals `run` makes, so the installer's check stops an
+        # install that would leave the controller unable to start.
+        _loop_interval(node)
         relays = _pretend_relays(node)
         machine = _build_machine(node, relays=relays)
     except (config.ConfigError, spec.SpecError,
