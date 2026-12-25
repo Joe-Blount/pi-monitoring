@@ -12,8 +12,11 @@ direction. The share the other packs carry over a stretch is one minus the
 sum of those currents over the sum of the bank's, as a percent.
 
 It is quiet when the share over the last `quiet_for` is under
-`quiet_below_pct`. It is back when the share over the last `back_for` is at
-or above `back_above_pct`. A stretch is judged only when its samples cover at
+`quiet_below_pct`. It is back when the middle of the per-sample shares over
+the last `back_for` is at or above `back_above_pct`. The middle, not the
+sum, because one sample taken just after a load step can pair the new bank
+current with a pack reading from before it, and a sum over few samples would
+follow that one sample. A stretch is judged only when its samples cover at
 least three quarters of it and number at least a few. The time between two
 samples counts as covered up to MAX_GAP, so hours at a low bank current do
 not count as time spent watching. Otherwise, and between the two limits, the
@@ -25,6 +28,7 @@ stretch has been covered. The watch reads no file and publishes only fields.
 
 import collections
 import math
+import statistics
 
 #: Every field the watch publishes. The share is left out while the window
 #: holds nothing, and the flag until it has been decided once.
@@ -40,6 +44,9 @@ COVERAGE = 0.75
 #: seconds of it are wanted beyond that.
 MIN_SAMPLES = 3
 SECONDS_PER_SAMPLE = 240.0
+
+#: The fewest samples the back stretch is judged on.
+MIN_BACK_SAMPLES = 5
 
 
 def _finite(value):
@@ -66,18 +73,24 @@ class Watch:
             return None, None
         return float(value), record.get("taken_at")
 
-    def _stretch(self, now, seconds):
+    def _stretch(self, now, seconds, middle=False):
         """The share, in percent, over the last `seconds`, or None when the
-        samples there cover too little of it."""
+        samples there cover too little of it. With `middle`, the middle of
+        the per-sample shares in place of the share of the sums."""
         samples = [sample for sample in self._window
                    if now - sample[0] <= seconds]
-        wanted = max(MIN_SAMPLES, int(seconds / SECONDS_PER_SAMPLE))
+        wanted = max(MIN_BACK_SAMPLES if middle else MIN_SAMPLES,
+                     int(seconds / SECONDS_PER_SAMPLE))
         if len(samples) < wanted:
             return None
         covered = sum(min(later[0] - earlier[0], MAX_GAP)
                       for earlier, later in zip(samples, samples[1:]))
         if covered < COVERAGE * seconds:
             return None
+        if middle:
+            return statistics.median(
+                100.0 * (1.0 - carried / total)
+                for _, total, carried in samples)
         total = sum(sample[1] for sample in samples)
         carried = sum(sample[2] for sample in samples)
         return 100.0 * (1.0 - carried / total)
@@ -104,7 +117,7 @@ class Watch:
         carried = sum(sample[2] for sample in self._window)
         out["pair_share_pct"] = 100.0 * (1.0 - carried / total)
         quiet = self._stretch(mono_now, spec["quiet_for"])
-        back = self._stretch(mono_now, spec["back_for"])
+        back = self._stretch(mono_now, spec["back_for"], middle=True)
         if quiet is not None and quiet < spec["quiet_below_pct"]:
             self.quiet = True
         elif back is not None and back >= spec["back_above_pct"]:

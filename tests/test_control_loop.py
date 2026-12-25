@@ -2212,7 +2212,7 @@ def test_the_runway_never_changes_what_a_load_does(tmp_path):
 
 PAIR_WATCH = {"bank": {"device": "shunt", "field": "shunt_amps"},
               "pack": {"device": "bms", "field": "pack_amps"},
-              "quiet_for": "10m", "back_for": "2m"}
+              "quiet_for": "20m", "back_for": "5m"}
 
 
 def pair_readings(bank, pack, at):
@@ -2231,7 +2231,7 @@ def pair_fields(published):
 
 def test_a_pair_that_carries_nothing_is_published_as_quiet(tmp_path):
     machine, _, published, state = build(tmp_path, pair_watch=PAIR_WATCH)
-    for step in range(30):
+    for step in range(80):
         state["mono"] = step * 30.0
         state["readings"] = pair_readings(-5.2, -5.4, state["mono"])
         machine.once()
@@ -2242,7 +2242,7 @@ def test_a_pair_that_carries_nothing_is_published_as_quiet(tmp_path):
 
 def test_a_pair_that_carries_its_share_is_published_as_not_quiet(tmp_path):
     machine, _, published, state = build(tmp_path, pair_watch=PAIR_WATCH)
-    for step in range(30):
+    for step in range(80):
         state["mono"] = step * 30.0
         state["readings"] = pair_readings(-5.2, -3.6, state["mono"])
         machine.once()

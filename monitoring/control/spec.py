@@ -1547,8 +1547,11 @@ def load_pair_watch(node):
     if times["back_for"] > times["quiet_for"]:
         _fail(where, "back_for must not be longer than quiet_for")
     if times["stale_after"] >= times["quiet_for"]:
-        _fail(where, "stale_after must be shorter than quiet_for, or one "
-                     "stale reading could decide it")
+        _fail(where, "stale_after must be shorter than quiet_for")
+    if times["back_for"] < 240:
+        _fail(where, "back_for must be at least 4m: the readings come about "
+                     "once a minute, and a shorter stretch can never hold "
+                     "enough of them to be judged")
     return {
         "bank": bank, "pack": pack, "min_amps": min_amps,
         "quiet_below_pct": quiet_below, "back_above_pct": back_above,

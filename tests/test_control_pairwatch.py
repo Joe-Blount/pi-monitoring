@@ -63,8 +63,47 @@ def test_two_samples_twenty_minutes_apart_decide_nothing():
 def test_a_pair_that_carries_its_share_is_not_flagged_by_one_lagging_sample():
     watch = pairwatch.Watch(SPEC)
     watch.step(readings(-4.1, -12.0, 0.0), 0.0)
-    out, _ = run(watch, -5.0, -3.2, 1500, start=30.0)
-    assert out["pair_quiet"] == 0.0
+    now = 30.0
+    seen = []
+    while now < 1500:
+        out = watch.step(readings(-5.0, -3.2, now), now)
+        seen.append((now, out.get("pair_quiet")))
+        now += 30.0
+    assert all(flag != 1.0 for _, flag in seen)
+    assert next(at for at, flag in seen if flag == 0.0) < 500
+
+
+def test_a_dead_pair_stays_flagged_across_a_load_step_with_a_lagging_pack():
+    watch = pairwatch.Watch(SPEC)
+    # A dead pair: the bank's 4.2 A all goes through the metered pack, less a
+    # quarter amp of meter offset.
+    _, now = run(watch, -4.2, -3.95, 1500)
+    assert watch.quiet is True
+    # The bank steps to 20 A. One sample pairs it with the old pack reading.
+    flags = [watch.step(readings(-20.0, -3.95, now), now).get("pair_quiet")]
+    for _ in range(12):
+        now += 30.0
+        flags.append(watch.step(readings(-20.0, -19.75, now), now)
+                     .get("pair_quiet"))
+    assert flags == [1.0] * len(flags)
+
+
+def test_a_stretch_with_a_long_gap_in_it_is_not_judged():
+    watch = pairwatch.Watch(SPEC)
+    now = 0.0
+    for _ in range(5):
+        watch.step(readings(-5.2, -5.4, now), now)
+        now += 60.0
+    now += 18 * 60.0
+    out = watch.step(readings(-5.2, -5.4, now), now)
+    assert "pair_quiet" not in out
+
+
+def test_quiet_wins_where_both_stretches_would_decide():
+    watch = pairwatch.Watch(SPEC)
+    _, now = run(watch, -5.2, -5.4, 1500, every=60.0)
+    out, _ = run(watch, -5.2, -3.4, 120, start=now, every=60.0)
+    assert out["pair_quiet"] == 1.0
 
 
 def test_time_at_a_low_bank_current_is_not_time_watched():
@@ -167,6 +206,7 @@ def test_the_block_reads_with_its_defaults():
     {"back_above_pct": 101},
     {"quiet_for": 0},
     {"back_for": "30m"},
+    {"back_for": "1m"},
     {"stale_after": "30m"},
     {"surprise": 1}])
 def test_a_block_the_controller_cannot_use_is_refused(change):
