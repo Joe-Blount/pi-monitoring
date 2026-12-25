@@ -8,6 +8,7 @@ import datetime
 import json
 import os
 import threading
+import time
 import zoneinfo
 
 import pytest
@@ -27,6 +28,21 @@ def test_a_force_is_written_with_its_state_and_expiry(tmp_path):
     override.force("cameras", "on", 1000.0, path=path)
     assert read(path)["loads"]["cameras"] == {
         "force": "on", "expires_epoch": 1000.0}
+
+
+def test_a_force_on_of_five_minutes_or_less_is_marked_short(tmp_path):
+    path = str(tmp_path / "switches.json")
+    now = time.time()
+    override.force("cameras", "on", now + 300.0, path=path)
+    assert read(path)["loads"]["cameras"]["short"] is True
+
+
+@pytest.mark.parametrize("state, length", [
+    ("on", 900.0), ("on", 12 * 3600.0), ("off", 300.0)])
+def test_any_other_force_is_not_marked_short(tmp_path, state, length):
+    path = str(tmp_path / "switches.json")
+    override.force("cameras", state, time.time() + length, path=path)
+    assert "short" not in read(path)["loads"]["cameras"]
 
 
 def test_a_force_keeps_the_other_loads_and_the_shedding_switch(tmp_path):

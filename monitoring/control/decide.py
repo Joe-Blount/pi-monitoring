@@ -68,7 +68,7 @@ import math
 
 from monitoring.control import guard
 from monitoring.control import levels as level_words
-from monitoring.control.balance import PUSH_BY
+from monitoring.control.balance import PUSH_BY, is_short
 
 #: What a load is told to do, and why. The reason travels with the decision
 #: because it is published: somebody looking at a dark camera deserves to see
@@ -962,11 +962,14 @@ def _followed_switches(switches, follows, states, blocked, charge_known):
     return switches
 
 
-def _push_lets_run(push, name, spec, when, suns):
+def _push_lets_run(push, name, spec, when, suns, switches):
     """Whether a running push lets a load run at `when`, as _apply_push asks
-    it on the pass at that time. After the push's end it holds nothing."""
+    it on the pass at that time. After the push's end it holds nothing, and
+    it never holds a load against a short force on."""
     if (push is None or name not in push["limit"]
-            or when.timestamp() >= push["ends_epoch"]):
+            or when.timestamp() >= push["ends_epoch"]
+            or is_short((switches.get("loads") or {}).get(name),
+                        when.timestamp())):
         return True
     level = push["limit"][name]
     return level is not None and all(
@@ -998,7 +1001,8 @@ def auto_off_window(spec, specs, states, switches, now, suns, push=None):
         when = now.fromtimestamp(stamp, now.tzinfo)
         return any(_runs_at(name, specs[name], states.get(name), switches,
                             when, suns)
-                   and _push_lets_run(push, name, specs[name], when, suns)
+                   and _push_lets_run(push, name, specs[name], when, suns,
+                                      switches)
                    for name in follows)
 
     here = now.timestamp() // _FINE * _FINE
@@ -1521,7 +1525,10 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
                 else:
                     decision, operator = _apply_switches(
                         decision, name, switches, local_now, clock_trusted)
-                if push is not None and name in push["limit"]:
+                if (push is not None and name in push["limit"]
+                        and not (clock_trusted and is_short(
+                            (switches.get("loads") or {}).get(name),
+                            local_now.timestamp()))):
                     decision, pushed = _apply_push(
                         decision, spec, push["limit"][name], local_now, suns,
                         clock_trusted)

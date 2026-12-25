@@ -912,6 +912,55 @@ def test_an_operators_own_force_off_is_kept_under_a_push():
     assert decisions["cameras_near"].reason == "forced off by an operator"
 
 
+@pytest.mark.parametrize("name", ["cameras_far", "cameras_near"])
+def test_a_short_force_on_runs_a_load_the_push_limits(name):
+    switches = {"loads": {name: {"force": "on", "short": True,
+                                 "expires_epoch": AHEAD}}}
+    decisions = _decide(switches, 90.0, 12, True, push=_limits())
+    assert decisions[name].connected
+    assert decisions[name].reason == "forced on by an operator"
+
+
+def test_a_force_on_that_is_not_short_is_limited_by_the_push():
+    switches = {"loads": {"cameras_far": {"force": "on",
+                                          "expires_epoch": AHEAD}}}
+    decisions = _decide(switches, 90.0, 12, True, push=_limits())
+    assert not decisions["cameras_far"].connected
+
+
+def test_a_short_force_on_keeps_the_recorder_on_under_a_push():
+    switches = {"loads": {"cameras_far": {"force": "on", "short": True,
+                                          "expires_epoch": AHEAD}},
+                "auto_off": {}}
+    decisions = _decide(switches, 90.0, 12, True, push=_limits())
+    assert decisions["nvr"].connected, decisions["nvr"].reason
+
+
+def test_a_short_force_on_does_not_pass_the_floor():
+    switches = {"loads": {"cameras_far": {"force": "on", "short": True,
+                                          "expires_epoch": AHEAD}}}
+    decisions = _decide(switches, 90.0, 12, True, push=_limits(), cell=3.00)
+    assert not decisions["cameras_far"].connected
+
+
+def test_a_push_limits_a_load_again_when_its_short_force_on_ends():
+    switches = {"loads": {"cameras_far": {"force": "on", "short": True,
+                                          "expires_epoch": 1.0}}}
+    decisions = _decide(switches, 90.0, 12, True, push=_limits())
+    assert not decisions["cameras_far"].connected
+
+
+def test_a_force_on_is_short_only_when_marked_and_in_force():
+    entry = {"force": "on", "short": True, "expires_epoch": 100.0}
+    assert balance.is_short(entry, 99.0)
+    assert not balance.is_short(entry, 100.0)
+    assert not balance.is_short(dict(entry, force="off"), 99.0)
+    assert not balance.is_short({"force": "on", "expires_epoch": 100.0}, 99.0)
+    assert not balance.is_short(None, 99.0)
+    assert not balance.cuts(None, entry)
+    assert balance.cuts(None, {"force": "on", "expires_epoch": 100.0})
+
+
 def test_a_push_does_not_get_a_load_past_its_minimum_off_time():
     """At dawn the push lets the near cameras run, but a branch switched off
     a minute ago waits out its off time, as it would with no push."""

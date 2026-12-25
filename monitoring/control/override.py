@@ -18,6 +18,7 @@ import datetime
 import fcntl
 import math
 import os
+import time
 
 from monitoring import duration
 from monitoring.control import balance, files
@@ -119,6 +120,10 @@ def force(name, state, expires_epoch, path=None, known=None, brief=False,
             entry["brief"] = True
         if until_full:
             entry["until_full"] = True
+        if state == "on" and 0 < expires_epoch - time.time() <= (
+                balance.SHORT_SECONDS + balance.SHORT_SLACK):
+            # A push to top balance does not hold the load against it.
+            entry["short"] = True
         loads[name] = entry
         return dict(switches, loads=loads)
     _change(path, change)

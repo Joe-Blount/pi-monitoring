@@ -337,7 +337,12 @@ Overrides during the push:
   and dusk. Inside those hours the override still counts: a force on runs
   the near cameras at dawn even when the battery has shed all their tiers.
   The page shows a notice when it saves such an override, and beside the
-  override while the push runs.
+  override while the push runs. A force on of 5 minutes or less is the
+  exception, as the next point says.
+- A force on of 5 minutes or less runs any load the push limits, the far
+  cameras included, for its length. The page and `control override` mark
+  such a force when they save it. The floor and the low-battery guard still
+  apply. When it ends, the push's limit holds the load again.
 - A force off, a limit, or a pin at the push's level or deeper applies as it
   does without the push.
 - For the recorder's auto off, a camera runs at a time only when its own

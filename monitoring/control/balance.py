@@ -395,12 +395,30 @@ def push_limits(push, end):
             "auto_off": list(push["auto_off"]), "ends_epoch": float(end)}
 
 
+#: The longest a force on may last and still pass a push's limit, in
+#: seconds, and the slack allowed for the time the request takes.
+SHORT_SECONDS = 5 * 60.0
+SHORT_SLACK = 30.0
+
+
+def is_short(entry, stamp):
+    """Whether an operator's override is a short force on that is still in
+    force at `stamp`. A push's limit does not hold a load against it."""
+    if not isinstance(entry, dict) or entry.get("force") != "on":
+        return False
+    expires = entry.get("expires_epoch")
+    return (entry.get("short") is True
+            and isinstance(expires, (int, float))
+            and not isinstance(expires, bool) and stamp < expires)
+
+
 def cuts(limit, entry):
     """Whether a push's limit, a level or None for off, runs a load less
     than an operator's override asks for: a force on, or a minimum or a pin
     at a level that runs the load more than the limit's. A force off, a cap,
-    and a level at the limit or deeper are not cut."""
-    if not isinstance(entry, dict):
+    a short force on and a level at the limit or deeper are not cut."""
+    if not isinstance(entry, dict) or (entry.get("force") == "on"
+                                       and entry.get("short") is True):
         return False
     force = entry.get("force")
     if force == "on":
