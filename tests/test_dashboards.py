@@ -549,3 +549,9 @@ def test_the_generator_voltage_graph_includes_the_charge_controller():
     chart = [c for c in _charts(GENERATOR) if c["name"] == "Bank volts"][0]
     assert 'r.device == "mppt" and r._field == "battery_volts"' in (
         chart["queries"][0]["query"])
+
+
+def test_the_estimate_rows_are_ordered_without_turning_a_step_name_into_a_number():
+    text = _cell("Estimated energy for a day this long")["queries"][0]["query"]
+    assert "int(v: r.step)" not in text
+    assert 'r.step == "push" then "9"' in text
