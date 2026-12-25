@@ -86,6 +86,15 @@ STATE_FILE = os.path.join(files.PERSIST_DIR, "absorption-state.json")
 #: carried out.
 RESEND_SECONDS = vedirect.MAX_REQUEST_AGE_SECONDS
 
+#: While the collector reports the requests for the target failed, the wait
+#: doubles with each one in a row, up to this. A charger that refuses every
+#: write is then asked a few times a day, not every hour.
+MAX_RESEND_SECONDS = 24 * 3600.0
+
+#: The most failed requests in a row that are counted. The wait reaches
+#: MAX_RESEND_SECONDS well before.
+MAX_BACKOFF = 16
+
 #: The oldest a reading of the charger may be and still count. Its collector
 #: publishes one every 30 seconds.
 CHARGER_STALE_SECONDS = 600.0
@@ -106,6 +115,7 @@ REASON_PRESET = "not user-defined: battery type %g"
 REASON_NO_CHARGE = "no reading: state of charge"
 REASON_NO_BALANCE = "no reading: top balance"
 REASON_LONG_BALANCE = "long: top balance due"
+REASON_LONG_PUSH = "long: a push to top balance runs"
 REASON_LONG_CHARGE = "long: charge below %g%%"
 REASON_SHORT = "short: charge %g%% or more, no top balance due"
 REASON_SHORT_BAND = "short: charge from %g%% to %g%%, no top balance due"
@@ -261,15 +271,39 @@ def in_sync(charger_hours, target_hours):
             < vedirect.MIN_ABSORPTION_CHANGE)
 
 
-def _waiting_for(standing, hours):
-    """Whether a request for `hours`, younger than RESEND_SECONDS, stands."""
+def _waiting_for(standing, hours, wait=RESEND_SECONDS):
+    """Whether a request for `hours`, younger than `wait`, stands."""
     return (standing is not None and standing.age is not None
             and standing.hundredths == _hundredths(hours)
-            and 0.0 <= standing.age < RESEND_SECONDS)
+            and 0.0 <= standing.age < wait)
 
 
-def _why(target, soc, balance_due, spec):
+def failed_request(charger, standing):
+    """Whether the collector reports the request that stands failed."""
+    return (standing is not None and charger.write_id is not None
+            and charger.write_id == standing.id
+            and charger.result == vedirect.WRITE_FAILED)
+
+
+def resend_wait(backoff, failed):
+    """How long the request that stands is given before another is left.
+
+    RESEND_SECONDS when the request was not reported failed: a skipped
+    request, or one not handled yet, is asked again after an hour. When it
+    failed, `backoff` is how many requests in a row failed before it, and
+    the wait doubles for each failed request, that one included, up to
+    MAX_RESEND_SECONDS.
+    """
+    if not failed:
+        return RESEND_SECONDS
+    count = min(max(int(backoff or 0), 0), MAX_BACKOFF) + 1
+    return min(RESEND_SECONDS * 2.0 ** count, MAX_RESEND_SECONDS)
+
+
+def _why(target, soc, balance_due, spec, pushing=False):
     if target == LONG:
+        if pushing:
+            return REASON_LONG_PUSH
         if balance_due:
             return REASON_LONG_BALANCE
         return REASON_LONG_CHARGE % spec["short_at_pct"]
@@ -288,20 +322,26 @@ def kept(previous, reason, settings=None):
 
 def step(soc_pct, balance_due, now, last_change_time, previous=None,
          settings=None, enabled=True, trusted=True, charger=NO_CHARGER,
-         standing=None):
+         standing=None, pushing=False, wait=RESEND_SECONDS):
     """What one controller pass does. Returns a Step.
 
     `soc_pct`, `balance_due`, `now`, `last_change_time`, `previous` and
     `settings` are as decide() takes them. `enabled` is the off switch,
     `trusted` whether the wall clock is trusted, `charger` what the
     charger reads, and `standing` the request in the request file, or None.
+    `pushing` is whether a push to top balance runs: it counts as a top
+    balance due. `wait` is how long the request that stands is given, from
+    resend_wait().
 
     Nothing changes and nothing is written while the manager is off, the
     clock is not trusted, the charger reads a battery type other than user
     defined, or there is no reading of the state of charge or of the top
     balance. Otherwise decide() gives the target. A request is written when
-    the target changes, and when the charger reads another time with no
-    request for the target younger than RESEND_SECONDS standing.
+    the target changes, unless there was no target before and the charger
+    already holds the time: then the target is kept and its hold starts
+    with no request. A request is also written when the charger reads
+    another time with no request for the target younger than `wait`
+    standing.
     """
     spec = resolve_settings(settings)
     if previous not in (LONG, SHORT):
@@ -320,21 +360,24 @@ def step(soc_pct, balance_due, now, last_change_time, previous=None,
     soc = _number(soc_pct)
     if soc is None or not 0.0 <= soc <= 100.0:
         return idle(REASON_NO_CHARGE)
+    if pushing:
+        balance_due = True
     if not isinstance(balance_due, bool):
         return idle(REASON_NO_BALANCE)
     decision = decide(soc, balance_due, now, last_change_time, spec, previous)
     if decision.change:
-        return Step(decision.target, decision.hours, True, True,
-                    _why(decision.target, soc, balance_due, spec))
+        held = previous is None and in_sync(charger.hours, decision.hours)
+        return Step(decision.target, decision.hours, True, not held,
+                    _why(decision.target, soc, balance_due, spec, pushing))
     free = decide(soc, balance_due, now, None, spec, previous)
     if free.change:
         reason = REASON_HOLD % (free.target,
                                 spec["min_change_seconds"] / 3600.0)
     else:
-        reason = _why(decision.target, soc, balance_due, spec)
+        reason = _why(decision.target, soc, balance_due, spec, pushing)
     write = (decision.target is not None and charger.hours is not None
              and not in_sync(charger.hours, decision.hours)
-             and not _waiting_for(standing, decision.hours))
+             and not _waiting_for(standing, decision.hours, wait))
     return Step(decision.target, decision.hours, False, write, reason)
 
 
@@ -444,21 +487,25 @@ def id_after(*known):
 
 def read_state(path, this_boot):
     """The target the controller keeps, as {"target", "changed",
-    "last_id"}.
+    "last_id", "backoff"}.
 
     `target` is LONG, SHORT or None. `changed` is when the target last
     changed, on the monotonic clock, and None unless the file was written
     in `this_boot`: that clock starts again at each boot. `last_id` is the
-    last request id written, or None. A missing or damaged file, or a value
-    that does not hold together, reads as none.
+    last request id written, or None. `backoff` is how many requests in a
+    row for the target the collector reported failed before the last one,
+    from 0 to MAX_BACKOFF. A missing or damaged file, or a value that does
+    not hold together, reads as none, and a backoff as 0.
     """
     record = files.read_json(path) or {}
     target = record.get("target")
     changed = _number(record.get("changed_monotonic"))
     if this_boot is None or record.get("boot_id") != this_boot:
         changed = None
+    backoff = _whole(record.get("backoff"))
     return {"target": target if target in (LONG, SHORT) else None,
-            "changed": changed, "last_id": _whole(record.get("last_id"))}
+            "changed": changed, "last_id": _whole(record.get("last_id")),
+            "backoff": min(backoff or 0, MAX_BACKOFF)}
 
 
 def write_state(path, state, boot):
@@ -466,7 +513,9 @@ def write_state(path, state, boot):
     Mode 0644 and synced, as the other files kept across a reboot."""
     files.write_json(path, {"target": state["target"],
                             "changed_monotonic": state["changed"],
-                            "last_id": state["last_id"], "boot_id": boot},
+                            "last_id": state["last_id"],
+                            "backoff": state.get("backoff", 0),
+                            "boot_id": boot},
                      mode=0o644, durable=True)
 
 

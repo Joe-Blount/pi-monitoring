@@ -882,21 +882,32 @@ class Loop:
         enabled = absorption.read_enabled(block["switch_file"])
         charger = absorption.charger_reading(readings, block["charger"])
         due = self._balance_fields.get("balance_due")
+        # A push to top balance that runs asks for the long time too, with
+        # no top balance due yet.
+        pushing = (self._balance_fields.get("push_active") or 0.0) > 0.5
         standing = absorption.standing_request(block["request_file"],
                                                self._boot, mono_now)
+        failed = absorption.failed_request(charger, standing)
         taken = absorption.step(
             absorption.soc_reading(readings, block["source"],
                                    block["stale_after"]),
             None if due is None else due > 0.5, mono_now, state["changed"],
             state["target"], block["settings"], enabled=enabled,
-            trusted=verdict.trusted, charger=charger, standing=standing)
+            trusted=verdict.trusted, charger=charger, standing=standing,
+            pushing=pushing,
+            wait=absorption.resend_wait(state["backoff"], failed))
         if taken.write:
             taken, enabled, standing = self._absorption_request(
-                block, taken, charger, standing, mono_now)
+                block, taken, charger, standing, mono_now, failed)
+        elif taken.change:
+            # The first target, which the charger already holds: kept, and
+            # its hold starts, with no request.
+            state.update(target=taken.target, changed=mono_now, backoff=0)
         self._save_absorption(block)
         return absorption.fields_for(taken, enabled, charger, standing)
 
-    def _absorption_request(self, block, taken, charger, standing, mono_now):
+    def _absorption_request(self, block, taken, charger, standing, mono_now,
+                            failed):
         """Leave the request a pass asked for. Returns the pass as it came
         out: what was decided, whether the manager is on, and the request
         that stands.
@@ -908,6 +919,11 @@ class Loop:
         changed target is kept only once its request stands. So a switch
         turned off during the pass, or a request that cannot be written,
         changes nothing, and the next pass tries again.
+
+        `failed` is whether the collector reports the request that stood
+        failed. Another left for the same target then counts one more
+        failure in a row, which doubles the wait before the next. A changed
+        target, or a request that stood and did not fail, counts none.
         """
         state = self._absorption_state
         number = absorption.id_after(
@@ -935,6 +951,8 @@ class Loop:
         if taken.change:
             state["target"] = taken.target
             state["changed"] = mono_now
+        state["backoff"] = (min(state["backoff"] + 1, absorption.MAX_BACKOFF)
+                            if failed and not taken.change else 0)
         return taken, True, absorption.Standing(
             number, int(round(taken.hours * 100)), 0.0)
 

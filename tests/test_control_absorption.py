@@ -12,8 +12,8 @@ import threading
 import pytest
 
 from monitoring import config, drivers
-from monitoring.control import (absorption, balance, clock, files, loop, page,
-                                relay, spec)
+from monitoring.control import (absorption, balance, clock, files, loop,
+                                override, page, relay, spec)
 from monitoring.control.absorption import LONG, SHORT
 from monitoring.control.spec import SpecError
 from monitoring.drivers import vedirect
@@ -70,7 +70,7 @@ class Node:
     pack, and the charger with its write channel."""
 
     def __init__(self, tmp_path, absorbing=True, balancing=True, loads=None,
-                 charger=None):
+                 charger=None, pushing=False):
         where = paths(tmp_path)
         self.devices = [Device("bms"), charger or Device(
             "mppt", "vedirect", {"port": "/dev/null",
@@ -80,6 +80,9 @@ class Node:
                         "relay_trigger": "high"}
         if balancing:
             self.control["balance"] = copy.deepcopy(BALANCE)
+            if pushing:
+                self.control["balance"]["push"] = {
+                    "limit": {"cameras": "off"}}
         if absorbing is True:
             self.control["absorption"] = block(tmp_path)
         elif absorbing:
@@ -277,7 +280,9 @@ class World:
             published_path=str(self.tmp / "published.json"),
             high_water_path=str(self.tmp / "hw.json"),
             publish=publish, boot=self.boot,
-            prune=lambda _now: None, balance_path=self.record)
+            prune=lambda _now: None, balance_path=self.record,
+            end_push=lambda seen: override.end_push_if_unchanged(
+                seen, path=switches))
 
     def advance(self, seconds):
         self.now += datetime.timedelta(seconds=seconds)
@@ -380,7 +385,7 @@ def test_the_band_keeps_a_short_target_down_to_95(tmp_path):
 
 
 def test_the_band_keeps_a_long_target_up_to_98(tmp_path):
-    world = World(tmp_path, soc=90.0, last_balance=DAY)
+    world = World(tmp_path, soc=90.0, charger_hours=2.0, last_balance=DAY)
     machine = world.machine()
     machine.once()
     world.carry_out()
@@ -410,6 +415,241 @@ def test_the_target_changes_at_most_once_in_six_hours(tmp_path):
     assert world.fields["absorption_reason"] == "long: charge below 98%"
 
 
+def pushed(tmp_path, **world):
+    """A world whose node can push to top balance, with a push started at
+    noon that runs for five days."""
+    world = World(tmp_path, node=Node(tmp_path, pushing=True), **world)
+    override.start_push(NOON.timestamp(), 5 * DAY,
+                        path=str(tmp_path / "switches.json"))
+    return world
+
+
+def test_a_push_to_top_balance_keeps_the_long_time_on_a_full_pack(tmp_path):
+    """A push runs, no top balance is due, the pack reads 99% and the
+    charger holds 8 h: no request for 2 h is left."""
+    world = pushed(tmp_path, soc=99.0, charger_hours=8.0, last_balance=DAY)
+    machine = world.machine()
+    passes(world, machine, 2 * DAY, step=600.0)
+    assert world.fields["push_active"] == 1.0
+    assert world.fields["balance_due"] == 0.0
+    assert world.request() is None
+    assert world.fields["absorption_target_hours"] == 8.0
+    assert world.fields["absorption_reason"] == (
+        "long: a push to top balance runs")
+    assert world.state()["target"] == LONG
+
+
+def test_a_push_to_top_balance_asks_for_the_long_time(tmp_path):
+    world = pushed(tmp_path, soc=99.0, charger_hours=2.0, last_balance=DAY)
+    world.machine().once()
+    assert world.request()["absorption_time_hours"] == 8.0
+    assert world.fields["absorption_reason"] == (
+        "long: a push to top balance runs")
+
+
+def test_a_full_pack_goes_short_once_the_push_ends(tmp_path):
+    world = pushed(tmp_path, soc=99.0, charger_hours=8.0, last_balance=DAY)
+    machine = world.machine()
+    passes(world, machine, 7 * HOUR, step=600.0)
+    override.stop_push(path=str(tmp_path / "switches.json"))
+    passes(world, machine, 60)
+    assert world.fields["push_active"] == 0.0
+    assert world.request()["absorption_time_hours"] == 2.0
+
+
+def test_the_first_target_the_charger_holds_is_kept_with_no_request(
+        tmp_path):
+    """No state file, and the charger already holds the target: the target
+    is kept and its hold starts, and nothing is asked."""
+    world = World(tmp_path, soc=60.0, charger_hours=8.01, last_balance=DAY)
+    machine = world.machine()
+    machine.once()
+    assert world.request() is None
+    assert world.state() == {"target": LONG, "changed_monotonic": 1000.0,
+                             "last_id": None, "backoff": 0, "boot_id": BOOT}
+    assert world.fields["absorption_target_hours"] == 8.0
+    assert world.fields["absorption_in_sync"] == 1.0
+    assert "absorption_last_request_age_s" not in world.fields
+    # The hold started with it.
+    world.soc = 99.0
+    passes(world, machine, 6 * HOUR - 60)
+    assert world.request() is None
+    assert world.fields["absorption_reason"].startswith("hold: wants short")
+    passes(world, machine, 60)
+    assert world.request()["absorption_time_hours"] == 2.0
+
+
+@pytest.mark.parametrize("hours, age", [(None, 1.0), (8.0, 601.0)])
+def test_the_first_target_is_asked_for_without_a_fresh_charger_reading(
+        tmp_path, hours, age):
+    world = World(tmp_path, soc=60.0, last_balance=DAY)
+    if hours is None:
+        world.charger = None
+    world.charger_age = age
+    world.machine().once()
+    assert world.request()["absorption_time_hours"] == 8.0
+
+
+def test_a_changed_target_is_asked_for_though_the_charger_holds_it(tmp_path):
+    """Only the first target is taken from the charger. A change is always
+    asked for, and the collector skips a time the charger already holds."""
+    world = World(tmp_path, soc=99.0, charger_hours=8.0, last_balance=DAY)
+    machine = world.machine()
+    machine.once()
+    world.carry_out()
+    passes(world, machine, 6 * HOUR - 60)
+    assert world.request()["id"] == 1
+    # Set by hand to the time the next target wants.
+    world.charger["cfg_absorption_time_h"] = 8.0
+    world.soc = 50.0
+    passes(world, machine, 60)
+    assert (world.request()["id"],
+            world.request()["absorption_time_hours"]) == (2, 8.0)
+
+
+def test_a_charger_that_keeps_failing_is_asked_less_and_less_often(tmp_path):
+    """Hourly would be 73 requests in three days. The wait doubles with
+    each failure in a row, from 2 h up to 24 h."""
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
+    machine = world.machine()
+    seen = set()
+    for _ in range(int(3 * DAY // 600)):
+        machine.once()
+        request = world.request()
+        if request["id"] not in seen:
+            seen.add(request["id"])
+            world.carry_out(vedirect.WRITE_FAILED)
+        world.advance(600.0)
+    assert len(seen) == 6
+    assert world.state()["backoff"] == 5
+
+
+def test_the_wait_after_failed_requests_doubles_up_to_a_day(tmp_path):
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
+    machine = world.machine()
+    machine.once()
+    world.carry_out(vedirect.WRITE_FAILED)
+    left_at = [world.mono]
+    for _ in range(int(6 * DAY // 600)):
+        world.advance(600.0)
+        machine.once()
+        request = world.request()
+        if request["monotonic"] != left_at[-1]:
+            left_at.append(request["monotonic"])
+            world.carry_out(vedirect.WRITE_FAILED)
+    gaps = [(b - a) / HOUR for a, b in zip(left_at, left_at[1:])]
+    assert gaps[:7] == [2.0, 4.0, 8.0, 16.0, 24.0, 24.0, 24.0]
+
+
+def test_a_skipped_request_keeps_the_hourly_wait_after_failures(tmp_path):
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
+    machine = world.machine()
+    machine.once()
+    world.carry_out(vedirect.WRITE_FAILED)
+    passes(world, machine, 2 * HOUR)
+    assert world.request()["id"] == 2
+    world.carry_out(vedirect.WRITE_SKIPPED)
+    passes(world, machine, HOUR)
+    assert world.request()["id"] == 3
+    assert world.state()["backoff"] == 0
+
+
+def test_the_wait_starts_again_after_a_write_goes_through(tmp_path):
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
+    machine = world.machine()
+    machine.once()
+    world.carry_out(vedirect.WRITE_FAILED)
+    passes(world, machine, 2 * HOUR)
+    world.carry_out(vedirect.WRITE_FAILED)
+    passes(world, machine, 4 * HOUR)
+    assert world.request()["id"] == 3
+    world.carry_out()
+    # Set back by hand, after a write that went through.
+    world.charger["cfg_absorption_time_h"] = 2.0
+    passes(world, machine, HOUR)
+    assert world.request()["id"] == 4
+    assert world.state()["backoff"] == 0
+
+
+def test_the_wait_starts_again_when_the_target_changes(tmp_path):
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
+    machine = world.machine()
+    machine.once()
+    world.carry_out(vedirect.WRITE_FAILED)
+    passes(world, machine, 2 * HOUR)
+    world.carry_out(vedirect.WRITE_FAILED)
+    passes(world, machine, 4 * HOUR)
+    world.carry_out(vedirect.WRITE_FAILED)
+    assert world.state()["backoff"] == 2
+    world.soc = 99.0
+    world.charger["cfg_absorption_time_h"] = 8.0
+    passes(world, machine, 60)
+    assert world.request()["absorption_time_hours"] == 2.0
+    assert world.state()["backoff"] == 0
+
+
+def test_the_wait_starts_again_when_the_switch_is_turned_off_and_on(
+        tmp_path):
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
+    machine = world.machine()
+    machine.once()
+    world.carry_out(vedirect.WRITE_FAILED)
+    passes(world, machine, 2 * HOUR)
+    world.carry_out(vedirect.WRITE_FAILED)
+    assert world.state()["backoff"] == 1
+    absorption.write_enabled(world.files["switch_file"], False,
+                             world.files["request_file"])
+    absorption.write_enabled(world.files["switch_file"], True,
+                             world.files["request_file"])
+    passes(world, machine, 60)
+    assert world.request()["id"] == 3
+    assert world.state()["backoff"] == 0
+    world.carry_out(vedirect.WRITE_FAILED)
+    passes(world, machine, 2 * HOUR - 60)
+    assert world.request()["id"] == 3
+    passes(world, machine, 60)
+    assert world.request()["id"] == 4
+
+
+def test_the_wait_after_failures_is_kept_across_a_restart(tmp_path):
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
+    machine = world.machine()
+    machine.once()
+    world.carry_out(vedirect.WRITE_FAILED)
+    passes(world, machine, 2 * HOUR)
+    world.carry_out(vedirect.WRITE_FAILED)
+    again = world.machine()
+    passes(world, again, 4 * HOUR - 60)
+    assert world.request()["id"] == 2
+    passes(world, again, 60)
+    assert world.request()["id"] == 3
+
+
+@pytest.mark.parametrize("backoff, failed, wait", [
+    (0, False, HOUR), (5, False, HOUR), (0, True, 2 * HOUR),
+    (1, True, 4 * HOUR), (3, True, 16 * HOUR), (4, True, DAY),
+    (10 ** 9, True, DAY), (-3, True, 2 * HOUR), (None, True, 2 * HOUR),
+])
+def test_the_wait_doubles_for_each_failed_request(backoff, failed, wait):
+    assert absorption.resend_wait(backoff, failed) == wait
+
+
+def test_only_a_failure_of_the_request_that_stands_counts():
+    standing = absorption.Standing(7, 800, 10.0)
+
+    def reads(write_id, result):
+        return absorption.Charger(2.0, 255.0, write_id, result)
+    assert absorption.failed_request(reads(7, vedirect.WRITE_FAILED),
+                                     standing)
+    assert not absorption.failed_request(reads(6, vedirect.WRITE_FAILED),
+                                         standing)
+    assert not absorption.failed_request(reads(7, vedirect.WRITE_SKIPPED),
+                                         standing)
+    assert not absorption.failed_request(reads(None, None), standing)
+    assert not absorption.failed_request(reads(7, vedirect.WRITE_FAILED),
+                                         None)
+
+
 def test_a_target_in_step_with_the_charger_asks_nothing_more(tmp_path):
     world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
     machine = world.machine()
@@ -422,12 +662,11 @@ def test_a_target_in_step_with_the_charger_asks_nothing_more(tmp_path):
     assert world.fields["absorption_last_result"] == vedirect.WRITE_OK
 
 
-@pytest.mark.parametrize("result", [vedirect.WRITE_SKIPPED,
-                                    vedirect.WRITE_FAILED, None])
+@pytest.mark.parametrize("result", [vedirect.WRITE_SKIPPED, None])
 def test_a_charger_still_off_target_is_asked_again_after_an_hour(
         tmp_path, result):
-    """A request the collector skipped, failed or never saw is asked again
-    once it is an hour old, with a higher id, and not before."""
+    """A request the collector skipped or never saw is asked again once it
+    is an hour old, with a higher id, and not before."""
     world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
     machine = world.machine()
     machine.once()
@@ -583,7 +822,7 @@ def test_a_switch_turned_off_during_the_pass_leaves_no_request(
         tmp_path, monkeypatch):
     """Off lands after the pass read the switch and before the request is
     written. No request stands, and the target is not kept."""
-    world = World(tmp_path, soc=60.0, last_balance=DAY)
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
     real = absorption.step
 
     def then_off(*args, **kwargs):
@@ -601,7 +840,7 @@ def test_a_switch_turned_off_during_the_pass_leaves_no_request(
 
 def test_a_switch_turned_off_during_the_write_leaves_no_request(
         tmp_path, monkeypatch):
-    world = World(tmp_path, soc=60.0, last_balance=DAY)
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
     real = absorption.write_request
 
     def then_off(*args, **kwargs):
@@ -659,7 +898,7 @@ def test_a_reboot_keeps_the_target_and_not_the_hold(tmp_path):
 @pytest.mark.parametrize("text", ["", "{", "[]", '{"target": "sideways"}',
                                   '{"target": 1, "last_id": "x"}'])
 def test_a_damaged_state_file_reads_as_no_target(tmp_path, text):
-    world = World(tmp_path, soc=97.0, last_balance=DAY)
+    world = World(tmp_path, soc=97.0, charger_hours=2.0, last_balance=DAY)
     pathlib.Path(world.files["state_file"]).write_text(text)
     world.machine().once()
     # With no target before, a charge under 98% is long.
@@ -667,7 +906,7 @@ def test_a_damaged_state_file_reads_as_no_target(tmp_path, text):
 
 
 def test_the_state_is_written_only_when_it_changes(tmp_path, monkeypatch):
-    world = World(tmp_path, soc=60.0, last_balance=DAY)
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
     writes = []
     real = absorption.write_state
 
@@ -679,9 +918,10 @@ def test_the_state_is_written_only_when_it_changes(tmp_path, monkeypatch):
     machine.once()
     world.carry_out()
     passes(world, machine, 2 * DAY, step=60.0)
-    assert writes == [{"target": LONG, "changed": 1000.0, "last_id": 1}]
+    assert writes == [{"target": LONG, "changed": 1000.0, "last_id": 1,
+                       "backoff": 0}]
     assert world.state() == {"target": LONG, "changed_monotonic": 1000.0,
-                             "last_id": 1, "boot_id": BOOT}
+                             "last_id": 1, "backoff": 0, "boot_id": BOOT}
 
 
 @pytest.mark.parametrize("seed, first", [
@@ -749,7 +989,7 @@ def test_a_request_that_cannot_be_written_is_reported_once_and_tried_again(
 
 def test_a_state_that_cannot_be_kept_does_not_stop_the_request(
         tmp_path, capsys):
-    world = World(tmp_path, soc=60.0, last_balance=DAY)
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
     os.mkdir(world.files["state_file"])
     machine = world.machine()
     passes(world, machine, 600.0)
@@ -822,6 +1062,29 @@ def test_a_pass_that_cannot_judge_keeps_the_target_and_writes_nothing(
     taken = absorption.step(soc, due, 5000.0, None, SHORT, enabled=enabled,
                             trusted=trusted, charger=charger(8.0, battery))
     assert taken == absorption.Step(SHORT, 2.0, False, False, reason)
+
+
+@pytest.mark.parametrize("due", [False, True, None])
+def test_a_pass_with_a_push_running_wants_the_long_time(due):
+    taken = absorption.step(99.0, due, 5000.0, None, None, pushing=True,
+                            charger=charger(2.0))
+    assert taken == absorption.Step(LONG, 8.0, True, True,
+                                    "long: a push to top balance runs")
+
+
+@pytest.mark.parametrize("hours, write", [
+    (8.0, False), (7.99, False), (7.98, True), (None, True)])
+def test_a_first_target_is_asked_for_unless_the_charger_holds_it(hours,
+                                                                 write):
+    taken = absorption.step(60.0, False, 5000.0, None, None,
+                            charger=charger(hours))
+    assert (taken.target, taken.change, taken.write) == (LONG, True, write)
+
+
+def test_a_changed_target_is_asked_for_whatever_the_charger_holds():
+    taken = absorption.step(60.0, False, 5000.0, None, SHORT,
+                            charger=charger(8.0))
+    assert (taken.target, taken.change, taken.write) == (LONG, True, True)
 
 
 def test_a_pass_with_an_unknown_battery_type_still_decides():
