@@ -697,6 +697,10 @@ balance**. It is nothing shed, with the push's limits laid over it. The \
 recorder counts as off in each gap of its cameras that is at least its \
 minimum gap.
 
+The estimates count every pack in the bank. While the **Weize pair** cell \
+reads NOT CARRYING LOAD, the Chins carries the whole bank alone, and the \
+bank holds less than the estimates assume.
+
 The base load runs all day. The cameras draw their night figure between \
 sunset and sunrise. The pump, the fans and the heaters are not counted. \
 Loads wired around their relay are part of the base load. A camera group \
@@ -782,7 +786,9 @@ def build():
         (6, 13, 6, 3, xy("Share of the bank's current", PACK_SHARE, "%")),
         (0, 16, 7, 7, loads_table()),
         (7, 16, 5, 7, note("How loads are measured", LOADS_NOTE)),
-        (0, 23, 12, 3, xy("Time the bank has read full", FULL_FOR, "min")),
+        (0, 23, 8, 3, xy("Time the bank has read full", FULL_FOR, "min")),
+        (8, 23, 4, 3, status_table("Weize pair", PAIR_STATUS, "read",
+                                   PAIR_COLUMNS)),
         (0, 26, 8, 5, estimates_table()),
         (8, 26, 4, 3, single("Load, last 24 hours", LOAD_24H, " kWh", 2)),
         (8, 29, 4, 2, single("Day length", DAY_LENGTH, " h", 1)),
@@ -1226,6 +1232,44 @@ CHINS_BALANCE_COLUMNS = [
     ("read", "read"), ("balance_due", "due"), ("push_active", "push"),
     ("push_hours_left", "push left"), ("hold_remaining_s", "hold left"),
     ("balance_target_met", "at target"),
+]
+
+PAIR_STATUS = """\
+// Whether the packs with no meter of their own carry their share of the
+// bank's current, from the controller's newest publish in the last ten
+// minutes. "state" is "not carrying load" once they have carried under 12% of
+// the bank's current for 20 minutes while the bank carried 4 A or more, and
+// "carrying load" once they carry 20% or more again. It is empty until the
+// controller has decided, and it holds through hours when the bank carries
+// less. "share" is the percent they carried over the last 20 minutes of such
+// current. "read" is how long ago the controller published.
+
+ago = (t) => string(v: duration(v: (int(v: now()) - int(v: t)) / 1000000000 * 1000000000))
+
+""" + chins_control_newest(["pair_quiet", "pair_share_pct"]) + """\
+    |> map(
+        fn: (r) =>
+            ({
+                read: ago(t: r._time) + " ago",
+                pair_quiet:
+                    if not exists r.pair_quiet then
+                        ""
+                    else if r.pair_quiet > 0.5 then
+                        "NOT CARRYING LOAD"
+                    else
+                        "carrying load",
+                pair_share_pct:
+                    if exists r.pair_share_pct then
+                        string(v: int(v: r.pair_share_pct)) + " %"
+                    else
+                        "",
+            }),
+    )
+"""
+
+PAIR_COLUMNS = [
+    ("read", "read"), ("pair_quiet", "Weize pair"),
+    ("pair_share_pct", "share"),
 ]
 
 CHINS_PUSH_ENDS = """\

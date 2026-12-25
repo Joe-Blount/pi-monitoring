@@ -38,7 +38,8 @@ import os
 import sys
 
 from . import (absorption, balance, clock, decide, estimate, files, guard,
-               levels, meter, override, relay, resync, runway, spec, sun)
+               levels, meter, override, pairwatch, relay, resync, runway, spec,
+               sun)
 
 
 class LoopError(RuntimeError):
@@ -201,6 +202,11 @@ class Loop:
             self._absorption_state = absorption.read_state(
                 self._absorption["state_file"], self._boot)
             self._absorption_saved = dict(self._absorption_state)
+        # The watch on the packs that have no meter of their own.
+        watching = spec.load_pair_watch(node)
+        self._pair = None if watching is None else pairwatch.Watch(watching)
+        self._pair_fields = {}
+        self._pair_failing = False
         self._absorption_fields = {}
         self._absorption_failing = False
         self._absorption_request_failing = False
@@ -323,6 +329,8 @@ class Loop:
             self._watch_runway(readings, local_now, suns)
         if persist and self._absorption is not None:
             self._watch_absorption(readings, mono_now, verdict)
+        if persist and self._pair is not None:
+            self._watch_pair(readings, mono_now)
         if persist:
             # The last top balance goes to the card before the state that
             # says its hold completed. See Tracker.restore.
@@ -858,6 +866,18 @@ class Loop:
                            local_now, today["sunrise"], today["sunset"]
                            ) or none
 
+    def _watch_pair(self, readings, mono_now):
+        """Give the watch on the unmetered packs this pass. A failure is
+        reported once and otherwise ignored: controlling is the job."""
+        try:
+            self._pair_fields = self._pair.step(readings, mono_now)
+            self._pair_failing = False
+        except Exception as exc:
+            self._pair_fields = {}
+            if not self._pair_failing:
+                sys.stderr.write("pair watch: %s\n" % exc)
+            self._pair_failing = True
+
     def _watch_absorption(self, readings, mono_now, verdict):
         """Give the charger's absorption time manager this pass. A failure
         is reported once and otherwise ignored: controlling is the job.
@@ -1228,6 +1248,7 @@ class Loop:
         fields.update(self._runway_fields)
         fields.update(self._balance_fields)
         fields.update(self._absorption_fields)
+        fields.update(self._pair_fields)
         if self._meter is not None:
             fields.update(self._meter.base_fields())
             # Apart from the loads, so a load the node file disables still

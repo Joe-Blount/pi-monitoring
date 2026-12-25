@@ -928,6 +928,17 @@ It shows:
 - the current through each pack: the whole bank from the shunt, the Chins
   from its own reading, and the Weize pair as the difference, since it has
   no meter of its own.
+- the **Weize pair** cell. The controller watches the share of the bank's
+  current that the packs with no meter carry. While the bank carries 4 A or
+  more, it keeps the share over the last 20 minutes. The cell reads NOT
+  CARRYING LOAD once that share stays under 12% for 20 minutes. It reads
+  "carrying load" again at 20% or more for 5 minutes. A pack's protection
+  can open and leave the bank's voltage normal, so this cell is the one
+  place it shows. It holds its last state through hours when the bank carries
+  less, and it is empty after a restart until the bank has carried 4 A or
+  more long enough to decide. The fields are `pair_share_pct` and
+  `pair_quiet`. The node file's `pair_watch` block sets the limits. See
+  [monitoring/control/pairwatch.py](../monitoring/control/pairwatch.py).
 - each pack's share of the bank's current, in percent, left out while the
   bank carries under two amps, and the Chins's share of each day's
   throughput as a flat step. A share above 100 or below 0 means one pack is

@@ -1,0 +1,144 @@
+"""The watch on the packs that have no meter: the share they carry of the
+bank's current, and whether they have stopped carrying it."""
+
+import pytest
+
+from monitoring.control import pairwatch
+
+SPEC = {"bank": {"device": "shunt", "field": "shunt_amps"},
+        "pack": {"device": "bms", "field": "pack_amps"},
+        "min_amps": 4.0, "quiet_below_pct": 12.0, "back_above_pct": 20.0,
+        "stale_after": 300.0, "quiet_for": 1200.0, "back_for": 300.0}
+
+
+def readings(bank, pack, at, age=1.0):
+    return {"shunt": {"fields": {"shunt_amps": bank}, "age_seconds": age,
+                      "taken_at": at},
+            "bms": {"fields": {"pack_amps": pack}, "age_seconds": age,
+                    "taken_at": at}}
+
+
+def run(watch, bank, pack, seconds, start=0.0, every=30.0):
+    out = {}
+    now = start
+    while now <= start + seconds:
+        out = watch.step(readings(bank, pack, now), now)
+        now += every
+    return out, now
+
+
+def test_a_pair_carrying_its_share_is_not_quiet():
+    watch = pairwatch.Watch(SPEC)
+    out, _ = run(watch, -5.2, -3.7, 1500)
+    assert out["pair_share_pct"] == pytest.approx(28.8, abs=0.1)
+    assert out["pair_quiet"] == 0.0 or "pair_quiet" not in out
+    assert watch.quiet is not True
+
+
+def test_a_pair_carrying_nothing_is_quiet_after_the_quiet_time():
+    watch = pairwatch.Watch(SPEC)
+    out, _ = run(watch, -5.2, -5.4, 1100)
+    assert "pair_quiet" not in out
+    out, _ = run(watch, -5.2, -5.4, 400, start=1110.0)
+    assert out["pair_quiet"] == 1.0
+
+
+def test_the_share_is_taken_in_the_banks_direction_while_charging():
+    watch = pairwatch.Watch(SPEC)
+    out, _ = run(watch, 6.0, 3.6, 600)
+    assert out["pair_share_pct"] == pytest.approx(40.0, abs=0.1)
+
+
+def test_a_bank_carrying_less_than_the_minimum_is_not_judged():
+    watch = pairwatch.Watch(SPEC)
+    out, _ = run(watch, -1.8, -2.0, 3000)
+    assert out == {}
+
+
+def test_quiet_holds_through_a_stretch_of_low_current():
+    watch = pairwatch.Watch(SPEC)
+    run(watch, -5.2, -5.4, 1500)
+    assert watch.quiet is True
+    out, _ = run(watch, -1.0, -1.2, 3000, start=1600.0)
+    assert out["pair_quiet"] == 1.0
+
+
+def test_quiet_clears_when_the_pair_carries_its_share_again_for_the_back_time():
+    watch = pairwatch.Watch(SPEC)
+    _, now = run(watch, -5.2, -5.4, 1500)
+    assert watch.quiet is True
+    out, _ = run(watch, -5.2, -3.7, 1500, start=now)
+    assert out["pair_quiet"] == 0.0
+
+
+def test_a_stale_reading_adds_nothing():
+    watch = pairwatch.Watch(SPEC)
+    out = {}
+    for step in range(100):
+        out = watch.step(readings(-5.2, -5.4, step * 30.0, age=900.0),
+                         step * 30.0)
+    assert out == {}
+
+
+def test_the_same_reading_seen_on_two_passes_counts_once():
+    watch = pairwatch.Watch(SPEC)
+    for step in range(100):
+        watch.step(readings(-5.2, -5.4, 0.0), step * 30.0)
+    assert len(watch._window) <= 1
+
+
+def test_nothing_is_published_before_a_decision_and_without_readings():
+    watch = pairwatch.Watch(SPEC)
+    assert watch.step({}, 0.0) == {}
+    for bad in (float("nan"), float("inf"), True, None, "3"):
+        assert watch.step(readings(bad, -5.0, 1.0), 1.0) == {}
+
+
+# -- the block in the node file ----------------------------------------------
+
+import types
+
+from monitoring.control import spec
+
+
+def _node(block):
+    devices = [types.SimpleNamespace(name=n, enabled=True)
+               for n in ("shunt", "bms")]
+    return types.SimpleNamespace(control={"pair_watch": block}
+                                 if block is not None else {},
+                                 devices=devices)
+
+
+GOOD = {"bank": {"device": "shunt", "field": "shunt_amps"},
+        "pack": {"device": "bms", "field": "pack_amps"}}
+
+
+def test_a_node_with_no_block_has_no_watch():
+    assert spec.load_pair_watch(_node(None)) is None
+
+
+def test_the_block_reads_with_its_defaults():
+    got = spec.load_pair_watch(_node(GOOD))
+    assert got["min_amps"] == 4.0
+    assert (got["quiet_below_pct"], got["back_above_pct"]) == (12.0, 20.0)
+    assert (got["stale_after"], got["quiet_for"], got["back_for"]) == (
+        300.0, 1200.0, 300.0)
+
+
+@pytest.mark.parametrize("change", [
+    {"bank": {"device": "nowhere", "field": "x"}},
+    {"pack": GOOD["bank"]},
+    {"min_amps": 0},
+    {"min_amps": True},
+    {"quiet_below_pct": 30},
+    {"back_above_pct": 101},
+    {"quiet_for": 0},
+    {"surprise": 1}])
+def test_a_block_the_controller_cannot_use_is_refused(change):
+    with pytest.raises(spec.SpecError):
+        spec.load_pair_watch(_node(dict(GOOD, **change)))
+
+
+def test_a_block_missing_a_source_is_refused():
+    with pytest.raises(spec.SpecError):
+        spec.load_pair_watch(_node({"bank": GOOD["bank"]}))

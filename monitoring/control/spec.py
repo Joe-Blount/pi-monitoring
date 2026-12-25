@@ -105,8 +105,8 @@ DAY_SECONDS = 86400.0
 #: the machine had previously been up. A path here could only move the writes
 #: onto the card in exchange for state that is thrown away on arrival.
 CONTROL_KEYS = {"absorption", "balance", "enabled", "guard", "loads",
-                "loop_interval", "meter", "resync", "relay_trigger", "runway",
-                "spare_pins"}
+                "loop_interval", "meter", "pair_watch", "resync",
+                "relay_trigger", "runway", "spare_pins"}
 
 #: Keys this module answers for itself, with the reason an operator needs.
 #:
@@ -1499,6 +1499,57 @@ def _absolute(where, value, what):
     if not isinstance(value, str) or not value.startswith("/"):
         _fail(where, "%s must be an absolute path, found %r" % (what, value))
     return value
+
+
+PAIR_WATCH_KEYS = {"bank", "pack", "stale_after", "min_amps",
+                   "quiet_below_pct", "back_above_pct", "quiet_for",
+                   "back_for"}
+
+
+def load_pair_watch(node):
+    """The node's watch on the packs that have no meter, or None when its
+    control block has none.
+
+    `bank` is the whole bank's current and `pack` the metered pack's, each a
+    device and field. A reading older than `stale_after` (5 minutes by
+    default) counts as none. The watch looks only while the bank carries at
+    least `min_amps` (4 by default). The unmetered packs are quiet when they
+    carry under `quiet_below_pct` of it (12) for `quiet_for` (20 minutes),
+    and back when they carry `back_above_pct` (20) or more for `back_for`
+    (5 minutes). See monitoring/control/pairwatch.py.
+    """
+    raw = node.control.get("pair_watch")
+    if raw is None:
+        return None
+    where = "control pair_watch"
+    _only(where, raw, PAIR_WATCH_KEYS)
+    _required(where, raw, "bank", "pack")
+    devices = {device.name for device in node.devices if device.enabled}
+    bank = _source(where + " bank", raw["bank"], devices)
+    pack = _source(where + " pack", raw["pack"], devices)
+    if bank == pack:
+        _fail(where, "bank and pack read the same field, so the share would "
+                     "always be nothing")
+    min_amps = _number(where, raw.get("min_amps", 4.0), "min_amps")
+    if min_amps <= 0:
+        _fail(where, "min_amps must be above 0, found %g" % min_amps)
+    quiet_below = _number(where, raw.get("quiet_below_pct", 12.0),
+                          "quiet_below_pct")
+    back_above = _number(where, raw.get("back_above_pct", 20.0),
+                         "back_above_pct")
+    if not 0 < quiet_below < back_above <= 100:
+        _fail(where, "needs 0 < quiet_below_pct < back_above_pct <= 100, "
+                     "found %g and %g" % (quiet_below, back_above))
+    return {
+        "bank": bank, "pack": pack, "min_amps": min_amps,
+        "quiet_below_pct": quiet_below, "back_above_pct": back_above,
+        "stale_after": _duration(where, raw.get("stale_after", "5m"),
+                                 "stale_after", allow_zero=False),
+        "quiet_for": _duration(where, raw.get("quiet_for", "20m"),
+                               "quiet_for", allow_zero=False),
+        "back_for": _duration(where, raw.get("back_for", "5m"), "back_for",
+                              allow_zero=False),
+    }
 
 
 def load_absorption(node, loads):

@@ -401,6 +401,22 @@ control:
         cameras_far: "off"
       auto_off: [nvr]
 
+  # The packs with no meter of their own. Their current is what is left of
+  # the bank's once the Chins' is taken away. While the bank carries at least
+  # min_amps, the controller publishes the share they carry as pair_share_pct,
+  # and pair_quiet is 1 once it has stayed under quiet_below_pct for
+  # quiet_for. Their protection can open and leave the bank's voltage normal,
+  # so this is the one place it shows. It is back at back_above_pct or more
+  # for back_for. See monitoring/control/pairwatch.py.
+  pair_watch:
+    bank: {device: shunt, field: shunt_amps}
+    pack: {device: bms, field: pack_amps}
+    min_amps: 4
+    quiet_below_pct: 12
+    back_above_pct: 20
+    quiet_for: 20m
+    back_for: 5m
+
   # The charger's absorption time. Long while the Chins reads under
   # short_at_pct or a top balance is due, so the cells reach the top and
   # balance there. Short once it reads short_at_pct or more with none due,

@@ -35,7 +35,8 @@ class FakeDevice:
 
 class FakeNode:
     def __init__(self, loads, devices=("bms", "mppt", "shunt"), meter=None,
-                 resync=None, battery=None, guard=None, runway=None):
+                 resync=None, battery=None, guard=None, runway=None,
+                 pair_watch=None):
         self.devices = [FakeDevice(name) for name in devices]
         self.control = {"loads": loads, "relay_trigger": "high"}
         self.battery = battery or {}
@@ -47,6 +48,8 @@ class FakeNode:
             self.control["guard"] = guard
         if runway is not None:
             self.control["runway"] = runway
+        if pair_watch is not None:
+            self.control["pair_watch"] = pair_watch
 
 
 LADDER = {
@@ -79,7 +82,7 @@ def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
           switches=None, loads=None, boot=BOOT, prune=None, meter=None,
           resync=None, battery=None, guard=None, drop=None,
           restore_shedding=None, runway=None, devices=("bms", "mppt", "shunt"),
-          latch_path=None):
+          latch_path=None, pair_watch=None):
     """A loop whose world is entirely under the test's control."""
     pin = relay.Pretend(23, relay.ENERGIZE_TO_SHED, relay.HIGH)
     published = {}
@@ -90,7 +93,8 @@ def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
 
     machine = loop.Loop(
         FakeNode(loads or {"cameras": CAMERAS}, devices=devices, meter=meter,
-                 resync=resync, battery=battery, guard=guard, runway=runway),
+                 resync=resync, battery=battery, guard=guard, runway=runway,
+                 pair_watch=pair_watch),
         LOCATION, ZONE,
         relays={"cameras": pin},
         now=lambda: state["now"],
@@ -2202,3 +2206,61 @@ def test_the_runway_never_changes_what_a_load_does(tmp_path):
         devices=("bms", "mppt", "shunt", "forecast"))
     watched.once()
     assert pin_two.levels == pin.levels
+
+
+# -- the watch on the packs that have no meter --------------------------------
+
+PAIR_WATCH = {"bank": {"device": "shunt", "field": "shunt_amps"},
+              "pack": {"device": "bms", "field": "pack_amps"},
+              "quiet_for": "10m", "back_for": "2m"}
+
+
+def pair_readings(bank, pack, at):
+    out = reading()
+    out["bms"]["fields"]["pack_amps"] = pack
+    out["bms"]["taken_at"] = at
+    out["shunt"] = {"fields": {"shunt_amps": bank}, "age_seconds": 1.0,
+                    "taken_at": at}
+    return out
+
+
+def pair_fields(published):
+    return {k: v for k, v in published["fields"].items()
+            if k.startswith("pair_")}
+
+
+def test_a_pair_that_carries_nothing_is_published_as_quiet(tmp_path):
+    machine, _, published, state = build(tmp_path, pair_watch=PAIR_WATCH)
+    for step in range(30):
+        state["mono"] = step * 30.0
+        state["readings"] = pair_readings(-5.2, -5.4, state["mono"])
+        machine.once()
+    fields = pair_fields(published)
+    assert fields["pair_quiet"] == 1.0
+    assert fields["pair_share_pct"] < 5.0
+
+
+def test_a_pair_that_carries_its_share_is_published_as_not_quiet(tmp_path):
+    machine, _, published, state = build(tmp_path, pair_watch=PAIR_WATCH)
+    for step in range(30):
+        state["mono"] = step * 30.0
+        state["readings"] = pair_readings(-5.2, -3.6, state["mono"])
+        machine.once()
+    assert pair_fields(published)["pair_quiet"] == 0.0
+
+
+def test_a_node_with_no_pair_watch_publishes_nothing_about_a_pair(tmp_path):
+    machine, _, published, _ = build(tmp_path)
+    machine.once()
+    assert pair_fields(published) == {}
+
+
+def test_a_failing_pair_watch_does_not_stop_the_controller(tmp_path):
+    machine, pin, published, state = build(tmp_path, pair_watch=PAIR_WATCH)
+
+    def broken(*_):
+        raise RuntimeError("boom")
+    machine._pair.step = broken
+    machine.once()
+    assert pair_fields(published) == {}
+    assert pin.levels != [] or published["fields"]
