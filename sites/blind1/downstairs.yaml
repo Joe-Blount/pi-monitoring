@@ -398,6 +398,29 @@ control:
         cameras_far: "off"
       auto_off: [nvr]
 
+  # The charger's absorption time. Long while the Chins reads under
+  # short_at_pct or a top balance is due, so the cells reach the top and
+  # balance there. Short once it reads short_at_pct or more with none due,
+  # so a full pack does not sit at the absorption voltage. A short target
+  # goes long again only under long_below_pct, and the target changes at
+  # most once in six hours. The charge is the one the ladders read, with
+  # the same stale limit. The controller leaves a request in the mppt
+  # device's request_file, and that device's collector writes the time
+  # and nothing else, only while the charger is user defined. Turn it off
+  # on the override page or with sudo control absorption off. See
+  # monitoring/control/absorption.py.
+  absorption:
+    source: {device: bms, field: state_of_charge_pct}
+    stale_after: 10m
+    charger: mppt
+    request_file: /var/lib/monitoring/absorption-request.json
+    switch_file: /var/lib/monitoring/absorption-switch.json
+    state_file: /var/lib/monitoring/absorption-state.json
+    long_hours: 8
+    short_hours: 2
+    long_below_pct: 95
+    short_at_pct: 98
+
   loads:
 
     # Three DC branches, each on its own relay and switched on its 12 V

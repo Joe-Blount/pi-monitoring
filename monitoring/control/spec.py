@@ -19,7 +19,7 @@ import math
 
 from ..duration import DurationError
 from ..duration import seconds as _seconds
-from . import balance, levels, override, relay, runway
+from . import absorption, balance, levels, override, relay, runway
 
 #: Load types a controller will drive. Anything else declared is refused at
 #: load time rather than skipped at run time, because a load the file says is
@@ -103,8 +103,9 @@ DAY_SECONDS = 86400.0
 #: since restarted at zero, so keeping them would hold a dwell for as long as
 #: the machine had previously been up. A path here could only move the writes
 #: onto the card in exchange for state that is thrown away on arrival.
-CONTROL_KEYS = {"balance", "enabled", "guard", "loads", "loop_interval",
-                "meter", "resync", "relay_trigger", "runway", "spare_pins"}
+CONTROL_KEYS = {"absorption", "balance", "enabled", "guard", "loads",
+                "loop_interval", "meter", "resync", "relay_trigger", "runway",
+                "spare_pins"}
 
 #: Keys this module answers for itself, with the reason an operator needs.
 #:
@@ -166,6 +167,13 @@ BALANCE_KEYS = {"sources", "top_volts", "spread_below", "hold", "stale_after",
                 "push"}
 BALANCE_SOURCES = ("cell_max", "cell_spread")
 PUSH_KEYS = {"longest", "limit", "auto_off"}
+
+#: The keys of a control block's absorption, and the ones of them that
+#: absorption.resolve_settings reads. See monitoring/control/absorption.py.
+ABSORPTION_SETTINGS = ("long_hours", "short_hours", "long_below_pct",
+                       "short_at_pct")
+ABSORPTION_KEYS = {"source", "stale_after", "charger", "request_file",
+                   "switch_file", "state_file"} | set(ABSORPTION_SETTINGS)
 
 #: Keys an irrigation load may carry, and the keys of each of its blocks.
 IRRIGATION_KEYS = {"type", "enabled", "on_stale_data", "inverter", "pump",
@@ -1481,6 +1489,97 @@ def _push(where, raw, loads, longest_shed):
     if not limit and not auto:
         _fail(where, "needs a limit or an auto_off, or it holds nothing back")
     return {"longest": longest, "limit": limit, "auto_off": list(auto)}
+
+
+def _absolute(where, value, what):
+    if not isinstance(value, str) or not value.startswith("/"):
+        _fail(where, "%s must be an absolute path, found %r" % (what, value))
+    return value
+
+
+def load_absorption(node, loads):
+    """The node's charger absorption time manager, or None when its control
+    block has none.
+
+    `source` is the state of charge the manager reads, and it must be one
+    a shed ladder reads, so the manager and the ladders never act on two
+    figures. A reading older than `stale_after` (10 minutes by default)
+    counts as none. `charger` names the vedirect device whose collector
+    takes the requests: its `request_file` must be the block's, and its
+    `record_file` is where that collector keeps the id it last handled.
+    `switch_file` is the off switch and `state_file` the target kept across
+    a restart. `long_hours`, `short_hours`, `long_below_pct` and
+    `short_at_pct` are as absorption.resolve_settings reads them. The block
+    needs a balance block, since a top balance due decides the target. See
+    monitoring/control/absorption.py.
+    """
+    raw = node.control.get("absorption")
+    if raw is None:
+        return None
+    where = "control absorption"
+    _only(where, raw, ABSORPTION_KEYS)
+    _required(where, raw, "source", "charger")
+    devices = {device.name for device in node.devices if device.enabled}
+    source = _source(where + " source", raw["source"], devices)
+    ladders = []
+    for name in sorted(loads):
+        ladder = loads[name].get("shed_ladder")
+        if ladder and ladder["source"] not in ladders:
+            ladders.append(ladder["source"])
+    if ladders and source not in ladders:
+        _fail(where + " source", "reads %s.%s, and no shed ladder does. The "
+              "manager reads the state of charge the ladders read (%s), so "
+              "the two never act on different figures" % (
+                  source["device"], source["field"],
+                  ", ".join("%s.%s" % (s["device"], s["field"])
+                            for s in ladders)))
+    stale_after = _duration(where, raw.get("stale_after", "10m"),
+                            "stale_after", allow_zero=False)
+    if node.control.get("balance") is None:
+        _fail(where, "needs a balance block: whether a top balance is due "
+                     "decides the target, and without one it is never known")
+
+    charger = raw["charger"]
+    declared = {device.name: device for device in node.devices}
+    device = declared.get(charger) if isinstance(charger, str) else None
+    if device is None or not device.enabled:
+        _fail(where, "charger names %r, which this node does not declare, or "
+                     "which is declared and disabled. Its collector is the "
+                     "one that carries out a request" % (charger,))
+    if device.driver != "vedirect":
+        _fail(where, "charger %r has to be a vedirect device, found driver %r"
+                     % (charger, device.driver))
+    request_file = _absolute(where, raw.get("request_file",
+                                            absorption.REQUEST_FILE),
+                             "request_file")
+    if device.params.get("request_file") != request_file:
+        _fail(where, "request_file is %r, and device %r reads %r. The "
+                     "collector reads only its own request_file, so a "
+                     "request left anywhere else is never carried out"
+                     % (request_file, charger,
+                        device.params.get("request_file")))
+    record_file = _absolute(where + " charger", device.params.get(
+        "record_file"), "the device's record_file")
+    switch_file = _absolute(where, raw.get("switch_file",
+                                           absorption.SWITCH_FILE),
+                            "switch_file")
+    state_file = _absolute(where, raw.get("state_file",
+                                          absorption.STATE_FILE),
+                           "state_file")
+    named = [request_file, record_file, switch_file, state_file]
+    if len(set(named)) != len(named):
+        _fail(where, "request_file, the device's record_file, switch_file "
+                     "and state_file must be four different files, found %s"
+                     % ", ".join(named))
+    try:
+        settings = absorption.resolve_settings(
+            {key: raw[key] for key in ABSORPTION_SETTINGS if key in raw})
+    except ValueError as exc:
+        _fail(where, str(exc))
+    return {"source": source, "stale_after": stale_after, "charger": charger,
+            "request_file": request_file, "record_file": record_file,
+            "switch_file": switch_file, "state_file": state_file,
+            "settings": settings}
 
 
 def _ceiling(battery, margin):

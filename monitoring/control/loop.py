@@ -37,8 +37,8 @@ import math
 import os
 import sys
 
-from . import (balance, clock, decide, estimate, files, guard, levels, meter,
-               override, relay, resync, runway, spec, sun)
+from . import (absorption, balance, clock, decide, estimate, files, guard,
+               levels, meter, override, relay, resync, runway, spec, sun)
 
 
 class LoopError(RuntimeError):
@@ -189,6 +189,21 @@ class Loop:
         # The stored push a standing hold has recorded a balance for, so it
         # is recorded once for each push.
         self._renewed_for = None
+        # The charger's absorption time manager. The target, when it last
+        # changed and the last request id come back from the card. The
+        # stamp is on the monotonic clock, so it comes back only within one
+        # boot.
+        self._absorption = (spec.load_absorption(node, self.specs)
+                            if self.specs else None)
+        self._absorption_state = None
+        self._absorption_saved = None
+        if self._absorption is not None:
+            self._absorption_state = absorption.read_state(
+                self._absorption["state_file"], self._boot)
+            self._absorption_saved = dict(self._absorption_state)
+        self._absorption_fields = {}
+        self._absorption_failing = False
+        self._absorption_request_failing = False
         # When this process first found the clock untrusted, on the monotonic
         # clock, or None while it is trusted. A push is not held for longer
         # than its longest by a clock that stays untrusted.
@@ -302,6 +317,8 @@ class Loop:
             self._watch_estimate(local_now, suns)
         if persist and self._runway is not None:
             self._watch_runway(readings, local_now, suns)
+        if persist and self._absorption is not None:
+            self._watch_absorption(readings, mono_now, verdict)
         if persist:
             # The last top balance goes to the card before the state that
             # says its hold completed. See Tracker.restore.
@@ -826,6 +843,108 @@ class Loop:
                            local_now, today["sunrise"], today["sunset"]
                            ) or none
 
+    def _watch_absorption(self, readings, mono_now, verdict):
+        """Give the charger's absorption time manager this pass. A failure
+        is reported once and otherwise ignored: controlling is the job.
+
+        The pass reads the off switch, the charger's reading, the state of
+        charge the ladders read, whether a top balance is due as the tracker
+        gave it on this pass, and the request that stands. absorption.step
+        says what to do. The controller touches no device: it leaves a
+        request for the charger's collector, which carries it out under
+        rules of its own.
+        """
+        try:
+            self._absorption_fields = self._absorption_pass(
+                self._absorption, readings, mono_now, verdict)
+            self._absorption_failing = False
+        except Exception as exc:
+            self._absorption_fields = {
+                "absorption_reason": absorption.REASON_FAILED}
+            if not self._absorption_failing:
+                sys.stderr.write("absorption time: %s\n" % exc)
+            self._absorption_failing = True
+
+    def _absorption_pass(self, block, readings, mono_now, verdict):
+        state = self._absorption_state
+        enabled = absorption.read_enabled(block["switch_file"])
+        charger = absorption.charger_reading(readings, block["charger"])
+        due = self._balance_fields.get("balance_due")
+        standing = absorption.standing_request(block["request_file"],
+                                               self._boot, mono_now)
+        taken = absorption.step(
+            absorption.soc_reading(readings, block["source"],
+                                   block["stale_after"]),
+            None if due is None else due > 0.5, mono_now, state["changed"],
+            state["target"], block["settings"], enabled=enabled,
+            trusted=verdict.trusted, charger=charger, standing=standing)
+        if taken.write:
+            taken, enabled, standing = self._absorption_request(
+                block, taken, charger, standing, mono_now)
+        self._save_absorption(block)
+        return absorption.fields_for(taken, enabled, charger, standing)
+
+    def _absorption_request(self, block, taken, charger, standing, mono_now):
+        """Leave the request a pass asked for. Returns the pass as it came
+        out: what was decided, whether the manager is on, and the request
+        that stands.
+
+        The id is one above every id the controller, the request file, the
+        collector's record and the charger's reading know, so ids rise
+        across a restart too. The request is left with
+        write_request_unless_off, so it never outlives the off switch. A
+        changed target is kept only once its request stands. So a switch
+        turned off during the pass, or a request that cannot be written,
+        changes nothing, and the next pass tries again.
+        """
+        state = self._absorption_state
+        number = absorption.id_after(
+            state["last_id"], absorption.highest_id(block["request_file"],
+                                                    block["record_file"]),
+            charger.write_id)
+        try:
+            stands = absorption.write_request_unless_off(
+                block["request_file"], taken.hours, number,
+                block["switch_file"], now=mono_now, boot=self._boot)
+        except (OSError, ValueError) as exc:
+            # A request that reached the card before the error is in the
+            # request file, so the next id is above it all the same.
+            if not self._absorption_request_failing:
+                sys.stderr.write("absorption time request: %s\n" % exc)
+            self._absorption_request_failing = True
+            return (absorption.kept(state["target"], absorption.REASON_FAILED,
+                                    block["settings"]), True, standing)
+        self._absorption_request_failing = False
+        state["last_id"] = number
+        if not stands:
+            return (absorption.kept(state["target"],
+                                    absorption.REASON_DISABLED,
+                                    block["settings"]), False, None)
+        if taken.change:
+            state["target"] = taken.target
+            state["changed"] = mono_now
+        return taken, True, absorption.Standing(
+            number, int(round(taken.hours * 100)), 0.0)
+
+    def _save_absorption(self, block):
+        """Write the manager's state to the card when it differs from what
+        is there. The target changes at most once in six hours and a
+        request is left at most about once an hour, so the card is not worn
+        by it."""
+        state = self._absorption_state
+        if state == self._absorption_saved:
+            return
+        what = "the absorption time state"
+        try:
+            absorption.write_state(block["state_file"], state, self._boot)
+        except OSError as exc:
+            if what not in self._keep_failing:
+                sys.stderr.write("could not write %s: %s\n" % (what, exc))
+            self._keep_failing.add(what)
+        else:
+            self._keep_failing.discard(what)
+            self._absorption_saved = dict(state)
+
     def _undriven_branches(self):
         """The branches the node file turns off that the wiring leaves
         running: the meter's list of loads nothing drives, kept to the
@@ -1057,6 +1176,7 @@ class Loop:
         fields.update(self._estimate_fields)
         fields.update(self._runway_fields)
         fields.update(self._balance_fields)
+        fields.update(self._absorption_fields)
         if self._meter is not None:
             fields.update(self._meter.base_fields())
             # Apart from the loads, so a load the node file disables still

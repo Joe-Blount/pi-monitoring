@@ -9,7 +9,19 @@ one, because hours at absorption voltage do a full pack no good.
 This module decides the target and leaves a request for the charger's
 collector, which owns the serial port and enforces limits of its own. It
 reads no device and keeps no state. The controller passes in what it knows
-and keeps what comes back.
+and keeps what comes back, in a small state file that read_state and
+write_state read and write.
+
+One pass
+--------
+step() is what the controller does on each pass. It does nothing while
+the manager is off, while the clock is not trusted, while the charger
+reports a battery type other than user defined, and while there is no
+fresh state of charge or no top balance reading. Otherwise it calls
+decide(). A request is left when the target changes. It is also left
+when the charger reads a time other than the target and no request for
+the target younger than RESEND_SECONDS stands, so a request the collector
+skipped, failed or never saw is asked again, at most once an hour.
 
 The rule
 --------
@@ -59,6 +71,64 @@ DEFAULTS = {
 #: request: the target differs from the one before and may change.
 Decision = collections.namedtuple("Decision",
                                   ("target", "hours", "change", "reason"))
+
+#: Where the files are when the node file does not say: the request the
+#: charger's collector reads, the off switch, and the target the controller
+#: keeps across a restart. All on the card, beside the other files that
+#: outlive a reboot.
+REQUEST_FILE = os.path.join(files.PERSIST_DIR, "absorption-request.json")
+SWITCH_FILE = os.path.join(files.PERSIST_DIR, "absorption-switch.json")
+STATE_FILE = os.path.join(files.PERSIST_DIR, "absorption-state.json")
+
+#: How long a request for the target is given before another is left, while
+#: the charger still reads another time. The collector carries out no
+#: request older than this, so by then the one before can no longer be
+#: carried out.
+RESEND_SECONDS = vedirect.MAX_REQUEST_AGE_SECONDS
+
+#: The oldest a reading of the charger may be and still count. Its collector
+#: publishes one every 30 seconds.
+CHARGER_STALE_SECONDS = 600.0
+
+#: Every field the controller publishes about the manager. Some are absent
+#: on a pass that cannot give them: see fields_for().
+PUBLISHED_FIELDS = (
+    "absorption_enabled", "absorption_target_hours",
+    "absorption_charger_hours", "absorption_in_sync",
+    "absorption_last_result", "absorption_reason",
+    "absorption_last_request_age_s",
+)
+
+#: The words absorption_reason gives. Short, for a dashboard table.
+REASON_DISABLED = "disabled"
+REASON_UNTRUSTED = "clock untrusted"
+REASON_PRESET = "not user-defined: battery type %g"
+REASON_NO_CHARGE = "no reading: state of charge"
+REASON_NO_BALANCE = "no reading: top balance"
+REASON_LONG_BALANCE = "long: top balance due"
+REASON_LONG_CHARGE = "long: charge below %g%%"
+REASON_SHORT = "short: charge %g%% or more, no top balance due"
+REASON_SHORT_BAND = "short: charge from %g%% to %g%%, no top balance due"
+REASON_HOLD = "hold: wants %s, one change in %g h at most"
+REASON_FAILED = "failed, see the controller log"
+
+#: What the charger reads, from its collector: the absorption time in
+#: hours, the battery type, and the id and result of the last request it
+#: handled. Each is None when it is not known.
+Charger = collections.namedtuple(
+    "Charger", ("hours", "battery_type", "write_id", "result"))
+NO_CHARGER = Charger(None, None, None, None)
+
+#: The request that stands in the request file: its id, its time in
+#: hundredths of an hour, and its age in seconds on this boot's monotonic
+#: clock, None when that cannot be told.
+Standing = collections.namedtuple("Standing", ("id", "hundredths", "age"))
+
+#: What step() returns. `target` and `hours` are as decide() gives them,
+#: `change` is whether the target changed, `write` is whether to leave a
+#: request for `hours`, and `reason` is the words for absorption_reason.
+Step = collections.namedtuple(
+    "Step", ("target", "hours", "change", "write", "reason"))
 
 
 def _number(value):
@@ -172,6 +242,232 @@ def decide(soc_pct, balance_due, now, last_change_time, settings=None,
                 "once in %g h" % (why, max(elapsed, 0.0) / 3600.0,
                                   spec["min_change_seconds"] / 3600.0)))
     return Decision(wanted, _hours(wanted, spec), True, why)
+
+
+# -- one pass ---------------------------------------------------------------
+
+def _hundredths(hours):
+    return int(round(hours * 100))
+
+
+def in_sync(charger_hours, target_hours):
+    """Whether the charger holds the target's time: within 0.02 h of it,
+    the least change the collector writes. False when either is not
+    known."""
+    charger, target = _number(charger_hours), _number(target_hours)
+    if charger is None or target is None:
+        return False
+    return (abs(_hundredths(charger) - _hundredths(target))
+            < vedirect.MIN_ABSORPTION_CHANGE)
+
+
+def _waiting_for(standing, hours):
+    """Whether a request for `hours`, younger than RESEND_SECONDS, stands."""
+    return (standing is not None and standing.age is not None
+            and standing.hundredths == _hundredths(hours)
+            and 0.0 <= standing.age < RESEND_SECONDS)
+
+
+def _why(target, soc, balance_due, spec):
+    if target == LONG:
+        if balance_due:
+            return REASON_LONG_BALANCE
+        return REASON_LONG_CHARGE % spec["short_at_pct"]
+    if soc >= spec["short_at_pct"]:
+        return REASON_SHORT % spec["short_at_pct"]
+    return REASON_SHORT_BAND % (spec["long_below_pct"], spec["short_at_pct"])
+
+
+def kept(previous, reason, settings=None):
+    """A Step that keeps `previous`, changes nothing and writes nothing."""
+    spec = resolve_settings(settings)
+    if previous not in (LONG, SHORT):
+        previous = None
+    return Step(previous, _hours(previous, spec), False, False, reason)
+
+
+def step(soc_pct, balance_due, now, last_change_time, previous=None,
+         settings=None, enabled=True, trusted=True, charger=NO_CHARGER,
+         standing=None):
+    """What one controller pass does. Returns a Step.
+
+    `soc_pct`, `balance_due`, `now`, `last_change_time`, `previous` and
+    `settings` are as decide() takes them. `enabled` is the off switch,
+    `trusted` whether the wall clock is trusted, `charger` what the
+    charger reads, and `standing` the request in the request file, or None.
+
+    Nothing changes and nothing is written while the manager is off, the
+    clock is not trusted, the charger reads a battery type other than user
+    defined, or there is no reading of the state of charge or of the top
+    balance. Otherwise decide() gives the target. A request is written when
+    the target changes, and when the charger reads another time with no
+    request for the target younger than RESEND_SECONDS standing.
+    """
+    spec = resolve_settings(settings)
+    if previous not in (LONG, SHORT):
+        previous = None
+
+    def idle(reason):
+        return kept(previous, reason, spec)
+
+    if not enabled:
+        return idle(REASON_DISABLED)
+    if not trusted or _number(now) is None:
+        return idle(REASON_UNTRUSTED)
+    if (charger.battery_type is not None
+            and charger.battery_type != vedirect.USER_DEFINED_BATTERY):
+        return idle(REASON_PRESET % charger.battery_type)
+    soc = _number(soc_pct)
+    if soc is None or not 0.0 <= soc <= 100.0:
+        return idle(REASON_NO_CHARGE)
+    if not isinstance(balance_due, bool):
+        return idle(REASON_NO_BALANCE)
+    decision = decide(soc, balance_due, now, last_change_time, spec, previous)
+    if decision.change:
+        return Step(decision.target, decision.hours, True, True,
+                    _why(decision.target, soc, balance_due, spec))
+    free = decide(soc, balance_due, now, None, spec, previous)
+    if free.change:
+        reason = REASON_HOLD % (free.target,
+                                spec["min_change_seconds"] / 3600.0)
+    else:
+        reason = _why(decision.target, soc, balance_due, spec)
+    write = (decision.target is not None and charger.hours is not None
+             and not in_sync(charger.hours, decision.hours)
+             and not _waiting_for(standing, decision.hours))
+    return Step(decision.target, decision.hours, False, write, reason)
+
+
+def fields_for(step_taken, enabled, charger, standing):
+    """The fields to publish for a pass. The target, the charger's time,
+    the last result and the age of the request are left out when not
+    known. In sync is 1 only when both times are known and agree."""
+    out = {"absorption_enabled": 1.0 if enabled else 0.0,
+           "absorption_reason": step_taken.reason,
+           "absorption_in_sync": 1.0 if in_sync(charger.hours,
+                                                step_taken.hours) else 0.0}
+    if step_taken.hours is not None:
+        out["absorption_target_hours"] = float(step_taken.hours)
+    if charger.hours is not None:
+        out["absorption_charger_hours"] = float(charger.hours)
+    if charger.result is not None:
+        out["absorption_last_result"] = float(charger.result)
+    if standing is not None and standing.age is not None:
+        out["absorption_last_request_age_s"] = float(max(standing.age, 0.0))
+    return out
+
+
+# -- what the controller reads ----------------------------------------------
+
+def _whole(value):
+    """A request id as the collector takes one, or None."""
+    number = _number(value)
+    if (number is None or not number.is_integer()
+            or not 0 <= number <= vedirect.MAX_REQUEST_ID):
+        return None
+    return int(number)
+
+
+def charger_reading(readings, device):
+    """What the charger reads, from the readings the controller has, or
+    NO_CHARGER when its reading is older than CHARGER_STALE_SECONDS or
+    there is none."""
+    record = readings.get(device) or {}
+    age = _number(record.get("age_seconds"))
+    if age is None or age > CHARGER_STALE_SECONDS:
+        return NO_CHARGER
+    values = record.get("fields") or {}
+    return Charger(_number(values.get("cfg_absorption_time_h")),
+                   _number(values.get("cfg_battery_type")),
+                   _whole(values.get("cfg_write_id")),
+                   _number(values.get("cfg_write_result")))
+
+
+def soc_reading(readings, source, stale_after):
+    """The state of charge from `source`, {"device", "field"}, when its
+    reading is no older than `stale_after` and reads from 0 to 100. None
+    otherwise."""
+    record = readings.get(source["device"]) or {}
+    age = _number(record.get("age_seconds"))
+    value = _number((record.get("fields") or {}).get(source["field"]))
+    if age is None or age > stale_after or value is None:
+        return None
+    return value if 0.0 <= value <= 100.0 else None
+
+
+def standing_request(path, this_boot, now):
+    """The request in the request file, as a Standing, or None when there
+    is none or it is not a request the collector would take. Its age is
+    told only for a request written in this boot, on the monotonic clock
+    `now`, and not when it is stamped later than `now`."""
+    content = files.read_json(path)
+    parsed = vedirect.parse_request(content)
+    if parsed is None or parsed[0] is None or parsed[2] is not None:
+        return None
+    age = vedirect.request_age(content, this_boot, now)
+    if age is not None and age < 0:
+        age = None
+    return Standing(parsed[0], parsed[1], age)
+
+
+def highest_id(request_file, record_file):
+    """The highest request id the request file and the collector's record
+    name, or None.
+
+    The record is read with the collector's own reader. One that is damaged
+    names no id here. The collector then takes the request there as
+    handled, and that id is the request file's.
+    """
+    found = []
+    parsed = vedirect.parse_request(files.read_json(request_file))
+    if parsed is not None and parsed[0] is not None:
+        found.append(parsed[0])
+    try:
+        handled, outcome = vedirect.read_record(record_file)
+    except vedirect.RecordDamaged:
+        handled, outcome = None, None
+    if handled is not None:
+        found.append(handled)
+    if outcome is not None and outcome[0] != vedirect.NO_REQUEST_ID:
+        found.append(outcome[0])
+    return max(found) if found else None
+
+
+def id_after(*known):
+    """The id for the next request: one above the highest of `known`,
+    leaving out None, and 1 when none is known."""
+    ids = [value for value in known if value is not None]
+    return max(ids) + 1 if ids else 1
+
+
+# -- the state the controller keeps -----------------------------------------
+
+def read_state(path, this_boot):
+    """The target the controller keeps, as {"target", "changed",
+    "last_id"}.
+
+    `target` is LONG, SHORT or None. `changed` is when the target last
+    changed, on the monotonic clock, and None unless the file was written
+    in `this_boot`: that clock starts again at each boot. `last_id` is the
+    last request id written, or None. A missing or damaged file, or a value
+    that does not hold together, reads as none.
+    """
+    record = files.read_json(path) or {}
+    target = record.get("target")
+    changed = _number(record.get("changed_monotonic"))
+    if this_boot is None or record.get("boot_id") != this_boot:
+        changed = None
+    return {"target": target if target in (LONG, SHORT) else None,
+            "changed": changed, "last_id": _whole(record.get("last_id"))}
+
+
+def write_state(path, state, boot):
+    """Keep the target on the card, with the boot its stamp belongs to.
+    Mode 0644 and synced, as the other files kept across a reboot."""
+    files.write_json(path, {"target": state["target"],
+                            "changed_monotonic": state["changed"],
+                            "last_id": state["last_id"], "boot_id": boot},
+                     mode=0o644, durable=True)
 
 
 def write_request(path, hours, next_id, now=None, boot=None):
