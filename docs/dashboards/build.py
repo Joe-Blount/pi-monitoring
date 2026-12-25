@@ -692,6 +692,11 @@ ladder, described in words. Every camera group is put at that level. Levels \
 are lined up by position, not by battery charge. A group with fewer levels \
 stays at its deepest.
 
+When the node has a push to top balance, the last row is **Push to top \
+balance**. It is nothing shed, with the push's limits laid over it. The \
+recorder counts as off in each gap of its cameras that is at least its \
+minimum gap.
+
 The base load runs all day. The cameras draw their night figure between \
 sunset and sunrise. The pump, the fans and the heaters are not counted. \
 Loads wired around their relay are part of the base load. A camera group \

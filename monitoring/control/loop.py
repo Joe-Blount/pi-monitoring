@@ -800,7 +800,9 @@ class Loop:
             self._estimate_fields = estimate.day_estimate(
                 self._meter.results, self.specs, local_now, suns,
                 levels.describe, self._meter.spec["wired_around"],
-                self._undriven_branches())
+                self._undriven_branches(),
+                None if self._balance is None
+                else self._balance.spec["push"])
             self._estimate_failing = False
         except Exception as exc:
             self._estimate_key = None

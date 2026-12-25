@@ -1043,7 +1043,13 @@ It shows:
   describes it. The controller works the figures out from the load estimates
   and the hours each level allows. It puts each camera group at the level.
   A group with fewer levels stays at its deepest. The levels line up by
-  position, not by battery charge.
+  position, not by battery charge. When the node has a push to top balance,
+  the last row is "Push to top balance" with the loads it limits. It is
+  nothing shed with the push's limits laid over it. A load the push limits
+  runs only where the push's level lets it. A load named for auto off with
+  the push, such as the recorder, is off in each gap of at least its minimum
+  gap in which every load it follows is off. A gap is counted inside the
+  day, so one that goes on past midnight counts from midnight.
 
   The base load runs all day. A camera branch draws its night figure between
   sunset and sunrise. The pump, the fans and the heaters are not counted.

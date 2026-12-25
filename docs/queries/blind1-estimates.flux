@@ -12,6 +12,9 @@ import "strings"
 // level does. Only the base load and the camera groups with a ladder are in
 // it. The pump, the fans and the heaters are not.
 //
+// est_ah_push, when the node has a push to top balance, is nothing shed with
+// the push's limits laid over it. It sorts last.
+//
 // Amp-hours become kilowatt-hours at 13.2 V, the figure the load estimates
 // table uses.
 //
@@ -72,7 +75,7 @@ scenarios = join(tables: {h: hours, w: words}, on: ["step"])
         fn: (r) =>
             ({
                 key: 1,
-                order: if r.step == "normal" then 0 else int(v: r.step),
+                order: if r.step == "normal" then 0 else if r.step == "push" then 1000000 else int(v: r.step),
                 scenario: r.scenario,
                 kwh: r.kwh,
             }),

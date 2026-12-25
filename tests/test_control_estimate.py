@@ -227,3 +227,69 @@ def test_a_branch_wired_around_its_relay_is_not_counted_twice_as_undriven():
     results = dict(RESULTS, **UNDRIVEN)
     assert run(results, skip=("cameras_far",),
                undriven=("cameras_far",)) == run()
+
+
+def _push(limit, auto_off=()):
+    return {"limit": {name: {"level": level, "words": words}
+                      for name, (level, words) in limit.items()},
+            "auto_off": list(auto_off)}
+
+
+def test_a_push_runs_a_limited_branch_only_where_its_level_lets_it():
+    out = run(push=_push({"cameras": (2, "dawn and dusk only")}))
+    # The base load, and the camera branch inside the second step's windows.
+    assert out["est_ah_push"] == pytest.approx(48 + 2 * 6 + 4 * 4)
+
+
+def test_a_push_that_turns_a_branch_off_leaves_the_base_load():
+    out = run(push=_push({"cameras": (None, "Off")}))
+    assert out["est_ah_push"] == pytest.approx(48.0)
+
+
+def test_a_branch_the_push_does_not_limit_runs_all_day():
+    out = run(push=_push({"other": (None, "Off")}),
+              loads=dict(LOADS, other=branch(NEVER)),
+              results=dict(RESULTS, other={"day": {"amps": 1.0, "at": 1.0},
+                                           "night": {"amps": 1.0, "at": 1.0}}))
+    assert out["est_ah_push"] == pytest.approx(48 + 43 + 79.5)
+
+
+def test_the_push_scenario_is_named_by_its_limits():
+    out = run(push=_push({"cameras": (2, "Dawn and dusk only")}))
+    assert out["est_text_push"] == (
+        "Push to top balance: cameras dawn and dusk only")
+
+
+def test_no_push_scenario_is_published_without_a_push():
+    assert "est_ah_push" not in run()
+    assert "est_ah_push" not in run(push=None)
+    assert "est_ah_push" not in run(push={"limit": {}, "auto_off": []})
+
+
+def _recorder_loads(min_gap):
+    loads = dict(LOADS)
+    loads["nvr"] = dict(branch(), auto_off={
+        "follows": ["cameras"], "min_gap": min_gap, "lead": 120.0})
+    loads["nvr"]["shed_ladder"]["tiers"] = tiers(NEVER)
+    return loads
+
+
+def test_a_recorder_goes_off_in_a_gap_of_its_cameras_at_least_the_minimum():
+    results = dict(RESULTS, nvr={"day": {"amps": 1.0, "at": 1.0},
+                                 "night": {"amps": 1.0, "at": 1.0}})
+    push = _push({"cameras": (2, "dawn and dusk only")}, ["nvr"])
+    out = run(results, _recorder_loads(7200.0), push=push)
+    # The cameras run 1 h of night and 2 h of day at dawn, and the same at
+    # dusk. The recorder runs with them and is off in the gaps, all of which
+    # are longer than two hours.
+    assert out["est_ah_push"] == pytest.approx(
+        48 + 2 * 6 + 4 * 4 + 2 * 1 + 4 * 1, abs=0.01)
+
+
+def test_a_recorder_stays_on_when_the_gaps_are_shorter_than_the_minimum():
+    results = dict(RESULTS, nvr={"day": {"amps": 1.0, "at": 1.0},
+                                 "night": {"amps": 1.0, "at": 1.0}})
+    push = _push({"cameras": (2, "dawn and dusk only")}, ["nvr"])
+    out = run(results, _recorder_loads(86400.0), push=push)
+    assert out["est_ah_push"] == pytest.approx(
+        48 + 2 * 6 + 4 * 4 + 24 * 1 - 0, abs=0.01)
