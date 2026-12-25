@@ -49,12 +49,17 @@ from any state, a pass with the push never runs a load that the same pass
 without it keeps off. A load the push turns off gets past its minimum run
 time, as a force off does. A load the push lets run waits out its minimum off
 time as it would without the push. The loads named for auto off go off with
-the loads they follow, whose hours are read with the push's limits.
+the loads they follow. A load the push limits counts as running at a time
+only when the rest of the rules run it then and the push's level lets it.
 
 That holds for each pass, not for a whole day. The timers carry the push's
 effect from one pass to the next: a load the push let come on can be held on
 for up to its minimum run time, and a load the push took off early can come
 back up to its minimum off time sooner than it would have without the push.
+A load the tiers shed and its minimum run time still holds on is not taken
+off by the push, which turns off only a load the decision runs. Auto off
+reads the hours, not the timers, so a load that follows it can be off while
+that minimum run time lasts.
 
 While the clock is not trusted, a limit to a level whose hours need the clock
 lets the load run, since those hours cannot be placed, and a limit to off
@@ -72,7 +77,9 @@ A push ends at the first of these: top balance is recorded at or after its
 start, it reaches its end time, or an operator stops it. A push started while
 a completed hold still stands ends on the next pass: the cells are at top
 balance, so that time is recorded again. The same holds when the clock
-stepped back between the start and the hold. Its start and its end
+stepped back between the start and the hold. A start ahead of a trusted
+clock, which stepped back, counts as the first pass that found it so, and
+the push ends its longest after that. Its start and its end
 time are kept in the switches file on the card, and whether it runs is worked
 out again on every pass from that and the last top balance, so a restart
 cannot lose it or leave it half applied.
@@ -82,8 +89,6 @@ monotonic time and the wall time.
 """
 
 import math
-
-from monitoring.control import levels
 
 #: Days between top balances. A balance is due when the last one is more than
 #: this many days ago. Set here rather than in a node file, so that
@@ -333,7 +338,7 @@ def push_entry(value):
 
 
 def push_status(entry, last_balance_time, now, trusted, longest,
-                untrusted_for=None):
+                untrusted_for=None, since=None):
     """Where a stored push stands: (state, end).
 
     `state` is NONE with nothing stored, REACHED once top balance is recorded
@@ -346,11 +351,17 @@ def push_status(entry, last_balance_time, now, trusted, longest,
     untrusted without a break, in seconds on the monotonic clock, or None.
     Once that reaches `longest`, the push has run at least that long, and it
     is EXPIRED.
+
+    `since` is the wall time at which a trusted clock was first found behind
+    the push's start, or None. The clock stepped back, so the push counts as
+    started then, which ends it sooner than its stored start would.
     """
     entry = push_entry(entry)
     if entry is None:
         return NONE, None
     started = entry["started_epoch"]
+    if since is not None:
+        started = min(started, float(since))
     end = min(entry["expires_epoch"], started + float(longest))
     last = _epoch(last_balance_time)
     if last is not None and last >= started:
@@ -382,98 +393,6 @@ def push_limits(push, end):
     return {"limit": {name: limit["level"]
                       for name, limit in push["limit"].items()},
             "auto_off": list(push["auto_off"]), "ends_epoch": float(end)}
-
-
-def _live(entry, now, clock_trusted):
-    """Whether a stored override reads as in force: a readable end not yet
-    passed. While the clock is not trusted the end is not judged, and the
-    decision applies its own rules for that."""
-    expires = _epoch(entry.get("expires_epoch"))
-    if expires is None:
-        return False
-    return not clock_trusted or now.timestamp() < expires
-
-
-def _no_more(entry, limit, tiers, now, clock_trusted):
-    """Whether an operator's override in force already holds a load at the
-    push's limit or below it, so the push leaves it as it is: a force off, or
-    a cap or a level held exactly at the limit's level or deeper. A minimum,
-    a force on, a level held shallower, and an override that has ended do
-    not, and the push's limit takes their place while it runs. Either way
-    the load runs no more than the override alone would run it."""
-    if not isinstance(entry, dict) or not _live(entry, now, clock_trusted):
-        return False
-    force = entry.get("force")
-    if force == "off":
-        return True
-    if limit is None or force != "level":
-        return False
-    level = entry.get("level")
-    return (levels.valid(level, tiers)
-            and entry.get("bound", "exactly") in ("exactly", "at_most")
-            and level >= limit)
-
-
-def _raised(entry, depth, tiers, now, clock_trusted):
-    """The level an operator's override in force holds a load at, whatever
-    the battery does, or None: 0 for a force on, the level for a level held
-    exactly, and the level for a minimum while the battery's level `depth`
-    is deeper than it."""
-    if not isinstance(entry, dict) or not _live(entry, now, clock_trusted):
-        return None
-    force = entry.get("force")
-    if force == "on":
-        return 0
-    if force != "level" or not levels.valid(entry.get("level"), tiers):
-        return None
-    level, bound = entry["level"], entry.get("bound", "exactly")
-    if bound == "exactly" or (bound == "at_least" and depth > level):
-        return level
-    return None
-
-
-def merge(switches, push, specs, now, clock_trusted, depths=None):
-    """The switches with a running push laid over them, as the hours of the
-    loads it limits are read when another load follows them.
-
-    `depths` gives each load's level as the battery has put it, 0 for one
-    not given. Each load the push limits is held to what runs it with the
-    push: the operator's own override when it already holds the load at the
-    limit or below; the deeper of the two levels, held exactly, when the
-    override raises the load above the battery's level; and otherwise the
-    push's limit, as a cap at a level, or a force off. Each ends when the
-    push does. Auto off is on for the loads the push names. The switches
-    given are not changed.
-
-    The decision itself does not read these: it decides each load as it
-    would without the push and then applies the push's limit to what came
-    out. See decide._apply_push.
-    """
-    loads = dict(switches.get("loads") or {})
-    for name, level in push["limit"].items():
-        spec = specs.get(name)
-        if spec is None or "shed_ladder" not in spec:
-            continue
-        tiers = spec["shed_ladder"]["tiers"]
-        held = loads.get(name)
-        if _no_more(held, level, tiers, now, clock_trusted):
-            continue
-        entry = {"expires_epoch": push["ends_epoch"]}
-        raised = _raised(held, (depths or {}).get(name, 0), tiers, now,
-                         clock_trusted)
-        if level is None:
-            entry["force"] = "off"
-        elif raised is not None:
-            entry.update(force="level", level=max(raised, int(level)),
-                         bound="exactly")
-        else:
-            entry.update(force="level", level=int(level), bound="at_most")
-        loads[name] = entry
-    auto_off = dict(switches.get("auto_off") or {})
-    for name in push["auto_off"]:
-        if name in specs:
-            auto_off[name] = True
-    return dict(switches, loads=loads, auto_off=auto_off)
 
 
 def cuts(limit, entry):

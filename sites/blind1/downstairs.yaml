@@ -389,8 +389,10 @@ control:
     # The push to top balance, started by hand on the override page or with
     # sudo control balance start. While it runs the near cameras keep dawn
     # and dusk only, the far cameras stay off, and the recorder goes off
-    # with the cameras. It never runs a load more than the rules without it
-    # would. It ends at top balance, or after longest.
+    # with the cameras. On each pass it never runs a load that the rules
+    # without it would keep off. Across passes the minimum run and off times
+    # can carry its effect on for up to their length. It ends at top
+    # balance, or after longest.
     push:
       longest: 5d
       limit:

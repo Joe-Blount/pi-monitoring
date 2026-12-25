@@ -208,6 +208,9 @@ class Loop:
         # clock, or None while it is trusted. A push is not held for longer
         # than its longest by a clock that stays untrusted.
         self._untrusted_since = None
+        # A stored push whose start a trusted clock was found behind, and
+        # the wall time it was first found so, as (push, wall).
+        self._ahead = None
         self.started = self._monotonic()
         self.passes = 0
         #: The level this process has driven on each pin. Not the stored
@@ -468,9 +471,18 @@ class Loop:
             else:
                 untrusted_for = (None if trusted
                                  else mono_now - self._untrusted_since)
+                placed = balance.push_entry(stored)
+                if (trusted and placed is not None
+                        and now < placed["started_epoch"]
+                        and (self._ahead is None
+                             or self._ahead[0] != stored)):
+                    # The clock stepped back past the start.
+                    self._ahead = (stored, now)
+                since = (self._ahead[1] if self._ahead is not None
+                         and self._ahead[0] == stored else None)
                 state, end = balance.push_status(
                     stored, tracker.last, now, trusted, pushing["longest"],
-                    untrusted_for=untrusted_for)
+                    untrusted_for=untrusted_for, since=since)
                 if state == balance.RUNNING and tracker.standing and trusted:
                     if self._renewed_for != stored:
                         tracker.renew(now)

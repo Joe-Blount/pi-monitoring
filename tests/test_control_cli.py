@@ -1350,6 +1350,31 @@ def test_balance_status_on_an_untrusted_clock_does_not_judge_the_days(
                         "clock is not trusted")
 
 
+def test_balance_status_on_an_untrusted_clock_names_the_untrusted_limit(
+        tmp_path):
+    balance_node(tmp_path)
+    run_balance(tmp_path, "start")
+    result = run_balance(tmp_path, "status",
+                         extra_env=untrusted_clock(tmp_path))
+    lines = result.stdout.splitlines()
+    assert lines[2].endswith(
+        "; the clock is not trusted, so it holds until it is, or until the "
+        "controller has found it untrusted for 5 days without a break")
+
+
+#: A node whose only load is turned off, with a balance block.
+UNCONTROLLED = (NODE_HEADER + "control:\n  enabled: true\n  relay_trigger: "
+                "high\n" + BALANCE_BLOCK + "  loads:\n    cameras:\n      "
+                "type: dc_branch\n      enabled: false\n")
+
+
+def test_balance_is_refused_on_a_node_with_no_load_to_control(tmp_path):
+    (tmp_path / "node.yaml").write_text(UNCONTROLLED)
+    result = run_balance(tmp_path, "status")
+    assert result.returncode == 2
+    assert "no load to control" in result.stderr
+
+
 def test_the_loop_and_the_command_use_one_balance_file(tmp_path, monkeypatch):
     """The record the loop writes and the one the command reads are one
     file, wherever the environment puts it."""

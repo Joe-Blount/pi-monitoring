@@ -66,7 +66,7 @@ The floor still wins over it, as it does over every force.
 import collections
 import math
 
-from monitoring.control import balance, guard
+from monitoring.control import guard
 from monitoring.control import levels as level_words
 from monitoring.control.balance import PUSH_BY
 
@@ -962,7 +962,19 @@ def _followed_switches(switches, follows, states, blocked, charge_known):
     return switches
 
 
-def auto_off_window(spec, specs, states, switches, now, suns):
+def _push_lets_run(push, name, spec, when, suns):
+    """Whether a running push lets a load run at `when`, as _apply_push asks
+    it on the pass at that time. After the push's end it holds nothing."""
+    if (push is None or name not in push["limit"]
+            or when.timestamp() >= push["ends_epoch"]):
+        return True
+    level = push["limit"][name]
+    return level is not None and all(
+        permitted_at(tier["schedule"], when, suns)
+        for tier in spec["shed_ladder"]["tiers"][:level])
+
+
+def auto_off_window(spec, specs, states, switches, now, suns, push=None):
     """The stretch in which a load that follows others is kept off, or None.
 
     The load follows the loads in spec["auto_off"]["follows"]. While none of
@@ -971,6 +983,11 @@ def auto_off_window(spec, specs, states, switches, now, suns):
     `lead` before the first one comes back. Returns (start, end) as epochs
     with now between them, where end is None when nothing brings them back
     within the look ahead.
+
+    `push` is a running push to top balance, or None. A load it limits runs
+    at a time only when the rest of the rules run it and the push's level
+    lets it, so the hours an override gives it end where the push's limit
+    does, whichever ends first.
     """
     rule = spec["auto_off"]
     follows = [name for name in rule["follows"] if name in specs]
@@ -980,7 +997,9 @@ def auto_off_window(spec, specs, states, switches, now, suns):
     def runs(stamp):
         when = now.fromtimestamp(stamp, now.tzinfo)
         return any(_runs_at(name, specs[name], states.get(name), switches,
-                            when, suns) for name in follows)
+                            when, suns)
+                   and _push_lets_run(push, name, specs[name], when, suns)
+                   for name in follows)
 
     here = now.timestamp() // _FINE * _FINE
     if runs(here):
@@ -1466,21 +1485,13 @@ def decide(local_now, mono_now, clock_trusted, readings, switches,
                 follows = spec["auto_off"]["follows"]
                 followed = {follow: new_state.get(follow)
                             or state.get(follow) for follow in follows}
-                hours = _followed_switches(switches, follows, followed,
-                                           blocked, charge_known)
-                if push is not None:
-                    # The hours the loads it follows hold, the push's limits
-                    # among them. Laid over the overrides the guard leaves,
-                    # at the level the battery has put each load.
-                    enabled = switches.get("shedding_enabled", True)
-                    hours = balance.merge(
-                        hours, push, specs, local_now, clock_trusted,
-                        depths={follow: _depth(
-                            (held or {}).get("latched") or {})
-                            if enabled else 0
-                            for follow, held in followed.items()})
-                window = auto_off_window(spec, specs, followed, hours,
-                                         local_now, suns)
+                # The hours the loads it follows hold, the push's limits
+                # among them.
+                window = auto_off_window(
+                    spec, specs, followed,
+                    _followed_switches(switches, follows, followed, blocked,
+                                       charge_known),
+                    local_now, suns, push=push)
                 if window is not None:
                     decision = decision._replace(
                         connected=False, reason_code=AUTO_OFF,

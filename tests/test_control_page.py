@@ -985,6 +985,25 @@ def test_the_page_shows_the_last_balance_and_the_cells(balancing):
     assert "Holding at the top: 30 min to go." in text
 
 
+def test_a_node_with_no_load_to_control_shows_no_top_balance(tmp_path,
+                                                             monkeypatch):
+    """The loop tracks nothing there, so the page offers nothing."""
+    from tests.test_control_cli import UNCONTROLLED
+    monkeypatch.setenv("MONITORING_LOCATION", str(location_file(tmp_path)))
+    node = tmp_path / "node.yaml"
+    node.write_text(UNCONTROLLED)
+    view = page.View(page.Paths(str(node),
+                                switches=str(tmp_path / "switches.json"),
+                                published=str(tmp_path / "control.json"),
+                                readings=str(tmp_path / "readings"),
+                                boot=BOOT,
+                                balance=str(tmp_path / "top-balance.json")))
+    assert view.balance is None and not view.problems
+    text = page.render(view)
+    assert "Top balance" not in text
+    assert "action=/balance" not in text
+
+
 def test_a_force_on_saved_during_a_push_says_the_push_holds_the_load(
         balancing):
     server, paths = balancing
