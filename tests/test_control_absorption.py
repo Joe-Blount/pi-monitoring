@@ -321,6 +321,13 @@ def passes(world, machine, seconds, step=60.0):
         machine.once()
 
 
+def test_a_loop_does_not_start_with_a_block_it_cannot_use(tmp_path):
+    world = World(tmp_path, node=Node(tmp_path, absorbing=block(
+        tmp_path, long_hours=12)))
+    with pytest.raises(SpecError, match="long_hours"):
+        world.machine()
+
+
 def test_a_charge_below_98_asks_for_the_long_time(tmp_path):
     world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
     world.machine().once()

@@ -1360,6 +1360,38 @@ balance there. A short hold keeps a full pack off the absorption voltage.
 The manager runs only when the control block of the node file configures
 it.
 
+**Where it is set.** The `absorption` block goes under `control` in the
+node file, beside the `balance` block it needs. The blind's is:
+
+```
+absorption:
+  source: {device: bms, field: state_of_charge_pct}
+  stale_after: 10m
+  charger: mppt
+  request_file: /var/lib/monitoring/absorption-request.json
+  switch_file: /var/lib/monitoring/absorption-switch.json
+  state_file: /var/lib/monitoring/absorption-state.json
+  long_hours: 8
+  short_hours: 2
+  long_below_pct: 95
+  short_at_pct: 98
+```
+
+- `source` is the state of charge. It must be the one a shed ladder reads,
+  so the manager and the ladders act on one figure. `stale_after` is how old
+  a reading may be and still count. It defaults to 10 minutes.
+- `charger` names the charger's device. Its driver must be `vedirect`, and
+  its `request_file` must be the same file as this block's. The device must
+  also name a `record_file`.
+- `switch_file` holds the off switch. `state_file` holds the target, when it
+  last changed and the last request id, so a restart keeps them.
+- The four files default to the paths above. They must be four different
+  files.
+- `long_hours`, `short_hours`, `long_below_pct` and `short_at_pct` default to
+  the values above.
+- The controller does not start with a block it cannot use. It says why,
+  as for any other fault in the node file.
+
 **What it writes.** The controller touches no device. It writes a request
 file that holds an id, the hours, the boot id and the monotonic clock:
 
@@ -1386,14 +1418,54 @@ charge and from whether a top balance is due.
 - The target changes at most once in six hours.
 - With no reading of the charge or of the balance, nothing changes.
 
-The manager has an off switch. A missing switch file reads as on. A damaged
-switch file reads as off. Turning the manager off writes the switch first.
-Then it removes the request file, so a request that waits is not carried
-out. Each time the controller writes a request, it reads the switch again.
-If the switch went off, the controller removes the request. So no request
-stands once the manager is off. Off does not undo a Set. Off leaves the
-charger at the last time written, until it is changed by hand or the
-manager is on again and asks for another.
+**Each pass.** The controller runs the manager once in each pass. It does
+nothing, and keeps the target as it was, in these cases:
+
+- The manager is off.
+- The clock is not trusted.
+- The charger reads a battery type other than 255, user defined.
+- No reading of the charge is fresh, or it is not from 0 to 100.
+- The top balance tracker gives no answer.
+- The controller makes a dry run.
+
+Otherwise it decides the target by the rules above. It leaves a request
+when the target changes. It also leaves one when the charger reads another
+time and no request for the target from the last hour stands. So a request
+that the collector skipped, failed or never saw is asked again once an
+hour, and a charger in step with the target is not asked at all. A
+charger reading older than 10 minutes counts as none. The controller then
+asks again only when the target changes.
+
+Each request id is one above every id known: the request file, the
+collector's record, the charger's `cfg_write_id` and the state file. So
+ids keep going up across a restart. The target is kept only once its
+request stands. A request that cannot be written is reported once in the
+controller log, and the next pass tries again. A restart keeps the target
+and the time of the last change, so the six hours still hold. A reboot
+keeps the target. The time of the last change is on a clock that starts
+again at each boot, so after a reboot the next change is not held.
+
+**The off switch.** The override page has a box, "Set the absorption time".
+Untick it to turn the manager off. Tick it to turn it on. From a shell:
+
+```
+sudo control absorption off
+sudo control absorption on
+sudo control absorption status
+```
+
+Status shows whether the switch is on, the target in the state file, and,
+from what the controller published in this boot, the time the charger
+reads, the last result, the reason and the age of the last request.
+
+A missing switch file reads as on. A damaged switch file reads as off.
+Turning the manager off writes the switch first. Then it removes the
+request file, so a request that waits is not carried out. Each time the
+controller writes a request, it reads the switch again. If the switch went
+off, the controller removes the request. So no request stands once the
+manager is off. Off does not undo a Set. Off leaves the charger at the last
+time written, until it is changed by hand or the manager is on again and
+asks for another.
 
 **The limits in the collector.** The collector enforces these limits,
 whatever the request says.
@@ -1456,6 +1528,14 @@ log:
 journalctl -u telegraf -n 50
 ```
 
+The "Absorption manager" table, on the same dashboard, shows what the load
+controller published about the manager in its newest pass: whether it is
+on, the target, the time the charger reads, whether they are in step, the
+last result in words, the reason, and how long ago the request on file was
+left. The reason says why the target is what it is, such as "long: top
+balance due", or why the manager does nothing, such as "clock untrusted".
+The table is empty when the controller has not published for 10 minutes.
+
 **Clear the channel.** The collector reads its record when it starts. To
 clear the last id it handled, remove the record file and restart telegraf.
 Ids can then start again from 0. This is also the way on after id 2^53.
@@ -1474,7 +1554,13 @@ sudo systemctl restart telegraf
 In its battery settings, choose the lithium preset in place of user
 defined. The "Charge settings" table then shows battery type 8. The
 collector then skips every request, because the charger is not user defined.
-Turn the manager off as well, so that it stops leaving requests.
+The manager also leaves no request while the charger reads battery type 8.
+Turn the manager off as well, so that it leaves none when the charger's
+reading is missing:
+
+```
+sudo control absorption off
+```
 
 **Why only the absorption time.** The voltages, the charge current and the
 battery type stay as they were set by hand. A wrong voltage can overcharge
@@ -1554,6 +1640,13 @@ the point with no `load` tag:
 | `push_active` | `1.0` while the push to top balance runs. |
 | `push_ends_at` | The epoch seconds at which the push ends on its own. Absent while no push runs. |
 | `push_hours_left` | The hours until then. Absent while no push runs or the clock is not trusted. |
+| `absorption_enabled` | `1.0` while the absorption time manager is on, `0.0` while it is off. Only on a node with an `absorption` block, like every field to `absorption_last_request_age_s` below. |
+| `absorption_target_hours` | The absorption time the manager wants, in hours. Absent until it has a target. |
+| `absorption_charger_hours` | The absorption time the charger reads, in hours. Absent without a charger reading from the last 10 minutes. |
+| `absorption_in_sync` | `1.0` when the charger reads the target, within 0.02 hours. `0.0` otherwise, including when either is not known. |
+| `absorption_last_result` | What came of the last request the charger's collector handled: `1` written, `0` failed, `-1` refused, `-2` skipped. Absent when the charger reading does not say. |
+| `absorption_reason` | Why the target is what it is, or why the manager does nothing, in words. |
+| `absorption_last_request_age_s` | How long ago the request on file was left, in seconds. Absent when no request stands, or it was left in another boot. |
 | `published_age_seconds` | How long ago the controller wrote what the collector just read, measured by the collector. A loop that has wedged shows here as an age that keeps growing while every other field holds still. |
 
 When the controller has published nothing, or what it published is from a

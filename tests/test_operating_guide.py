@@ -108,7 +108,8 @@ def _control_subcommands_in_guide():
 #: changes the shape of a command line in the guide can cause it, a prefix on
 #: every command most of all, and the parser cannot report what it failed to
 #: recognise.
-GUIDE_SUBCOMMANDS = {"balance", "dry-run", "override", "run", "shedding"}
+GUIDE_SUBCOMMANDS = {"absorption", "balance", "dry-run", "override", "run",
+                     "shedding"}
 
 
 def test_the_guide_shows_the_control_subcommands_it_is_known_to_show():
