@@ -628,15 +628,51 @@
           ]
         },
         {
-          "name": "Top balance",
+          "name": "Push ends",
           "xPos": 3,
           "yPos": 17,
-          "width": 9,
+          "width": 3,
           "height": 2,
           "kind": "Table",
           "queries": [
             {
-              "query": "// Top balance as the controller sees it, newest in the last ten minutes.\n// \"due\" is yes once the last top balance is more than 15 days ago, or none is\n// recorded. \"push\" is on while the push to top balance runs, and \"push left\"\n// is the time before it ends on its own. \"hold left\" is the time the cells\n// still have to stay at the target, and \"at target\" says whether the newest\n// cell reading meets it. \"read\" is how long ago the controller published.\n\nimport \"math\"\n\nago = (t) => string(v: duration(v: (int(v: now()) - int(v: t)) / 1000000000 * 1000000000))\n\nlatest = from(bucket: \"raw\")\n    |> range(start: -10m)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == \"control\"\n                and\n                (r._field == \"balance_due\" or r._field == \"push_active\"\n                    or\n                    r._field == \"push_hours_left\" or r._field == \"hold_remaining_s\"\n                    or\n                    r._field == \"balance_target_met\"),\n    )\n    |> last()\n\nstates = latest\n    |> map(\n        fn: (r) =>\n            ({r with\n                _value:\n                    if r._field == \"push_active\" then\n                        if r._value > 0.5 then \"on\" else \"off\"\n                    else if r._field == \"balance_due\" or r._field == \"balance_target_met\" then\n                        if r._value > 0.5 then \"yes\" else \"no\"\n                    else if r._field == \"push_hours_left\" then\n                        string(v: math.round(x: r._value * 10.0) / 10.0) + \" h\"\n                    else\n                        string(v: int(v: math.ceil(x: r._value / 60.0))) + \" min\",\n            }),\n    )\n\nread = latest\n    |> group()\n    |> max(column: \"_time\")\n    |> map(fn: (r) => ({r with _field: \"read\", _value: ago(t: r._time) + \" ago\"}))\n\nunion(tables: [states |> group(), read])\n    |> keep(columns: [\"_measurement\", \"_field\", \"_value\"])\n    |> pivot(rowKey: [\"_measurement\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n"
+              "query": "// When the push to top balance ends on its own, in this browser's time, from\n// the controller's newest publish in the last ten minutes. Empty while no push\n// runs, or when the controller has not published for ten minutes.\nfrom(bucket: \"raw\")\n    |> range(start: -10m)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == \"control\"\n                and\n                (r._field == \"push_active\"\n                    or\n                    r._field == \"push_ends_at\"),\n    )\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> group()\n    |> sort(columns: [\"_time\"], desc: true)\n    |> limit(n: 1)\n    |> filter(fn: (r) => exists r.push_ends_at)\n    |> map(fn: (r) => ({_time: time(v: int(v: r.push_ends_at) * 1000000000)}))\n"
+            }
+          ],
+          "timeFormat": "YYYY-MM-DD HH:mm",
+          "decimalPlaces": 0,
+          "enforceDecimals": true,
+          "colors": [
+            {
+              "name": "laser",
+              "type": "text",
+              "hex": "#00C9FF"
+            }
+          ],
+          "tableOptions": {
+            "verticalTimeAxis": true,
+            "wrapping": "truncate",
+            "fixFirstColumn": false,
+            "sortBy": "_time"
+          },
+          "fieldOptions": [
+            {
+              "fieldName": "_time",
+              "displayName": "push ends",
+              "visible": true
+            }
+          ]
+        },
+        {
+          "name": "Top balance",
+          "xPos": 6,
+          "yPos": 17,
+          "width": 6,
+          "height": 2,
+          "kind": "Table",
+          "queries": [
+            {
+              "query": "// Top balance as the controller sees it, every column from its newest publish\n// in the last ten minutes. \"due\" is yes once the last top balance is more than\n// 15 days ago, or none is recorded. \"push\" is on while the push to top balance\n// runs, and \"push left\" is the time before it ends on its own, empty while no\n// push runs or the controller's clock is not trusted. \"hold left\" is the time\n// the cells still have to stay at the target, \"done\" once a hold has completed\n// and still stands, and \"none\" while no hold runs. \"at target\" says whether\n// the newest cell reading meets the target. \"read\" is how long ago the\n// controller published.\n\nimport \"math\"\n\nago = (t) => string(v: duration(v: (int(v: now()) - int(v: t)) / 1000000000 * 1000000000))\nyes = (v) => if v > 0.5 then \"yes\" else \"no\"\n\nfrom(bucket: \"raw\")\n    |> range(start: -10m)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == \"control\"\n                and\n                (r._field == \"balance_due\"\n                    or\n                    r._field == \"push_active\"\n                    or\n                    r._field == \"push_hours_left\"\n                    or\n                    r._field == \"hold_remaining_s\"\n                    or\n                    r._field == \"balance_hold_done\"\n                    or\n                    r._field == \"balance_target_met\"),\n    )\n    |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n    |> group()\n    |> sort(columns: [\"_time\"], desc: true)\n    |> limit(n: 1)\n    |> map(\n        fn: (r) =>\n            ({\n                read: ago(t: r._time) + \" ago\",\n                balance_due: if exists r.balance_due then yes(v: r.balance_due) else \"\",\n                push_active:\n                    if not exists r.push_active then\n                        \"\"\n                    else if r.push_active > 0.5 then\n                        \"on\"\n                    else\n                        \"off\",\n                push_hours_left:\n                    if exists r.push_hours_left then\n                        string(v: math.round(x: r.push_hours_left * 10.0) / 10.0) + \" h\"\n                    else\n                        \"\",\n                hold_remaining_s:\n                    if exists r.balance_hold_done and r.balance_hold_done > 0.5 then\n                        \"done\"\n                    else if not exists r.hold_remaining_s then\n                        \"\"\n                    else if r.hold_remaining_s > 0.0 then\n                        string(v: int(v: math.ceil(x: r.hold_remaining_s / 60.0))) + \" min\"\n                    else\n                        \"none\",\n                balance_target_met:\n                    if exists r.balance_target_met then yes(v: r.balance_target_met) else \"\",\n            }),\n    )\n"
             }
           ],
           "timeFormat": "",
@@ -853,7 +889,7 @@
           "kind": "Xy",
           "queries": [
             {
-              "query": "// The minutes the cells still have to hold at the top balance target, 0 while\n// no hold runs. A hold that starts again goes back up to 2 hours.\nfrom(bucket: \"raw\")\n    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == \"control\"\n                and\n                r._field == \"hold_remaining_s\",\n    )\n    |> aggregateWindow(every: v.windowPeriod, fn: min, createEmpty: false)\n    |> map(fn: (r) => ({r with _value: r._value / 60.0, _field: \"hold minutes left\"}))\n"
+              "query": "// The minutes the cells still have to hold at the top balance target, 0 while\n// no hold runs and once one has completed. A hold that starts again goes back\n// up to 2 hours.\nfrom(bucket: \"raw\")\n    |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n    |> filter(\n        fn: (r) =>\n            r._measurement == \"blind1\" and r.node == \"downstairs\" and r.device == \"control\"\n                and\n                r._field == \"hold_remaining_s\",\n    )\n    |> aggregateWindow(every: v.windowPeriod, fn: min, createEmpty: false)\n    |> map(fn: (r) => ({r with _value: r._value / 60.0, _field: \"hold minutes left\"}))\n"
             }
           ],
           "geom": "line",

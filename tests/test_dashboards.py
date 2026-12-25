@@ -126,7 +126,7 @@ def _assert_reads_only(path, published, extra=None):
 
 #: The Chins cells that read the downstairs controller's top balance fields.
 CHINS_BALANCE_CELLS = (
-    "Last top balance", "Top balance", "Days since top balance",
+    "Last top balance", "Push ends", "Top balance", "Days since top balance",
     "Highest cell (target 3.50 V)", "Cell spread (target under 10 mV)",
     "Hold left (of 2 h)", "Top balance hold", "Push to top balance")
 
@@ -177,10 +177,28 @@ def test_the_chins_top_balance_figures_are_the_controllers():
 
 def test_the_chins_top_balance_cells_go_empty_when_the_controller_stops():
     charts = {chart["name"]: chart for chart in _charts(CHINS)}
-    for name in ("Last top balance", "Top balance", "Days since top balance",
-                 "Highest cell (target 3.50 V)",
+    for name in ("Last top balance", "Push ends", "Top balance",
+                 "Days since top balance", "Highest cell (target 3.50 V)",
                  "Cell spread (target under 10 mV)", "Hold left (of 2 h)"):
         assert "range(start: -10m)" in charts[name]["queries"][0]["query"]
+
+
+def test_the_chins_push_columns_come_from_one_publish():
+    """The push and its hours left are read from the same pass, so the
+    hours left of a push that has ended are not shown beside it."""
+    charts = {chart["name"]: chart for chart in _charts(CHINS)}
+    for name in ("Top balance", "Push ends"):
+        text = charts[name]["queries"][0]["query"]
+        assert ('pivot(rowKey: ["_time"], columnKey: ["_field"], '
+                'valueColumn: "_value")') in text, name
+        assert "limit(n: 1)" in text, name
+        assert "last()" not in text, name
+    status = charts["Top balance"]["queries"][0]["query"]
+    for field in ("push_active", "push_hours_left", "balance_hold_done"):
+        assert 'r._field == "%s"' % field in status
+    assert '"done"' in status
+    assert 'r._field == "push_ends_at"' in charts["Push ends"]["queries"][0][
+        "query"]
 
 
 def test_the_victron_dashboard_reads_only_fields_the_controller_publishes():
