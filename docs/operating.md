@@ -1357,12 +1357,21 @@ It asks for a long hold, 8 hours, while the pack is not full or a top balance
 is due. It asks for a short hold, 2 hours, when the pack is full and no top
 balance is due. A long hold gives the cells time to reach the top and to
 balance there. A short hold keeps a full pack off the absorption voltage.
+The manager runs only when the control block of the node file configures
+it.
 
 **What it writes.** The controller touches no device. It writes a request
-file that holds an id and the hours, such as
-`{"id": 12, "absorption_time_hours": 8.0}`. The charger's collector holds the
-serial port. It reads the file about once a second and carries out the
-request. On the blind, the `mppt` device's `request_file` names the file,
+file that holds an id, the hours, the boot id and the monotonic clock:
+
+```
+{"id": 12, "absorption_time_hours": 8.0,
+ "boot_id": "3f2a...", "monotonic": 81234.5}
+```
+
+The boot id and the monotonic clock say when the request was written. The
+charger's collector holds the serial port. It reads the file about once a
+second and carries out the request. On the blind, the `mppt` device's
+`request_file` names the file,
 `/var/lib/monitoring/absorption-request.json`. Its `record_file`,
 `/var/lib/monitoring/absorption-write.json`, is where the collector keeps the
 id it last handled and the result.
@@ -1377,10 +1386,14 @@ charge and from whether a top balance is due.
 - The target changes at most once in six hours.
 - With no reading of the charge or of the balance, nothing changes.
 
-The manager has an off switch. It is set from the override page once the
-manager is wired into the controller. A missing switch file reads as on. A
-damaged switch file reads as off. Turning the manager off also removes the
-request file, so a request that waits is not carried out.
+The manager has an off switch. A missing switch file reads as on. A damaged
+switch file reads as off. Turning the manager off writes the switch first.
+Then it removes the request file, so a request that waits is not carried
+out. Each time the controller writes a request, it reads the switch again.
+If the switch went off, the controller removes the request. So no request
+stands once the manager is off. Off does not undo a Set. Off leaves the
+charger at the last time written, until it is changed by hand or the
+manager is on again and asks for another.
 
 **The limits in the collector.** The collector enforces these limits,
 whatever the request says.
@@ -1404,18 +1417,31 @@ whatever the request says.
   skipped.
 - Just before the Set, it reads the request file again. If the file holds
   another request, the first is not sent, and the other is handled next. If
-  the file is more than an hour old, the request is skipped. A request does
-  not outlive the controller that wrote it.
+  the request was written more than an hour before, or in another boot, it
+  is skipped. A request does not outlive the controller that wrote it.
+- The age of a request is measured on the monotonic clock. That clock does
+  not step when the wall clock is set, so a fresh request stays fresh after
+  the clock syncs. It starts again at each boot, so a request from another
+  boot has no age that can be told. A request without a boot id or a
+  monotonic stamp is refused.
 - After the Set, it checks the charger's echo and reads the register back.
-  Each has two seconds. A write that is not confirmed is failed. It is not
-  sent again for the same id.
+  Each has two seconds from the Set. A write that is not confirmed is
+  failed. It is not sent again for the same id.
 - It handles each id once, and only an id above the last one it handled. A
   request with a lower or equal id is ignored, and the log says so once. A
   refused request does not use up its id, so a corrected request can carry
-  the same one.
+  the same one. The highest id is 2^53, which is 9007199254740992. Once that
+  id is handled, no request is taken until the record is removed.
 - The record keeps the last id across a restart. If the record cannot be
-  kept, no Set is sent. If the record is damaged, the collector takes the
-  request that is there when it starts as handled.
+  kept, no Set is sent. For refused and skipped requests, the record is
+  written at most once in ten seconds, with the last outcome.
+- A record is damaged when it cannot be read, or when it lacks one of its
+  keys: `handled`, `id` and `result`. The collector then takes the request
+  that is there when it starts as handled. It does not send that request,
+  and the log says so once. It takes a later request with a higher id as
+  usual. So a request whose write failed is not sent a second time.
+- A request file that cannot be read is read again about once a second,
+  until it can be. The log says so once for each version of the file.
 
 **See the result.** On the Victron dashboard, the "Charge settings" table
 shows "absorption h", which is `cfg_absorption_time_h` as the charger reads it
@@ -1432,10 +1458,12 @@ journalctl -u telegraf -n 50
 
 **Clear the channel.** The collector reads its record when it starts. To
 clear the last id it handled, remove the record file and restart telegraf.
-The collector then takes the request in the file, if there is one, as not
+Ids can then start again from 0. This is also the way on after id 2^53.
+The collector takes the request in the file, if there is one, as not
 handled. It judges that request again under every rule above: it waits for
-the first ten minutes, it is skipped if its file is more than an hour old,
-and it is skipped if the charger already holds its time.
+the first ten minutes, it is skipped if it was written more than an hour
+before or in another boot, and it is skipped if the charger already holds
+its time.
 
 ```
 sudo rm /var/lib/monitoring/absorption-write.json
@@ -1454,9 +1482,6 @@ the pack. A wrong absorption time from 1 to 10 hours does not raise the
 voltage. The charger holds the same voltage, only for longer or shorter. One
 register and one range keep small what a fault in the controller can do to
 the charger.
-
-**Status:** the controller does not run the manager, so nothing writes the
-request file.
 
 ## Published fields, per load
 
