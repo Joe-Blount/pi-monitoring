@@ -195,10 +195,15 @@ SETTINGS = (
 # -- the write channel --------------------------------------------------------
 # The load controller is another process, and this driver holds the port
 # alone, so a change to the charger goes through a request file. The
-# controller writes {"id": <int>, "absorption_time_hours": <number>} to it,
-# by temp and rename. The stream looks at it about once a second, between
-# frames. Every rule here is enforced by the driver, whatever the request
-# says:
+# controller writes it by temp and rename:
+#
+#   {"id": <int>, "absorption_time_hours": <number>,
+#    "boot_id": <the kernel's boot id>, "monotonic": <seconds>}
+#
+# The boot id and the monotonic seconds say when the request was written,
+# the way monitoring.control.files stamps a reading. The stream looks at the
+# file about once a second, between frames. Every rule here is enforced by
+# the driver, whatever the request says:
 #
 # - the absorption time limit is the only register a Set can name;
 # - the value is from MIN_ABSORPTION_HOURS to MAX_ABSORPTION_HOURS, or the
@@ -207,8 +212,8 @@ SETTINGS = (
 #   read from the charger after it fell due, and a Set is sent only for the
 #   user defined battery type and a time at least MIN_ABSORPTION_CHANGE away
 #   from the request;
-# - a request file older than MAX_REQUEST_AGE_SECONDS when its Set would go
-#   out is skipped;
+# - a request written in another boot, or more than MAX_REQUEST_AGE_SECONDS
+#   before its Set would go out, is skipped;
 # - two Set frames are at least MIN_WRITE_GAP_SECONDS apart;
 # - the Set is echoed and then read back with a Get, and a write that is not
 #   confirmed is failed and never sent again for the same id.
@@ -237,13 +242,23 @@ MIN_WRITE_GAP_SECONDS = 600.0
 #: missing answer is settled on the first frame after this has passed.
 WRITE_REPLY_SECONDS = 2.0
 
-#: The oldest a request file may be when its Set would go out. A request
-#: lives no longer than the intent that wrote it, so one left behind by a
-#: controller that stopped is skipped, not carried out later. A file stamped
-#: later than the clock by more than REQUEST_CLOCK_SLACK_SECONDS has an age
-#: nobody can tell, and is skipped too.
+#: The oldest a request may be when its Set would go out. A request lives
+#: no longer than the intent that wrote it, so one left behind by a
+#: controller that stopped is skipped, not carried out later.
+#:
+#: The age is measured on the monotonic clock and never on the wall clock.
+#: The wall clock here steps by hours or days when it first syncs after a
+#: stale restore, and it can step back. Either step would change how old a
+#: fresh request looks. The monotonic clock starts again at each boot,
+#: so a request written in another boot has an age nobody can tell, and is
+#: skipped. So is one stamped later than this boot's clock reads. The file's
+#: own time is not used, even as a coarse guard. It is a wall clock time,
+#: and any bound on it would skip a fresh request after a step.
 MAX_REQUEST_AGE_SECONDS = 3600.0
-REQUEST_CLOCK_SLACK_SECONDS = 60.0
+
+#: Where the kernel says which boot this is: the file monitoring.control.files
+#: reads to stamp a request.
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 
 #: How often the request file is looked at, and the most of it that is read.
 REQUEST_CHECK_SECONDS = 1.0
@@ -251,9 +266,12 @@ MAX_REQUEST_BYTES = 4096
 
 #: The only keys a request may carry. A request that names anything else
 #: asks for something this driver cannot do, and is refused.
-REQUEST_KEYS = frozenset(("id", "absorption_time_hours"))
+REQUEST_KEYS = frozenset(("id", "absorption_time_hours", "boot_id",
+                          "monotonic"))
 
-#: The highest id that can be published exactly as a float.
+#: The highest id that can be published exactly as a float, and the last id
+#: that can be handled. Once it is handled, no request is taken until the
+#: record is removed, which clears the id handled.
 MAX_REQUEST_ID = 2 ** 53
 
 #: The id published for a refused request that named no usable id.
@@ -269,6 +287,18 @@ WRITE_WORDS = {WRITE_OK: "written", WRITE_FAILED: "failed",
 
 #: The fields the write channel publishes, once a request was handled.
 WRITE_FIELDS = ("cfg_write_id", "cfg_write_result")
+
+#: The least time between two writes of the record for refused and skipped
+#: requests. Neither is bounded by the gap between Sets, so a controller
+#: that writes a request every second would otherwise sync the card every
+#: second. When the time has passed, the record is written with the outcome
+#: that stands then, so the last outcome is kept and the ones between are
+#: not. One not yet kept when the driver stops costs nothing unsafe: a
+#: refusal uses up no id, and a skipped request was never sent, so it is
+#: judged again under every rule. The record before a Set, and the outcome
+#: of a Set, are kept at once.
+RECORD_SPACING_SECONDS = 10.0
+SPACED_RESULTS = (WRITE_REFUSED, WRITE_SKIPPED)
 
 #: The register each step of a write in flight waits for an answer from,
 #: and what that step is called in the log.
@@ -325,13 +355,36 @@ def _request_id(value):
     return value
 
 
+def boot_id():
+    """This boot's identity, or None where the kernel does not say.
+
+    Read from BOOT_ID_PATH each time, as monitoring.control.files reads it.
+    None matches no request, so a driver that cannot tell the boot sends
+    nothing.
+    """
+    try:
+        with open(BOOT_ID_PATH) as handle:
+            return handle.read().strip() or None
+    except OSError:
+        return None
+
+
+def monotonic():
+    """Seconds on CLOCK_MONOTONIC, the clock monitoring.control.files
+    stamps a request with. The clock is system wide within a boot, so the
+    stamp and this reading compare."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
 def parse_request(value):
     """Read a request: (id, hundredths of an hour, reason it is refused).
 
     None for something that is not a request at all, such as a torn file. A
     request without a usable id comes back with None for its id and the
     reason it is refused. A request with anything else wrong comes back
-    with its id, no value and the reason.
+    with its id, no value and the reason. That includes a request with no
+    boot id or no monotonic stamp. What the stamp says is judged when the
+    Set would go out, by request_age.
     """
     if not isinstance(value, dict):
         return None
@@ -352,7 +405,24 @@ def parse_request(value):
         return request_id, None, (
             "an absorption time of %r h is outside %g to %g h"
             % (hours, MIN_ABSORPTION_HOURS, MAX_ABSORPTION_HOURS))
+    boot = value.get("boot_id")
+    if not isinstance(boot, str) or not boot:
+        return request_id, None, "the boot id %s is not a boot id" % (
+            _quote(boot))
+    if _finite(value.get("monotonic")) is None:
+        return request_id, None, "the monotonic stamp %s is not a number" % (
+            _quote(value.get("monotonic")))
     return request_id, int(round(hours * 100)), None
+
+
+def request_age(value, this_boot, now):
+    """How long ago a request that parse_request takes was written, in
+    seconds of this boot's monotonic clock `now`. None when that cannot be
+    told: the request was written in another boot, or this boot is not
+    known."""
+    if this_boot is None or value.get("boot_id") != this_boot:
+        return None
+    return now - float(value["monotonic"])
 
 
 def _read_regular(path, limit):
@@ -360,12 +430,19 @@ def _read_regular(path, limit):
 
     Opened without blocking, so a pipe planted at the path cannot hang the
     stream. Raises OSError, FileNotFoundError among them, and ValueError for
-    something that is not a regular file, is too big or is not text.
+    something that is not a regular file, is too big or is not text. The
+    descriptor is closed on every path. It is checked before it is wrapped,
+    since wrapping one that names a directory fails and leaves it open.
     """
     descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise ValueError("%s is not a regular file" % path)
+        handle = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with handle:
         data = handle.read(limit + 1)
     if len(data) > limit:
         raise ValueError("%s is over %d bytes" % (path, limit))
@@ -389,7 +466,9 @@ def read_record(path):
     outcome). (None, None) when there is no record.
 
     Raises RecordDamaged when a record is there and cannot be read, since it
-    then cannot say which id was handled.
+    then cannot say which id was handled. A record without its "handled"
+    key is damaged too. Read as no id handled, it would have the request it
+    names judged again, and a failed write would then be sent a second time.
     """
     try:
         value = json.loads(_read_regular(path, MAX_REQUEST_BYTES))
@@ -399,6 +478,8 @@ def read_record(path):
         raise RecordDamaged(str(exc))
     if not isinstance(value, dict):
         raise RecordDamaged("the record is not an object")
+    if "handled" not in value:
+        raise RecordDamaged("the record does not say which id was handled")
     handled = value.get("handled")
     shown = value.get("id")
     result = _finite(value.get("result"))
@@ -679,8 +760,11 @@ class VedirectDriver(Driver):
         self._pending = None
         self._in_flight = None
         self._request_seen = None
+        self._unread_seen = None
         self._next_look = 0.0
         self._write_after = None
+        self._record_lags = False
+        self._spaced_at = None
 
     def _heard(self, line):
         """Keep the value from one HEX reply to a Get, if it is a setting,
@@ -788,6 +872,11 @@ class VedirectDriver(Driver):
                 return True
             self._finish(_unanswered(flight["step"]),
                          "no answer to %s" % STEP_WORDS[flight["step"]])
+        # Never while a write is in flight: the record then holds the id of
+        # the Set, and the state here does not yet.
+        if (self._record_lags
+                and now - self._spaced_at >= RECORD_SPACING_SECONDS):
+            self._keep_record(now)
         if now >= self._next_look:
             self._next_look = now + REQUEST_CHECK_SECONDS
             self._look()
@@ -798,8 +887,10 @@ class VedirectDriver(Driver):
     def _look(self):
         """Read the request file, if it changed since it was last read.
 
-        A missing file withdraws a request still waiting. A torn, damaged or
-        oversized one is reported once and left alone until it changes.
+        A missing file withdraws a request still waiting. One that cannot be
+        read, or does not hold a request, is read again at every look, since
+        a read can fail for a moment. It is reported once for each version
+        of the file.
         """
         try:
             info = os.stat(self.request_file)
@@ -817,8 +908,12 @@ class VedirectDriver(Driver):
         content = _load_request(self.request_file)
         parsed = parse_request(content)
         if parsed is None:
-            _say("absorption time request file %s does not hold a request, "
-                 "so it is ignored" % self.request_file)
+            self._request_seen = None
+            if seen != self._unread_seen:
+                self._unread_seen = seen
+                _say("absorption time request file %s cannot be read or does "
+                     "not hold a request, so it is ignored"
+                     % self.request_file)
             return
         request_id, hundredths, refusal = parsed
         if (request_id is not None and self._handled_id is not None
@@ -858,19 +953,24 @@ class VedirectDriver(Driver):
         reason), or None. A result of None means the request was withdrawn:
         the file is gone or holds another request, which the next look
         takes up."""
-        try:
-            info = os.stat(self.request_file)
-        except OSError:
-            return None, "the request file is gone"
-        parsed = parse_request(_load_request(self.request_file))
+        content = _load_request(self.request_file)
+        if content is None:
+            return None, "the request file is gone or cannot be read"
+        parsed = parse_request(content)
         if parsed is None or parsed[:2] != (request_id, hundredths):
             return None, "the request file holds another request"
-        age = time.time() - info.st_mtime
-        if not (-REQUEST_CLOCK_SLACK_SECONDS <= age
-                <= MAX_REQUEST_AGE_SECONDS):
+        age = request_age(content, boot_id(), monotonic())
+        if age is None:
+            return WRITE_SKIPPED, ("the request was written in another boot, "
+                                   "so its age cannot be told")
+        if age < 0:
             return WRITE_SKIPPED, (
-                "the request file is %.0f s old, and a request is carried "
-                "out only within %.0f s of being written"
+                "the request is stamped %.0f s later than this boot's clock "
+                "reads, so its age cannot be told" % -age)
+        if age > MAX_REQUEST_AGE_SECONDS:
+            return WRITE_SKIPPED, (
+                "the request is %.0f s old, and a request is carried out only "
+                "within %.0f s of being written"
                 % (age, MAX_REQUEST_AGE_SECONDS))
         return None
 
@@ -905,9 +1005,9 @@ class VedirectDriver(Driver):
             else:
                 self._finish(result, why)
             return
-        self._send(flight, time.monotonic())
+        self._send(flight)
 
-    def _send(self, flight, now):
+    def _send(self, flight):
         frame = hex_set_absorption_time(flight["hundredths"])
         # Kept before the Set goes out, so a driver that stops before the
         # outcome is known holds the id as handled and never sends it again.
@@ -918,8 +1018,11 @@ class VedirectDriver(Driver):
             self._finish(WRITE_FAILED, "nothing was sent, because the record "
                          "cannot be kept: %s" % _quote(str(exc)), keep=False)
             return
-        # Counted from the attempt: a write that raises may still have put
-        # bytes on the line.
+        # Read after the record is kept, which can take a while on a card,
+        # so the echo has the whole of WRITE_REPLY_SECONDS from the Set. The
+        # gap is counted from the attempt: a write that raises may still
+        # have put bytes on the line.
+        now = time.monotonic()
         self._write_after = now + MIN_WRITE_GAP_SECONDS
         flight["step"] = "echo"
         flight["since"] = now
@@ -941,20 +1044,36 @@ class VedirectDriver(Driver):
 
     def _conclude(self, request_id, result, why, keep=True, consume=True):
         """Record an outcome, then log it. The record comes first, so a log
-        that cannot be written changes nothing about it."""
+        that cannot be written changes nothing about it. A refused or
+        skipped outcome soon after another is kept once
+        RECORD_SPACING_SECONDS has passed."""
         self._pending = None
         if consume:
             self._handled_id = request_id
         shown = NO_REQUEST_ID if request_id is None else request_id
         self._outcome = (shown, result)
         if keep:
-            try:
-                write_record(self.record_file, self._handled_id, shown, result)
-            except OSError as exc:
-                _say("absorption time record %s cannot be kept: %s"
-                     % (self.record_file, _quote(str(exc))))
+            now = time.monotonic()
+            if (result in SPACED_RESULTS and self._spaced_at is not None
+                    and now - self._spaced_at < RECORD_SPACING_SECONDS):
+                self._record_lags = True
+            else:
+                self._keep_record(now)
         _say("absorption time request %d %s: %s"
              % (shown, WRITE_WORDS[result], why))
+
+    def _keep_record(self, now):
+        """Write the record of the id handled and the outcome, as they
+        stand."""
+        shown, result = self._outcome
+        self._record_lags = False
+        if result in SPACED_RESULTS:
+            self._spaced_at = now
+        try:
+            write_record(self.record_file, self._handled_id, shown, result)
+        except OSError as exc:
+            _say("absorption time record %s cannot be kept: %s"
+                 % (self.record_file, _quote(str(exc))))
 
     def _ask_next(self, now):
         """Send one Get, a second apart, until every setting was asked for."""

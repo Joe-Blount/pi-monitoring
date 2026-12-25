@@ -6,12 +6,19 @@ import stat
 
 import pytest
 
-from monitoring.control import absorption
+from monitoring.control import absorption, files
 from monitoring.control.absorption import LONG, SHORT
 from monitoring.drivers import vedirect
 
 HOUR = 3600.0
 NOW = 1_000_000.0
+BOOT = "boot-a"
+
+
+@pytest.fixture(autouse=True)
+def this_boot(monkeypatch):
+    """A boot id for every request, on a machine whose kernel gives none."""
+    monkeypatch.setattr(files, "boot_id", lambda: BOOT)
 
 
 def decide(soc, due=False, previous=None, last=None, now=NOW, settings=None):
@@ -170,21 +177,47 @@ def test_the_defaults_are_eight_and_two_hours():
 
 def test_a_request_is_one_the_collector_reads_as_asked(tmp_path):
     path = tmp_path / "request.json"
-    absorption.write_request(str(path), 8.0, 7)
-    assert json.loads(path.read_text()) == {"id": 7,
-                                            "absorption_time_hours": 8.0}
-    assert vedirect.parse_request(json.loads(path.read_text())) == (
-        7, 800, None)
+    absorption.write_request(str(path), 8.0, 7, now=81234.5, boot="3f2a")
+    content = json.loads(path.read_text())
+    assert content == {"id": 7, "absorption_time_hours": 8.0,
+                       "boot_id": "3f2a", "monotonic": 81234.5}
+    assert vedirect.parse_request(content) == (7, 800, None)
+    assert vedirect.request_age(content, "3f2a", 81240.5) == 6.0
+    assert vedirect.request_age(content, "4e1b", 81240.5) is None
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o644
     assert os.listdir(tmp_path) == ["request.json"]
 
 
+def test_a_request_is_stamped_with_the_boot_and_the_clock_the_collector_reads(
+        tmp_path):
+    """The collector cannot import the controller's files module, so it
+    reads the boot id and the monotonic clock itself. They must be the same
+    file and the same clock, or no request would ever be fresh."""
+    path = tmp_path / "request.json"
+    absorption.write_request(str(path), 8.0, 7)
+    content = json.loads(path.read_text())
+    assert content["boot_id"] == BOOT
+    assert vedirect.BOOT_ID_PATH == files.BOOT_ID_PATH
+    age = vedirect.request_age(content, BOOT, vedirect.monotonic())
+    assert 0.0 <= age < 5.0
+
+
+def test_no_request_is_written_where_the_kernel_gives_no_boot_id(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(files, "boot_id", lambda: None)
+    path = tmp_path / "request.json"
+    with pytest.raises(ValueError, match="boot id"):
+        absorption.write_request(str(path), 8.0, 1)
+    assert not path.exists()
+
+
 def test_a_request_replaces_the_one_before(tmp_path):
     path = tmp_path / "request.json"
-    absorption.write_request(str(path), 8.0, 1)
-    absorption.write_request(str(path), 2, 2)
-    assert json.loads(path.read_text()) == {"id": 2,
-                                            "absorption_time_hours": 2.0}
+    absorption.write_request(str(path), 8.0, 1, now=10.0)
+    absorption.write_request(str(path), 2, 2, now=20.0)
+    assert json.loads(path.read_text()) == {
+        "id": 2, "absorption_time_hours": 2.0, "boot_id": BOOT,
+        "monotonic": 20.0}
 
 
 @pytest.mark.parametrize("hours,next_id", [
@@ -247,3 +280,98 @@ def test_a_switch_file_that_cannot_be_read_is_disabled(tmp_path):
     path = tmp_path / "absorption.json"
     path.mkdir()
     assert absorption.read_enabled(str(path)) is False
+
+
+def test_off_is_written_before_the_request_is_removed(tmp_path, monkeypatch):
+    switch = tmp_path / "absorption.json"
+    request = tmp_path / "request.json"
+    absorption.write_enabled(str(switch), True, str(request))
+    absorption.write_request(str(request), 8.0, 1)
+    seen = []
+    real = os.remove
+
+    def watching(path):
+        seen.append(absorption.read_enabled(str(switch)))
+        real(path)
+
+    monkeypatch.setattr(absorption.os, "remove", watching)
+    absorption.write_enabled(str(switch), False, str(request))
+    assert seen == [False]
+    assert not request.exists()
+
+
+@pytest.mark.parametrize("switch_text,stands", [
+    (None, True), ('{"enabled": true}', True), ('{"enabled": false}', False),
+    ("{", False)])
+def test_a_request_is_left_only_while_the_manager_is_on(tmp_path,
+                                                        switch_text, stands):
+    switch = tmp_path / "absorption.json"
+    request = tmp_path / "request.json"
+    if switch_text is not None:
+        switch.write_text(switch_text)
+    assert absorption.write_request_unless_off(
+        str(request), 8.0, 1, str(switch)) is stands
+    assert request.exists() is stands
+
+
+def test_a_switch_turned_off_during_the_write_removes_the_request(
+        tmp_path, monkeypatch):
+    """Off lands after the switch was read and before the request is on
+    the card. The second read finds it, and the request goes."""
+    switch = tmp_path / "absorption.json"
+    request = tmp_path / "request.json"
+    real = absorption.write_request
+
+    def then_off(*args, **kwargs):
+        real(*args, **kwargs)
+        files.write_json(str(switch), {"enabled": False})
+
+    monkeypatch.setattr(absorption, "write_request", then_off)
+    assert absorption.write_request_unless_off(
+        str(request), 8.0, 1, str(switch)) is False
+    assert not request.exists()
+
+
+#: The moments of a controller pass: before the first read of the switch,
+#: before the request is written, before the second read, and after.
+PASS_POINTS = 4
+
+
+@pytest.mark.parametrize("off_at,remove_at", [
+    (off, remove) for off in range(PASS_POINTS)
+    for remove in range(off, PASS_POINTS)])
+def test_no_order_of_off_and_a_controller_pass_leaves_a_request(
+        tmp_path, monkeypatch, off_at, remove_at):
+    """Turning off writes the switch and then removes the request. Each of
+    the two lands at some moment of a pass, and whatever the moments, no
+    request stands once both are done."""
+    switch = tmp_path / "absorption.json"
+    request = tmp_path / "request.json"
+    done = {"off": False, "remove": False}
+
+    def turning_off(point):
+        if not done["off"] and point >= off_at:
+            done["off"] = True
+            files.write_json(str(switch), {"enabled": False})
+        if done["off"] and not done["remove"] and point >= remove_at:
+            done["remove"] = True
+            if request.exists():
+                os.remove(request)
+
+    reads = iter([0, 2])
+    real_read, real_write = absorption.read_enabled, absorption.write_request
+
+    def reading(path):
+        turning_off(next(reads))
+        return real_read(path)
+
+    def writing(*args, **kwargs):
+        turning_off(1)
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(absorption, "read_enabled", reading)
+    monkeypatch.setattr(absorption, "write_request", writing)
+    absorption.write_request_unless_off(str(request), 8.0, 1, str(switch))
+    turning_off(PASS_POINTS - 1)
+    assert done == {"off": True, "remove": True}
+    assert not request.exists()

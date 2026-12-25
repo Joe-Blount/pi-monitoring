@@ -21,6 +21,18 @@ the band it stays as it is, so a state of charge that hovers at one figure
 does not flip it. The target changes at most once in `min_change_seconds`.
 With no reading of the state of charge or of the balance, nothing changes:
 the manager never guesses.
+
+The off switch
+--------------
+Off means no request stands. Turning the manager off writes the switch
+first and then removes the request file. A controller pass leaves a request
+with write_request_unless_off, which reads the switch before the request is
+written and again after. If the switch went off in between, it removes the
+request. Either the pass reads the switch after it went off and removes
+its own request, or its request was written before the switch went off and
+the removal that follows takes it away. So no request stands once off is
+written. A Set the collector sent before then stays on the charger: off
+leaves the charger at the last time written.
 """
 
 import collections
@@ -162,16 +174,23 @@ def decide(soc_pct, balance_due, now, last_change_time, settings=None,
     return Decision(wanted, _hours(wanted, spec), True, why)
 
 
-def write_request(path, hours, next_id):
+def write_request(path, hours, next_id, now=None, boot=None):
     """Leave a request for the charger's collector to set the absorption
     time.
+
+    The request carries this boot's id and the monotonic clock, the way
+    files.publish_reading stamps a reading. The collector carries a request
+    out only in the boot that wrote it and within an hour of it, on that
+    clock, so a step of the wall clock does not change its age. `now` and
+    `boot` stand in for the clock and the boot id, for a test.
 
     Written by temp and rename, so the collector reads the whole of one
     request or the whole of the next. Mode 0644, so the collector can read
     it. Synced, because the file is kept on the card. The collector handles
     each id once, and only an id above the last one it handled, so
     `next_id` must rise with every request. Raises ValueError, and writes
-    nothing, for an id or a time the collector would not take.
+    nothing, for an id or a time the collector would not take, or where the
+    kernel gives no boot id.
     """
     if (isinstance(next_id, bool) or not isinstance(next_id, int)
             or not 0 <= next_id <= vedirect.MAX_REQUEST_ID):
@@ -183,8 +202,42 @@ def write_request(path, hours, next_id):
         raise ValueError("an absorption time is from %g to %g hours, found %r"
                          % (vedirect.MIN_ABSORPTION_HOURS,
                             vedirect.MAX_ABSORPTION_HOURS, hours))
-    files.write_json(path, {"id": next_id, "absorption_time_hours": number},
+    boot = files.boot_id() if boot is None else boot
+    if not isinstance(boot, str) or not boot:
+        raise ValueError("the kernel gives no boot id, and the collector "
+                         "takes no request without one")
+    stamp = _number(files.monotonic() if now is None else now)
+    if stamp is None:
+        raise ValueError("the monotonic clock cannot be read")
+    files.write_json(path, {"id": next_id, "absorption_time_hours": number,
+                            "boot_id": boot, "monotonic": stamp},
                      mode=0o644, durable=True)
+
+
+def write_request_unless_off(path, hours, next_id, switch_path, now=None,
+                             boot=None):
+    """Leave a request unless the manager is off, and say whether one
+    stands.
+
+    The switch is read before the request is written and again after it.
+    If it went off in between, the request is removed again, so a request
+    never outlives the off switch. See "The off switch" above. Raises as
+    write_request does.
+    """
+    if not read_enabled(switch_path):
+        return False
+    write_request(path, hours, next_id, now=now, boot=boot)
+    if read_enabled(switch_path):
+        return True
+    _remove(path)
+    return False
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 def read_enabled(path):
@@ -210,15 +263,13 @@ def write_enabled(path, enabled, request_file):
     """Turn the manager on or off. Mode 0644, synced.
 
     Turning it off also removes the request file, so a request left waiting
-    is withdrawn and not carried out later. The request goes first: the off
-    switch stops any further request, and the request is what the collector
-    would act on.
+    is withdrawn and not carried out later. The switch is written first and
+    the request removed after it. In the other order, a controller pass
+    between the two could read the switch still on and leave a request that
+    stays. See "The off switch" above.
     """
     if not isinstance(enabled, bool):
         raise TypeError("enabled must be True or False, found %r" % (enabled,))
-    if not enabled:
-        try:
-            os.remove(request_file)
-        except FileNotFoundError:
-            pass
     files.write_json(path, {"enabled": enabled}, mode=0o644, durable=True)
+    if not enabled:
+        _remove(request_file)
