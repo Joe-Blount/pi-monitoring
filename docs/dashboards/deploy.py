@@ -476,9 +476,12 @@ def decide(template, live, stacks, protected=()):
 
 def canonical_id(value):
     """An id as Cloud's listings spell it, sixteen hex digits. A template
-    reply spells the same id as a decimal number, which is never sixteen
-    digits long for an id Cloud makes."""
-    if (isinstance(value, str) and value.isdigit() and len(value) != 16):
+    reply spells the same id as a decimal number, as text or as a JSON
+    number. A decimal text is never sixteen digits long for an id Cloud
+    makes."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return "%016x" % value
+    if isinstance(value, str) and value.isdigit() and len(value) != 16:
         return "%016x" % int(value)
     return value.lower() if isinstance(value, str) else value
 
@@ -515,9 +518,9 @@ def reply_ids(reply):
     for part in ("summary", "diff"):
         entries = _dict(_dict(reply).get(part)).get("dashboards")
         for entry in entries if isinstance(entries, list) else []:
-            value = _dict(entry).get("id")
+            value = canonical_id(_dict(entry).get("id"))
             if isinstance(value, str) and value.strip("0"):
-                ids.add(canonical_id(value))
+                ids.add(value)
     return ids
 
 

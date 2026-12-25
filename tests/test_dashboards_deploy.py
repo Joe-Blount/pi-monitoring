@@ -1460,6 +1460,7 @@ def test_reply_text_the_terminal_cannot_show_prints_as_escapes(
 
 
 @pytest.mark.parametrize("live,spelled", [
+    ("11a1ff6b754e8000", 1270577406889852928),
     ("11a1ff6b754e8000", "1270577406889852928"),
     ("11d685dc881af000", "1285361925883621376"),
     ("11A1FF6B754E8000", "11a1ff6b754e8000"),
@@ -1492,3 +1493,18 @@ def test_a_dry_run_that_names_another_dashboard_is_refused():
         {"kind": "Dashboard", "id": "1285361925883621376",
          "stateStatus": "exists"}]}}
     assert "not 11a1ff6b754e8000" in deploy.dry_run_problem(plan, reply)
+
+
+def test_a_dry_run_that_names_the_dashboard_by_a_json_number_is_accepted():
+    plan = deploy.Plan(deploy.UPDATE, dashboard_id="11a1ff6b754e8000",
+                       stack_id="stack1")
+    reply = {"diff": {"dashboards": [
+        {"kind": "Dashboard", "id": 1270577406889852928,
+         "stateStatus": "exists"}]}}
+    assert deploy.dry_run_problem(plan, reply) is None
+
+
+def test_an_apply_reply_names_the_dashboard_by_a_json_number():
+    reply = {"summary": {"dashboards": [{"id": 1270577406889852928}]}}
+    assert deploy.reply_ids(reply) == {"11a1ff6b754e8000"}
+    assert deploy.apply_problem(reply, "secret", "11a1ff6b754e8000") is None
