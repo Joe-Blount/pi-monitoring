@@ -941,6 +941,25 @@ It shows:
   more long enough to decide. The fields are `pair_share_pct` and
   `pair_quiet`. The node file's `pair_watch` block sets the limits. See
   [monitoring/control/pairwatch.py](../monitoring/control/pairwatch.py).
+
+**Phone alerts.** The controller can send a message to the ntfy app on your
+phone when a flag changes. The node file's `alerts` block lists the flags.
+Today the only flag is `pair_quiet`: one message when the Weize pair stops
+carrying load, and one when it carries load again. To set it up:
+
+1. Install the ntfy app and subscribe to a topic that nobody can guess. The
+   topic is the channel's password.
+2. On the Pi, write the topic into `/etc/monitoring/ntfy-topic` with
+   `sudo install -m 0640 -o root -g telegraf /dev/stdin /etc/monitoring/ntfy-topic`,
+   type the topic, and end with Ctrl-D.
+3. Nothing is sent until the file holds a topic of letters, digits, `-` or
+   `_`, 64 characters at most. A restart or an install does not repeat a
+   message that was sent. A flag first seen as clear sends nothing.
+
+A post that fails is tried again after 10 minutes. The post runs on its own
+thread, so a dead network does not slow the controller. To add a flag, add a
+rule to [monitoring/control/alerts.py](../monitoring/control/alerts.py) and
+name the flag in the node file. The messages are the ones the rule holds.
 - each pack's share of the bank's current, in percent, left out while the
   bank carries under two amps, and the Chins's share of each day's
   throughput as a flat step. A share above 100 or below 0 means one pack is

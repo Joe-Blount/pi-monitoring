@@ -37,9 +37,9 @@ import math
 import os
 import sys
 
-from . import (absorption, balance, clock, decide, estimate, files, guard,
-               levels, meter, override, pairwatch, relay, resync, runway, spec,
-               sun)
+from . import (absorption, alerts, balance, clock, decide, estimate, files,
+               guard, levels, meter, override, pairwatch, relay, resync,
+               runway, spec, sun)
 
 
 class LoopError(RuntimeError):
@@ -207,6 +207,10 @@ class Loop:
         self._pair = None if watching is None else pairwatch.Watch(watching)
         self._pair_fields = {}
         self._pair_failing = False
+        # Phone alerts on flags the loop publishes.
+        telling = spec.load_alerts(node)
+        self._alerts = None if telling is None else alerts.Alerts(telling)
+        self._alerts_failing = False
         self._absorption_fields = {}
         self._absorption_failing = False
         self._absorption_request_failing = False
@@ -878,6 +882,17 @@ class Loop:
                 sys.stderr.write("pair watch: %s\n" % exc)
             self._pair_failing = True
 
+    def _watch_alerts(self, fields, mono_now):
+        """Give the phone alerts this pass's flags. A failure is reported
+        once and otherwise ignored: controlling is the job."""
+        try:
+            self._alerts.step(fields, mono_now)
+            self._alerts_failing = False
+        except Exception as exc:
+            if not self._alerts_failing:
+                sys.stderr.write("alerts: %s\n" % exc)
+            self._alerts_failing = True
+
     def _watch_absorption(self, readings, mono_now, verdict):
         """Give the charger's absorption time manager this pass. A failure
         is reported once and otherwise ignored: controlling is the job.
@@ -1249,6 +1264,8 @@ class Loop:
         fields.update(self._balance_fields)
         fields.update(self._absorption_fields)
         fields.update(self._pair_fields)
+        if self._alerts is not None:
+            self._watch_alerts(fields, mono_now)
         if self._meter is not None:
             fields.update(self._meter.base_fields())
             # Apart from the loads, so a load the node file disables still

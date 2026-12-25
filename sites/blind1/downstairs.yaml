@@ -417,6 +417,17 @@ control:
     quiet_for: 20m
     back_for: 5m
 
+  # A phone alert when the Weize pair stops carrying load, and one when it
+  # carries load again. It goes to the ntfy app on the topic in topic_file,
+  # which is the channel's password: make the file by hand, readable by
+  # telegraf, and keep it out of the repository. Nothing is sent until the
+  # file holds a topic. What was last sent is kept in state_file, so a
+  # restart repeats nothing. See monitoring/control/alerts.py.
+  alerts:
+    label: Blind
+    flags: [pair_quiet]
+    topic_file: /etc/monitoring/ntfy-topic
+
   # The charger's absorption time. Long while the Chins reads under
   # short_at_pct or a top balance is due, so the cells reach the top and
   # balance there. Short once it reads short_at_pct or more with none due,

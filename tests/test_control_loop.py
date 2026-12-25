@@ -36,7 +36,7 @@ class FakeDevice:
 class FakeNode:
     def __init__(self, loads, devices=("bms", "mppt", "shunt"), meter=None,
                  resync=None, battery=None, guard=None, runway=None,
-                 pair_watch=None):
+                 pair_watch=None, alerts=None):
         self.devices = [FakeDevice(name) for name in devices]
         self.control = {"loads": loads, "relay_trigger": "high"}
         self.battery = battery or {}
@@ -50,6 +50,8 @@ class FakeNode:
             self.control["runway"] = runway
         if pair_watch is not None:
             self.control["pair_watch"] = pair_watch
+        if alerts is not None:
+            self.control["alerts"] = alerts
 
 
 LADDER = {
@@ -82,7 +84,7 @@ def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
           switches=None, loads=None, boot=BOOT, prune=None, meter=None,
           resync=None, battery=None, guard=None, drop=None,
           restore_shedding=None, runway=None, devices=("bms", "mppt", "shunt"),
-          latch_path=None, pair_watch=None):
+          latch_path=None, pair_watch=None, alerts=None):
     """A loop whose world is entirely under the test's control."""
     pin = relay.Pretend(23, relay.ENERGIZE_TO_SHED, relay.HIGH)
     published = {}
@@ -94,7 +96,7 @@ def build(tmp_path, readings=None, at=None, mono=0.0, trusted=True,
     machine = loop.Loop(
         FakeNode(loads or {"cameras": CAMERAS}, devices=devices, meter=meter,
                  resync=resync, battery=battery, guard=guard, runway=runway,
-                 pair_watch=pair_watch),
+                 pair_watch=pair_watch, alerts=alerts),
         LOCATION, ZONE,
         relays={"cameras": pin},
         now=lambda: state["now"],
@@ -2264,3 +2266,42 @@ def test_a_failing_pair_watch_does_not_stop_the_controller(tmp_path):
     machine.once()
     assert pair_fields(published) == {}
     assert pin.levels != [] or published["fields"]
+
+
+# -- phone alerts ----------------------------------------------------------
+
+def alert_block(tmp_path):
+    (tmp_path / "topic").write_text("a_topic\n")
+    return {"label": "Blind", "flags": ["pair_quiet"],
+            "topic_file": str(tmp_path / "topic"),
+            "state_file": str(tmp_path / "alerts.json")}
+
+
+def test_a_flag_the_loop_publishes_reaches_the_alerts(tmp_path):
+    machine, _, _, state = build(tmp_path, pair_watch=PAIR_WATCH,
+                                 alerts=alert_block(tmp_path))
+    sent = []
+    machine._alerts._send = lambda *args: sent.append(args) or True
+    machine._alerts._spawn = lambda work: work()
+    for step in range(80):
+        state["mono"] = step * 30.0
+        state["readings"] = pair_readings(-5.2, -5.4, state["mono"])
+        machine.once()
+    assert len(sent) == 1
+    assert sent[0][1] == "a_topic"
+
+
+def test_a_node_with_no_alerts_block_sends_nothing(tmp_path):
+    machine, _, _, _ = build(tmp_path, pair_watch=PAIR_WATCH)
+    assert machine._alerts is None
+
+
+def test_failing_alerts_do_not_stop_the_controller(tmp_path):
+    machine, pin, published, state = build(tmp_path, pair_watch=PAIR_WATCH,
+                                           alerts=alert_block(tmp_path))
+
+    def broken(*_):
+        raise RuntimeError("boom")
+    machine._alerts.step = broken
+    machine.once()
+    assert published["fields"]

@@ -20,7 +20,7 @@ import os
 
 from ..duration import DurationError
 from ..duration import seconds as _seconds
-from . import absorption, balance, files, levels, override, relay, runway
+from . import absorption, alerts, balance, files, levels, override, relay, runway
 
 #: Load types a controller will drive. Anything else declared is refused at
 #: load time rather than skipped at run time, because a load the file says is
@@ -104,7 +104,7 @@ DAY_SECONDS = 86400.0
 #: since restarted at zero, so keeping them would hold a dwell for as long as
 #: the machine had previously been up. A path here could only move the writes
 #: onto the card in exchange for state that is thrown away on arrival.
-CONTROL_KEYS = {"absorption", "balance", "enabled", "guard", "loads",
+CONTROL_KEYS = {"absorption", "alerts", "balance", "enabled", "guard", "loads",
                 "loop_interval", "meter", "pair_watch", "resync",
                 "relay_trigger", "runway", "spare_pins"}
 
@@ -1558,6 +1558,62 @@ def load_pair_watch(node):
         "stale_after": times["stale_after"], "quiet_for": times["quiet_for"],
         "back_for": times["back_for"],
     }
+
+
+ALERTS_KEYS = {"label", "flags", "server", "topic_file", "state_file",
+               "retry_after"}
+
+
+def load_alerts(node):
+    """The node's phone alerts, or None when its control block has none.
+
+    `label` starts every title, `flags` lists the published flags to alert
+    on, each one a rule in control/alerts.py. The alert goes to `server`
+    (https://ntfy.sh by default) on the topic held in `topic_file`, which
+    is the channel's password and so is kept out of the node file. A post
+    that fails is tried again after `retry_after` (10 minutes by default).
+    `state_file` holds what was last sent. See monitoring/control/alerts.py.
+    """
+    raw = node.control.get("alerts")
+    if raw is None:
+        return None
+    where = "control alerts"
+    _only(where, raw, ALERTS_KEYS)
+    _required(where, raw, "label", "flags")
+    label = raw["label"]
+    if (not isinstance(label, str) or not label.strip()
+            or not label.isprintable() or not label.isascii()):
+        _fail(where, "label must be printable ASCII text, found %r" % (label,))
+    flags = raw["flags"]
+    if not isinstance(flags, list) or not flags:
+        _fail(where, "flags must be a list with at least one flag")
+    known = sorted(alerts.RULES)
+    for flag in flags:
+        if not isinstance(flag, str) or flag not in alerts.RULES:
+            _fail(where, "flag %r has no rule. Known: %s"
+                  % (flag, ", ".join(known)))
+    if len(set(flags)) != len(flags):
+        _fail(where, "a flag is listed twice")
+    server = raw.get("server", "https://ntfy.sh")
+    if (not isinstance(server, str) or not server.startswith("https://")
+            or len(server) <= len("https://") or not server.isprintable()
+            or " " in server):
+        _fail(where, "server must be an https:// address with a host, "
+                     "found %r" % (server,))
+    paths = {}
+    for key, default in (("topic_file", "/etc/monitoring/ntfy-topic"),
+                         ("state_file", "/var/lib/monitoring/alerts.json")):
+        paths[key] = raw.get(key, default)
+        if not isinstance(paths[key], str) or not os.path.isabs(paths[key]):
+            _fail(where, "%s must be an absolute path, found %r"
+                  % (key, paths[key]))
+    if paths["topic_file"] == paths["state_file"]:
+        _fail(where, "topic_file and state_file must be different files")
+    retry = _duration(where, raw.get("retry_after", "10m"), "retry_after",
+                      allow_zero=False)
+    return {"label": raw["label"].strip(), "flags": list(flags),
+            "server": server, "topic_file": paths["topic_file"],
+            "state_file": paths["state_file"], "retry_after": retry}
 
 
 def load_absorption(node, loads):
