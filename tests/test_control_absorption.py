@@ -999,6 +999,73 @@ def test_request_ids_continue_above_every_id_known(tmp_path, seed, first):
     assert world.request()["id"] == first
 
 
+def test_ids_continue_above_a_refused_id_the_record_names(tmp_path):
+    """A refused request does not use up its id, so the record's outcome
+    can name an id above the one handled. The next id is above both."""
+    where = paths(tmp_path)
+    vedirect.write_record(where["record_file"], 5, 60, vedirect.WRITE_REFUSED)
+    assert absorption.highest_id(where["request_file"],
+                                 where["record_file"]) == 60
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
+    world.machine().once()
+    assert world.request()["id"] == 61
+
+
+def test_a_request_stamped_later_than_now_has_no_age(tmp_path):
+    where = paths(tmp_path)
+    absorption.write_request(where["request_file"], 8.0, 4, now=500.0,
+                             boot=BOOT)
+    assert absorption.standing_request(where["request_file"], BOOT,
+                                       400.0) == absorption.Standing(
+                                           4, 800, None)
+    assert absorption.standing_request(where["request_file"], BOOT,
+                                       600.0) == absorption.Standing(
+                                           4, 800, 100.0)
+    assert absorption.standing_request(where["request_file"], "another",
+                                       600.0) == absorption.Standing(
+                                           4, 800, None)
+
+
+def test_a_request_stamped_later_than_now_is_asked_for_again(tmp_path):
+    """A stamp from later in the same boot cannot be aged, so it does not
+    count as a young request that is still waiting."""
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
+    absorption.write_request(world.files["request_file"], 8.0, 4,
+                             now=world.mono + 50.0, boot=BOOT)
+    files.write_json(world.files["state_file"], {"target": LONG,
+                                                 "last_id": 4})
+    world.machine().once()
+    assert world.request()["id"] == 5
+
+
+def test_the_state_file_is_written_readable_by_all_and_synced(
+        tmp_path, monkeypatch):
+    path = str(tmp_path / "state.json")
+    calls = []
+    real = files.write_json
+
+    def seen(*args, **kwargs):
+        calls.append(kwargs)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(files, "write_json", seen)
+    absorption.write_state(path, {"target": LONG, "changed": 1.0,
+                                  "last_id": 3, "backoff": 2}, BOOT)
+    assert calls == [{"mode": 0o644, "durable": True}]
+    assert os.stat(path).st_mode & 0o777 == 0o644
+    assert absorption.read_state(path, BOOT) == {
+        "target": LONG, "changed": 1.0, "last_id": 3, "backoff": 2}
+
+
+@pytest.mark.parametrize("value, backoff", [
+    (3, 3), (10 ** 6, absorption.MAX_BACKOFF), (-1, 0), ("2", 0), (1.5, 0),
+    (None, 0)])
+def test_a_backoff_on_file_is_read_within_its_limits(tmp_path, value,
+                                                     backoff):
+    path = str(tmp_path / "state.json")
+    files.write_json(path, {"target": LONG, "backoff": value})
+    assert absorption.read_state(path, BOOT)["backoff"] == backoff
+
+
 def test_a_damaged_record_leaves_the_ids_to_the_request_file(tmp_path):
     world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
     pathlib.Path(world.files["record_file"]).write_text("{")
@@ -1432,6 +1499,21 @@ def test_absorption_status_says_a_damaged_switch_reads_as_off(tmp_path):
     lines = run_absorption(tmp_path, "status").stdout.splitlines()
     assert lines[0] == ("absorption manager: off (the switch file cannot be "
                         "read, which reads as off)")
+
+
+@pytest.mark.parametrize("text, why", [
+    ('{"enabled": "no"}', 'holds enabled "no", not true or false'),
+    ('{"enabled": 1}', "holds enabled 1, not true or false"),
+    ('{"enabled": null}', "holds enabled null, not true or false"),
+    ("{}", "holds no enabled key"),
+])
+def test_absorption_status_says_why_a_switch_reads_as_off(tmp_path, text,
+                                                          why):
+    absorbing_node(tmp_path)
+    pathlib.Path(paths(tmp_path)["switch_file"]).write_text(text)
+    lines = run_absorption(tmp_path, "status").stdout.splitlines()
+    assert lines[0] == ("absorption manager: off (the switch file %s, which "
+                        "reads as off)" % why)
 
 
 def test_absorption_is_refused_on_a_node_without_the_block(tmp_path):

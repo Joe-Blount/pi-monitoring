@@ -37,6 +37,7 @@ collect's own output rather than polling a device twice.
 
 import argparse
 import datetime
+import json
 import os
 import signal
 import socket
@@ -905,8 +906,14 @@ def _switch_words(path):
     if absorption.read_enabled(path):
         return "on"
     value = files.read_json(path)
-    if value is None or value.get("enabled") is not False:
+    if value is None:
         return "off (the switch file cannot be read, which reads as off)"
+    if "enabled" not in value:
+        return ("off (the switch file holds no enabled key, which reads as "
+                "off)")
+    if value["enabled"] is not False:
+        return ("off (the switch file holds enabled %s, not true or false, "
+                "which reads as off)" % json.dumps(value["enabled"]))
     return "off"
 
 

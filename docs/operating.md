@@ -1402,17 +1402,28 @@ absorption:
 - `source` is the state of charge. It must be the one a shed ladder reads,
   so the manager and the ladders act on one figure. `stale_after` is how old
   a reading may be and still count. It defaults to 10 minutes.
-- `charger` names the charger's device. Its driver must be `vedirect`, and
-  its `request_file` must be the same file as this block's. The device must
-  also name a `record_file`.
+- `charger` names the charger's device. Its driver must be `vedirect` and
+  its mode `resident`, because only the resident collector carries out a
+  request. Its `request_file` must be the same file as this block's. The
+  device must also name a `record_file`. That file is the device's
+  parameter, and it has no default.
 - `switch_file` holds the off switch. `state_file` holds the target, when it
-  last changed and the last request id, so a restart keeps them.
-- The four files default to the paths above. They must be four different
-  files.
+  last changed, the last request id and the count of failed requests, so a
+  restart keeps them.
+- `request_file`, `switch_file` and `state_file` default to the paths above.
+  With the device's `record_file`, they must be four different files. None
+  of them may be the overrides file, `/var/lib/monitoring/switches.json`, or
+  the top balance record, `/var/lib/monitoring/top-balance.json`. Paths are
+  compared once normalised, so `/var/lib//monitoring/x.json` and
+  `/var/lib/./monitoring/x.json` are the same file as
+  `/var/lib/monitoring/x.json`.
 - `long_hours`, `short_hours`, `long_below_pct` and `short_at_pct` default to
   the values above.
 - The controller does not start with a block it cannot use. It says why,
-  as for any other fault in the node file.
+  as for any other fault in the node file. The install reads the block with
+  a dry run of the controller before it restarts any service. If the
+  controller refuses the block, the install stops and says why, and a
+  controller that runs keeps the block it started with.
 
 **What it writes.** The controller touches no device. It writes a request
 file that holds an id, the hours, the boot id and the monotonic clock:
@@ -1433,8 +1444,10 @@ id it last handled and the result.
 **The rules.** The manager decides the target from the pack's state of
 charge and from whether a top balance is due.
 
-- Long when the pack reads under 98% or a top balance is due.
-- Short only when the pack reads 98% or more and no top balance is due.
+- Long when the pack reads under 98% or a top balance is due. A push to top
+  balance that runs counts as a top balance due.
+- Short only when the pack reads 98% or more, no top balance is due and no
+  push runs.
 - A target that is set goes long only under 95%. Between 95% and 98% it
   stays as it is, so a charge that hovers near 98% does not flip it.
 - The target changes at most once in six hours.
@@ -1450,13 +1463,37 @@ nothing, and keeps the target as it was, in these cases:
 - The top balance tracker gives no answer.
 - The controller makes a dry run.
 
-Otherwise it decides the target by the rules above. It leaves a request
-when the target changes. It also leaves one when the charger reads another
-time and no request for the target from the last hour stands. So a request
-that the collector skipped, failed or never saw is asked again once an
-hour, and a charger in step with the target is not asked at all. A
-charger reading older than 10 minutes counts as none. The controller then
-asks again only when the target changes.
+Otherwise it decides the target by the rules above. It leaves a request in
+these cases:
+
+- The target changes. A request is left whatever time the charger reads.
+  The collector skips a time the charger already holds.
+- There is no target yet, on the first pass with no state file, and the
+  charger does not read the target's time. When a charger reading from the
+  last 10 minutes already holds the time, within 0.02 hours, the target is
+  kept with no request, and its six hours start.
+- The charger reads another time than the target, and no request for the
+  target stands that is younger than the wait. The wait is one hour. So a
+  request that the collector skipped or never saw is asked again once an
+  hour.
+- While the collector reports the requests for the target failed, the wait
+  doubles with each failure in a row: 2 hours after the first, then 4, 8
+  and 16, and 24 hours at most. So a charger that keeps refusing a write is
+  asked about 6 times in three days, not 73. The count starts again when a
+  request is not reported failed, when the target changes, and when the
+  manager is turned off and on, which withdraws the request.
+
+A charger reading older than 10 minutes counts as none. The controller then
+does not ask again for the same target, and it still asks for a changed
+target. With no charger reading, the battery type is not known either. A
+request is then left on a change even under a preset, and the collector
+skips it, because it reads the battery type from the charger itself.
+
+After the first pass, the "Absorption manager" table shows the target. If
+the charger already held it, "in step" is yes and "request" is empty, since
+no request was left. If a request was left, "request" counts from 0
+minutes and "in step" is no until the collector writes the time and reads
+it back.
 
 Each request id is one above every id known: the request file, the
 collector's record, the charger's `cfg_write_id` and the state file. So
@@ -1478,9 +1515,16 @@ sudo control absorption status
 
 Status shows whether the switch is on, the target in the state file, and,
 from what the controller published in this boot, the time the charger
-reads, the last result, the reason and the age of the last request.
+reads, the last result, the reason and the age of the last request. The
+page writes one line to its log for each change of the switch, such as
+`control-page: 192.168.1.20 /absorption state=on`:
 
-A missing switch file reads as on. A damaged switch file reads as off.
+```
+journalctl -u monitoring-control-page -n 50
+```
+
+A missing switch file reads as on. A damaged switch file reads as off, and
+so does a switch file whose `enabled` is not `true` or `false`.
 Turning the manager off writes the switch first. Then it removes the
 request file, so a request that waits is not carried out. Each time the
 controller writes a request, it reads the switch again. If the switch went
@@ -1560,8 +1604,9 @@ The table is empty when the controller has not published for 10 minutes.
 
 **Clear the channel.** The collector reads its record when it starts. To
 clear the last id it handled, remove the record file and restart telegraf.
-Ids can then start again from 0. This is also the way on after id 2^53.
-The collector takes the request in the file, if there is one, as not
+The collector then takes any id again. The controller's ids do not start
+again: they continue above the last id in its state file and in the request
+file. The collector takes the request in the file, if there is one, as not
 handled. It judges that request again under every rule above: it waits for
 the first ten minutes, it is skipped if it was written more than an hour
 before or in another boot, and it is skipped if the charger already holds
@@ -1570,6 +1615,22 @@ its time.
 ```
 sudo rm /var/lib/monitoring/absorption-write.json
 sudo systemctl restart telegraf
+```
+
+To start the ids again from 1, which is the way on after id 2^53, remove
+the state file as well, with the manager off and the controller stopped.
+Off removes the request file. The controller keeps its state in memory, so
+it must be stopped before the file goes. While it is stopped, every load is
+at its wired fail-safe. The first pass after this decides the target again.
+
+```
+sudo control absorption off
+sudo systemctl stop monitoring-control
+sudo rm /var/lib/monitoring/absorption-state.json
+sudo rm /var/lib/monitoring/absorption-write.json
+sudo systemctl restart telegraf
+sudo systemctl start monitoring-control
+sudo control absorption on
 ```
 
 **Put the charger back on its preset.** Open the charger in VictronConnect.
