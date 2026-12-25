@@ -7,16 +7,20 @@ import datetime
 import json
 import os
 import pathlib
+import threading
 
 import pytest
 
 from monitoring import config, drivers
-from monitoring.control import absorption, balance, clock, files, loop, relay
-from monitoring.control import spec
+from monitoring.control import (absorption, balance, clock, files, loop, page,
+                                relay, spec)
 from monitoring.control.absorption import LONG, SHORT
 from monitoring.control.spec import SpecError
 from monitoring.drivers import vedirect
+from tests.test_control_cli import (BALANCE_BLOCK, LADDER, NODE_HEADER,
+                                    location_file, run_control)
 from tests.test_control_loop import BOOT, CAMERAS, LOCATION, ZONE
+from tests.test_control_page import request, served  # noqa: F401
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 DOWNSTAIRS = str(REPO / "sites" / "blind1" / "downstairs.yaml")
@@ -842,3 +846,291 @@ def test_in_sync_is_within_the_least_change_the_collector_writes():
     assert not absorption.in_sync(8.02, 8.0)
     assert not absorption.in_sync(None, 8.0)
     assert not absorption.in_sync(8.0, None)
+
+
+# -- the node file, the page and the command line --------------------------------
+
+def absorbing_node(tmp_path, absorbing=True):
+    """A node file with the pack, the charger and its write channel, a
+    camera ladder, a balance block and, with `absorbing`, the manager."""
+    where = paths(tmp_path)
+    body = NODE_HEADER + (
+        "  - name: mppt\n    driver: vedirect\n    mode: resident\n"
+        "    params:\n      port: /dev/null\n      request_file: %s\n"
+        "      record_file: %s\n" % (where["request_file"],
+                                     where["record_file"]))
+    body += "control:\n  enabled: true\n  relay_trigger: high\n"
+    body += BALANCE_BLOCK
+    if absorbing:
+        body += ("  absorption:\n"
+                 "    source: {device: bms, field: state_of_charge_pct}\n"
+                 "    charger: mppt\n    request_file: %s\n"
+                 "    switch_file: %s\n    state_file: %s\n"
+                 % (where["request_file"], where["switch_file"],
+                    where["state_file"]))
+    body += ("  loads:\n    cameras:\n      type: dc_branch\n"
+             "      control_pin: 23\n      polarity: energize_to_shed\n")
+    body += LADDER
+    path = tmp_path / "node.yaml"
+    path.write_text(body)
+    return path
+
+
+def test_the_node_file_block_is_the_one_the_loop_reads(tmp_path):
+    node = config.load(str(absorbing_node(tmp_path)),
+                       known_drivers=drivers.names())
+    parsed = spec.load_absorption(node, spec.load_control(node))
+    assert {key: parsed[key] for key in paths(tmp_path)} == paths(tmp_path)
+
+
+def a_waiting_request(tmp_path):
+    where = paths(tmp_path)
+    absorption.write_request(where["request_file"], 8.0, 3, now=1.0,
+                             boot=BOOT)
+    return where
+
+
+@pytest.fixture
+def absorbing_page(tmp_path, monkeypatch):
+    monkeypatch.setenv("MONITORING_LOCATION", str(location_file(tmp_path)))
+    served_paths = page.Paths(
+        str(absorbing_node(tmp_path)),
+        switches=str(tmp_path / "switches.json"),
+        published=str(tmp_path / "control.json"),
+        readings=str(tmp_path / "readings"), boot=BOOT,
+        balance=str(tmp_path / "top-balance.json"))
+    server = page.Server(("127.0.0.1", 0), page.handler_for(served_paths))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server, served_paths
+    server.shutdown()
+    server.server_close()
+
+
+def published_manager(served_paths, **values):
+    record = {"passes": 1.0}
+    record.update(values)
+    files.write_json(served_paths.published, {
+        "fields": record, "boot_id": BOOT, "monotonic": files.monotonic(),
+        "loads": {"cameras": {"powered": 1.0, "reason": "all tiers clear"}}})
+
+
+def test_the_page_offers_the_switch_ticked_while_the_manager_is_on(
+        absorbing_page):
+    server, _ = absorbing_page
+    status, text = request(server, "GET", "/")
+    assert status == 200
+    assert "<b>Charger absorption time</b>" in text
+    assert ("<input type=checkbox name=state value=on checked "
+            "onchange='this.form.submit()'> Set the absorption time") in text
+    assert ("asks the charger for 8 hours of absorption while the pack reads "
+            "under 98% or a top balance is due, and for 2 hours once it "
+            "reads 98% or more with none due.") in text
+    assert ("no request is left after that, and one that waits is "
+            "withdrawn. The charger keeps the last time it was given. The "
+            "controller never changes a voltage.") in text
+
+
+def test_unticking_the_box_turns_the_manager_off_and_withdraws_the_request(
+        absorbing_page, tmp_path):
+    server, _ = absorbing_page
+    where = a_waiting_request(tmp_path)
+    status, _ = request(server, "POST", "/absorption", {})
+    assert status == 303
+    assert absorption.read_enabled(where["switch_file"]) is False
+    assert not os.path.exists(where["request_file"])
+    _, text = request(server, "GET", "/")
+    assert "name=state value=on onchange" in text
+
+
+def test_ticking_the_box_turns_the_manager_on(absorbing_page, tmp_path):
+    server, _ = absorbing_page
+    where = paths(tmp_path)
+    absorption.write_enabled(where["switch_file"], False,
+                             where["request_file"])
+    status, _ = request(server, "POST", "/absorption", {"state": "on"})
+    assert status == 303
+    assert absorption.read_enabled(where["switch_file"]) is True
+
+
+@pytest.mark.parametrize("origin", ["http://elsewhere.example", None])
+def test_the_switch_is_not_changed_from_another_page(absorbing_page,
+                                                     tmp_path, origin):
+    server, _ = absorbing_page
+    where = a_waiting_request(tmp_path)
+    status, _ = request(server, "POST", "/absorption", {}, origin=origin)
+    assert status == 403
+    assert not os.path.exists(where["switch_file"])
+    assert os.path.exists(where["request_file"])
+
+
+def test_the_switch_is_not_changed_from_another_host_name(absorbing_page,
+                                                          tmp_path):
+    server, _ = absorbing_page
+    status, _ = request(server, "POST", "/absorption", {},
+                        origin="http://rebound.example",
+                        host_header="rebound.example")
+    assert status == 403
+    assert not os.path.exists(paths(tmp_path)["switch_file"])
+
+
+def test_a_switch_state_the_page_does_not_offer_is_refused(absorbing_page,
+                                                          tmp_path):
+    server, _ = absorbing_page
+    status, _ = request(server, "POST", "/absorption", {"state": "maybe"})
+    assert status == 400
+    assert not os.path.exists(paths(tmp_path)["switch_file"])
+
+
+def test_a_switch_change_from_the_page_is_logged(absorbing_page, capfd):
+    server, _ = absorbing_page
+    assert request(server, "POST", "/absorption", {"state": "on"})[0] == 303
+    assert capfd.readouterr().err.splitlines() == [
+        "control-page: 127.0.0.1 /absorption state=on"]
+
+
+def test_the_page_shows_what_the_controller_published(absorbing_page):
+    server, served_paths = absorbing_page
+    published_manager(served_paths, absorption_enabled=1.0,
+                      absorption_target_hours=8.0,
+                      absorption_charger_hours=2.0, absorption_in_sync=0.0,
+                      absorption_reason="long: charge below 98%")
+    _, text = request(server, "GET", "/")
+    assert ("Target <b>8 hours</b>. The charger holds <b>2.00 h</b>, not in "
+            "step. <span class=muted>(long: charge below 98%)</span>") in text
+    published_manager(served_paths, absorption_enabled=1.0,
+                      absorption_in_sync=0.0,
+                      absorption_reason="no reading: state of charge")
+    _, text = request(server, "GET", "/")
+    assert ("No target yet. No reading from the charger. <span class=muted>"
+            "(no reading: state of charge)</span>") in text
+
+
+def test_the_page_escapes_the_published_reason(absorbing_page):
+    server, served_paths = absorbing_page
+    published_manager(served_paths, absorption_reason="<b>x</b>")
+    _, text = request(server, "GET", "/")
+    assert "(&lt;b&gt;x&lt;/b&gt;)" in text
+
+
+def test_the_page_says_when_the_controller_has_said_nothing(absorbing_page):
+    server, _ = absorbing_page
+    _, text = request(server, "GET", "/")
+    assert "No fresh word from the controller about the absorption" in text
+
+
+def test_a_node_without_the_manager_shows_no_switch(tmp_path, monkeypatch):
+    monkeypatch.setenv("MONITORING_LOCATION", str(location_file(tmp_path)))
+    view = page.View(page.Paths(
+        str(absorbing_node(tmp_path, absorbing=False)),
+        switches=str(tmp_path / "switches.json"),
+        published=str(tmp_path / "control.json"),
+        readings=str(tmp_path / "readings"), boot=BOOT))
+    assert view.absorption is None
+    text = page.render(view)
+    assert "Charger absorption time" not in text
+    assert "action=/absorption" not in text
+
+
+def test_the_switch_is_refused_on_a_node_without_the_manager(served):
+    server, paths_served = served
+    status, text = request(server, "POST", "/absorption", {"state": "on"})
+    assert status == 400
+    assert "no absorption time manager" in text
+
+
+def run_absorption(tmp_path, *args):
+    return run_control(tmp_path, "absorption", *args, "--node",
+                       str(tmp_path / "node.yaml"))
+
+
+def test_absorption_off_writes_the_switch_and_withdraws_the_request(
+        tmp_path):
+    absorbing_node(tmp_path)
+    where = a_waiting_request(tmp_path)
+    result = run_absorption(tmp_path, "off")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        "absorption manager: off; the charger keeps the last time written\n")
+    assert absorption.read_enabled(where["switch_file"]) is False
+    assert not os.path.exists(where["request_file"])
+
+
+def test_absorption_on_writes_the_switch(tmp_path):
+    absorbing_node(tmp_path)
+    where = a_waiting_request(tmp_path)
+    run_absorption(tmp_path, "off")
+    result = run_absorption(tmp_path, "on")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "absorption manager: on\n"
+    assert absorption.read_enabled(where["switch_file"]) is True
+
+
+def test_absorption_status_with_nothing_written_reads_as_on(tmp_path):
+    absorbing_node(tmp_path)
+    result = run_absorption(tmp_path, "status")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "absorption manager: on (no switch file, which reads as on)",
+        "target: none yet",
+        "controller: nothing published in this boot, so what the charger "
+        "holds is not known here"]
+
+
+def test_absorption_status_reports_the_target_and_the_charger(tmp_path):
+    absorbing_node(tmp_path)
+    where = paths(tmp_path)
+    absorption.write_state(where["state_file"], {
+        "target": LONG, "changed": 5.0, "last_id": 4}, "another-boot")
+    run_absorption(tmp_path, "on")
+    files.write_json(str(tmp_path / "published.json"), {
+        "fields": {"absorption_enabled": 1.0, "absorption_target_hours": 8.0,
+                   "absorption_charger_hours": 2.0, "absorption_in_sync": 0.0,
+                   "absorption_last_result": -2.0,
+                   "absorption_reason": "long: top balance due",
+                   "absorption_last_request_age_s": 600.0},
+        "boot_id": BOOT, "monotonic": 1.0, "loads": {}})
+    result = run_absorption(tmp_path, "status")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "absorption manager: on", "target: long, 8 h",
+        "charger: 2.00 h, not in step", "last result: skipped",
+        "reason: long: top balance due", "last request: 10 min ago"]
+
+
+def test_absorption_status_ignores_what_another_boot_published(tmp_path):
+    absorbing_node(tmp_path)
+    files.write_json(str(tmp_path / "published.json"), {
+        "fields": {"absorption_reason": "disabled"},
+        "boot_id": "another-boot", "monotonic": 1.0, "loads": {}})
+    lines = run_absorption(tmp_path, "status").stdout.splitlines()
+    assert lines[-1].startswith("controller: nothing published in this boot")
+
+
+def test_absorption_status_says_a_damaged_switch_reads_as_off(tmp_path):
+    absorbing_node(tmp_path)
+    pathlib.Path(paths(tmp_path)["switch_file"]).write_text("{")
+    lines = run_absorption(tmp_path, "status").stdout.splitlines()
+    assert lines[0] == ("absorption manager: off (the switch file cannot be "
+                        "read, which reads as off)")
+
+
+def test_absorption_is_refused_on_a_node_without_the_block(tmp_path):
+    absorbing_node(tmp_path, absorbing=False)
+    result = run_absorption(tmp_path, "off")
+    assert result.returncode == 2
+    assert "no absorption block" in result.stderr
+    assert not os.path.exists(paths(tmp_path)["switch_file"])
+
+
+def test_the_command_line_and_the_loop_use_one_switch(tmp_path):
+    """Off from the command line is the switch the loop reads, so the loop
+    leaves no request after it."""
+    absorbing_node(tmp_path)
+    run_absorption(tmp_path, "off")
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY,
+                  node=config.load(str(tmp_path / "node.yaml"),
+                                   known_drivers=drivers.names()))
+    world.machine().once()
+    assert world.request() is None
+    assert world.fields["absorption_reason"] == "disabled"

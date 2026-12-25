@@ -32,8 +32,8 @@ import urllib.parse
 from monitoring import config, duration
 from monitoring import drivers as driver_registry
 from monitoring.control import guard as guard_zone
-from monitoring.control import (balance, clock, files, levels, location, modes,
-                                override, spec)
+from monitoring.control import (absorption, balance, clock, files, levels,
+                                location, modes, override, spec)
 
 #: The durations the page offers. The page refuses any other, so what it can
 #: set stays as small as what it shows.
@@ -171,6 +171,10 @@ class View:
         self.guard = None
         #: The top balance block, or None when the node has none.
         self.balance = None
+        #: The absorption time manager's block, or None when the node has
+        #: none, and whether its switch reads on.
+        self.absorption = None
+        self.absorption_enabled = False
         #: Loads the node file declares but turns off, shown without buttons.
         self.disabled = []
         try:
@@ -179,6 +183,7 @@ class View:
             self.loads = spec.load_control(self.node)
             self.guard = spec.load_guard(self.node)
             self.balance = spec.load_balance(self.node, self.loads)
+            self.absorption = spec.load_absorption(self.node, self.loads)
             for load in self.loads.values():
                 for output, _, _ in spec.outputs(load):
                     self.row_load[output] = load
@@ -205,6 +210,9 @@ class View:
         except location.LocationError:
             self.zone = None
         self.switches = files.read_switches(paths.switches)
+        if self.absorption is not None:
+            self.absorption_enabled = absorption.read_enabled(
+                self.absorption["switch_file"])
         self.readings = files.read_readings(paths.readings,
                                             this_boot=paths.boot)
         self.published, self.published_age = self._published()
@@ -475,6 +483,53 @@ def _balance_section(view, now):
     return parts
 
 
+def _absorption_section(view):
+    """The charger's absorption time manager: its switch, what it does, and
+    what the controller last published about it."""
+    block = view.absorption
+    if block is None:
+        return []
+    esc = html.escape
+    settings = block["settings"]
+    parts = [
+        "<div class=load><b>Charger absorption time</b>",
+        "<form method=post action=/absorption><label><input type=checkbox "
+        "name=state value=on%s onchange='this.form.submit()'> Set the "
+        "absorption time</label><noscript> <button>Save</button></noscript>"
+        "</form>" % (" checked" if view.absorption_enabled else ""),
+        "<div class=muted>While this is ticked, the controller asks the "
+        "charger for %s of absorption while the pack reads under %g%% or a "
+        "top balance is due, and for %s once it reads %g%% or more with none "
+        "due. Untick it to stop: no request is left after that, and one that "
+        "waits is withdrawn. The charger keeps the last time it was given. "
+        "The controller never changes a voltage.</div>" % (
+            esc(override._span(settings["long_hours"] * 3600)),
+            settings["short_at_pct"],
+            esc(override._span(settings["short_hours"] * 3600)),
+            settings["short_at_pct"])]
+    fresh = (view.published_age is not None
+             and view.published_age <= view.stale_after())
+    reason = view.fields.get("absorption_reason")
+    if fresh and isinstance(reason, str):
+        target = view.fields.get("absorption_target_hours")
+        held = view.fields.get("absorption_charger_hours")
+        words = ["Target <b>%s</b>." % esc(override._span(target * 3600))
+                 if isinstance(target, (int, float)) else "No target yet."]
+        if isinstance(held, (int, float)):
+            words.append("The charger holds <b>%.2f h</b>, %s." % (
+                held, "in step" if view.fields.get("absorption_in_sync")
+                else "not in step"))
+        else:
+            words.append("No reading from the charger.")
+        parts.append("<div>%s <span class=muted>(%s)</span></div>"
+                     % (" ".join(words), esc(reason)))
+    else:
+        parts.append("<div class=muted>No fresh word from the controller "
+                     "about the absorption time.</div>")
+    parts.append("</div>")
+    return parts
+
+
 PREVIEW_SCRIPT = """
 function preview(form){
  var tier=form.dataset.tier, rank=JSON.parse(form.dataset.rank),
@@ -542,6 +597,7 @@ def render(view, message=None, notice=None):
            "off" if shedding else "on"))
     now = time.time()
     parts.extend(_balance_section(view, now))
+    parts.extend(_absorption_section(view))
     push = (view.balance["push"] if view.push_state == balance.RUNNING
             else None)
 
@@ -826,6 +882,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if action == "/balance":
             return self._balance(view, field("state"), path)
+        if action == "/absorption":
+            return self._absorption(view, field("state"))
         name = field("load")
         if name not in view.rows:
             raise override.OverrideError("%r is not a load on this node"
@@ -954,6 +1012,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "of a push cannot be placed." % trust.reason)
         override.start_push(time.time(), view.balance["push"]["longest"],
                             path=path, last_balance_time=view.last_balance)
+        return None
+
+    @staticmethod
+    def _absorption(view, state):
+        """Turn the absorption time manager on or off. A ticked box sends
+        on and an unticked one sends nothing, which is off. Off writes the
+        switch and then withdraws the request that waits."""
+        block = view.absorption
+        if block is None:
+            raise override.OverrideError(
+                "This node has no absorption time manager.")
+        if state not in ("on", "off", ""):
+            raise override.OverrideError(
+                "the absorption time manager is turned on or off")
+        try:
+            absorption.write_enabled(block["switch_file"], state == "on",
+                                     block["request_file"])
+        except OSError as exc:
+            raise override.OverrideError(
+                "The switch cannot be written: %s" % exc)
         return None
 
     @staticmethod

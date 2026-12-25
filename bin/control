@@ -17,6 +17,9 @@
     control balance start
     control balance stop
     control balance status
+    control absorption on
+    control absorption off
+    control absorption status
 
 `run` is the long-running service a systemd unit starts. `once` is a single
 pass of the same thing, for a person standing at the machine. `dry-run` is
@@ -52,8 +55,9 @@ sys.path.insert(
 from monitoring import config, duration                    # noqa: E402
 from monitoring import drivers as driver_registry           # noqa: E402
 from monitoring.control import (                            # noqa: E402
-    balance, clock, decide, files, levels, location, loop, override, relay,
-    spec, sun)
+    absorption, balance, clock, decide, files, levels, location, loop,
+    override, relay, spec, sun)
+from monitoring.drivers import vedirect                     # noqa: E402
 
 DEFAULT_NODE = "/etc/monitoring/node.yaml"
 
@@ -875,6 +879,102 @@ def cmd_balance(args):
     return 0
 
 
+# -- the charger's absorption time ---------------------------------------------
+
+def _absorption_block(path):
+    """The node's absorption block, or None when it has none."""
+    node = config.load(path, known_drivers=driver_registry.names())
+    return spec.load_absorption(node, spec.load_control(node))
+
+
+def _ago(seconds):
+    if seconds < 90:
+        return "%d s ago" % seconds
+    if seconds < 5400:
+        return "%d min ago" % (seconds // 60)
+    return "%.1f h ago" % (seconds / 3600.0)
+
+
+def _switch_words(path):
+    """Whether the switch reads on, in words, with what the file holds when
+    that is not plain."""
+    if not os.path.exists(path):
+        return "on (no switch file, which reads as on)"
+    if absorption.read_enabled(path):
+        return "on"
+    value = files.read_json(path)
+    if value is None or value.get("enabled") is not False:
+        return "off (the switch file cannot be read, which reads as off)"
+    return "off"
+
+
+def _published_fields():
+    """The controller's own published fields, or None when it published
+    nothing in this boot."""
+    record = files.read_json(os.environ.get(PUBLISHED_VAR) or files.PUBLISHED)
+    boot = os.environ.get(BOOT_VAR) or files.boot_id()
+    if not record or not boot or record.get("boot_id") != boot:
+        return None
+    fields = record.get("fields")
+    return fields if isinstance(fields, dict) else None
+
+
+def cmd_absorption(args):
+    try:
+        block = _absorption_block(args.node)
+    except (config.ConfigError, spec.SpecError) as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 2
+    if block is None:
+        sys.stderr.write("%s has no absorption block, so nothing sets the "
+                         "charger's absorption time here\n" % args.node)
+        return 2
+    if args.absorption_action in ("on", "off"):
+        on = args.absorption_action == "on"
+        try:
+            absorption.write_enabled(block["switch_file"], on,
+                                     block["request_file"])
+        except OSError as exc:
+            sys.stderr.write("the switch cannot be written: %s\n" % exc)
+            return 2
+        sys.stdout.write("absorption manager: %s\n" % (
+            "on" if on else "off; the charger keeps the last time written"))
+        return 0
+
+    # status
+    sys.stdout.write("absorption manager: %s\n"
+                     % _switch_words(block["switch_file"]))
+    held = absorption.read_state(block["state_file"], None)["target"]
+    settings = block["settings"]
+    if held is None:
+        sys.stdout.write("target: none yet\n")
+    else:
+        sys.stdout.write("target: %s, %g h\n" % (
+            held, settings["long_hours" if held == absorption.LONG
+                           else "short_hours"]))
+    fields = _published_fields()
+    if fields is None or "absorption_reason" not in fields:
+        sys.stdout.write("controller: nothing published in this boot, so "
+                         "what the charger holds is not known here\n")
+        return 0
+    hours = fields.get("absorption_charger_hours")
+    if hours is None:
+        sys.stdout.write("charger: no reading\n")
+    else:
+        sys.stdout.write("charger: %.2f h, %s\n" % (
+            hours, "in step" if fields.get("absorption_in_sync")
+            else "not in step"))
+    result = fields.get("absorption_last_result")
+    if result is not None:
+        sys.stdout.write("last result: %s\n" % vedirect.WRITE_WORDS.get(
+            result, "%g" % result))
+    sys.stdout.write("reason: %s\n" % fields["absorption_reason"])
+    age = fields.get("absorption_last_request_age_s")
+    if age is not None:
+        sys.stdout.write("last request: %s\n" % _ago(age))
+    return 0
+
+
 # -- argument parsing ---------------------------------------------------------
 
 def _add_node_argument(subparser):
@@ -968,6 +1068,19 @@ def build_parser():
                        "is due, and the push")):
         _add_node_argument(balance_sub.add_parser(action, help=words))
 
+    absorption_p = subparsers.add_parser(
+        "absorption", help="turn on, turn off, or report the charger's "
+                           "absorption time manager")
+    absorption_sub = absorption_p.add_subparsers(
+        dest="absorption_action", required=True)
+    for action, words in (
+            ("on", "let the controller set the charger's absorption time"),
+            ("off", "stop its requests and withdraw one that waits; the "
+                    "charger keeps the last time written"),
+            ("status", "whether it is on, its target, and what the charger "
+                       "holds")):
+        _add_node_argument(absorption_sub.add_parser(action, help=words))
+
     return parser
 
 
@@ -991,6 +1104,8 @@ def main(argv=None):
         return cmd_clear_lockout(args)
     if args.command == "balance":
         return cmd_balance(args)
+    if args.command == "absorption":
+        return cmd_absorption(args)
     parser.error("unknown command %r" % args.command)  # pragma: no cover
 
 
