@@ -1527,9 +1527,13 @@ A missing switch file reads as on. A damaged switch file reads as off, and
 so does a switch file whose `enabled` is not `true` or `false`.
 Turning the manager off writes the switch first. Then it removes the
 request file, so a request that waits is not carried out. Each time the
-controller writes a request, it reads the switch again. If the switch went
-off, the controller removes the request. So once the manager is off and a
-controller pass in progress has ended, no request stands. Off does not undo
+controller writes a request, it reads the switch again, also when the
+write fails. If the switch went off, the controller removes the request.
+Each pass that reads the switch off removes a request that is still on the
+card, whatever else the pass can judge, so a removal that failed is tried
+again. A removal that keeps failing is reported once in the controller log.
+So once the manager is off and a controller pass in progress has ended, no
+request stands. Off does not undo
 a Set. Off leaves the charger at the last time written, until it is changed
 by hand or the manager is on again and asks for another.
 
@@ -1581,7 +1585,9 @@ whatever the request says.
   the collector starts or comes later. It skips that request without a Set
   and records it. It takes a request with a higher id after that as usual.
   So while the controller's ids rise, a request whose write failed is not
-  sent a second time.
+  sent a second time. A request in that window with a usable id and a time
+  the collector would refuse is also recorded as skipped, not refused, so
+  it uses up its id.
 - A request file that cannot be read is read again about once a second,
   until it can be. The log says so once for each version of the file.
 
@@ -1624,8 +1630,11 @@ sudo systemctl restart telegraf
 To start the ids again from 1, which is the way on after id 2^53, remove
 the state file as well, with the manager off and the controller stopped.
 Off removes the request file. The controller keeps its state in memory, so
-it must be stopped before the file goes. While it is stopped, every load is
-at its wired fail-safe. The first pass after this decides the target again.
+it must be stopped before the file goes. The collector keeps the last id it
+handled in memory too, so removing the request and record files starts the
+ids again only once telegraf restarts. While the controller is stopped,
+every load is at its wired fail-safe. The first pass after this decides the
+target again.
 
 ```
 sudo control absorption off

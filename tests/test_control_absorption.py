@@ -819,6 +819,125 @@ def test_a_manager_turned_off_does_nothing(tmp_path):
     assert world.fields["absorption_charger_hours"] == 2.0
 
 
+def leftover_request(world):
+    """The manager off, and a request on the card that the off switch
+    failed to take away."""
+    files.write_json(world.files["switch_file"], {"enabled": False})
+    absorption.write_request(world.files["request_file"], 8.0, 3,
+                             now=world.mono, boot=BOOT)
+
+
+@pytest.mark.parametrize("trusted, soc", [(True, 60.0), (False, 60.0),
+                                          (True, None)])
+def test_a_request_left_while_the_manager_is_off_is_taken_away(
+        tmp_path, trusted, soc):
+    """Whatever else the pass can judge, the clock and the readings aside."""
+    world = World(tmp_path, trusted=trusted, soc=soc, charger_hours=2.0,
+                  last_balance=DAY)
+    leftover_request(world)
+    world.machine().once()
+    assert world.request() is None
+    assert world.fields["absorption_reason"] == "disabled"
+
+
+def test_a_request_that_cannot_be_taken_away_is_reported_once_and_retried(
+        tmp_path, capsys):
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
+    files.write_json(world.files["switch_file"], {"enabled": False})
+    # A directory where the request file goes cannot be removed as a file.
+    os.mkdir(world.files["request_file"])
+    (pathlib.Path(world.files["request_file"]) / "held").write_text("x")
+    machine = world.machine()
+    passes(world, machine, 600.0)
+    assert capsys.readouterr().err.count(
+        "could not withdraw the absorption time request") == 1
+    assert world.fields["absorption_reason"] == "disabled"
+    (pathlib.Path(world.files["request_file"]) / "held").unlink()
+    os.rmdir(world.files["request_file"])
+    leftover_request(world)
+    passes(world, machine, 60)
+    assert world.request() is None
+    os.mkdir(world.files["request_file"])
+    (pathlib.Path(world.files["request_file"]) / "held").write_text("x")
+    passes(world, machine, 60)
+    assert capsys.readouterr().err.count(
+        "could not withdraw the absorption time request") == 1
+
+
+def test_a_manager_that_is_on_leaves_its_request_alone(tmp_path):
+    where = a_waiting_request(tmp_path)
+    assert absorption.clear_request_if_off(where["request_file"],
+                                           where["switch_file"]) is False
+    assert os.path.exists(where["request_file"])
+    files.write_json(where["switch_file"], {"enabled": False})
+    assert absorption.clear_request_if_off(where["request_file"],
+                                           where["switch_file"]) is True
+    assert not os.path.exists(where["request_file"])
+    assert absorption.clear_request_if_off(where["request_file"],
+                                           where["switch_file"]) is True
+
+
+def test_a_switch_turned_off_during_a_write_that_fails_leaves_no_request(
+        tmp_path, monkeypatch):
+    """The write puts the request on the card and then raises. The switch
+    went off meanwhile, so the request is taken away all the same."""
+    where = paths(tmp_path)
+    real = absorption.write_request
+
+    def written_then_failed(path, *args, **kwargs):
+        real(path, *args, **kwargs)
+        files.write_json(where["switch_file"], {"enabled": False})
+        raise OSError("the card failed after the rename")
+    monkeypatch.setattr(absorption, "write_request", written_then_failed)
+    with pytest.raises(OSError, match="after the rename"):
+        absorption.write_request_unless_off(
+            where["request_file"], 8.0, 4, where["switch_file"], now=10.0,
+            boot=BOOT)
+    assert not os.path.exists(where["request_file"])
+
+
+def test_a_write_that_fails_with_the_manager_on_keeps_what_it_wrote(
+        tmp_path, monkeypatch):
+    where = paths(tmp_path)
+    real = absorption.write_request
+
+    def written_then_failed(path, *args, **kwargs):
+        real(path, *args, **kwargs)
+        raise OSError("the card failed after the rename")
+    monkeypatch.setattr(absorption, "write_request", written_then_failed)
+    with pytest.raises(OSError):
+        absorption.write_request_unless_off(
+            where["request_file"], 8.0, 4, where["switch_file"], now=10.0,
+            boot=BOOT)
+    assert os.path.exists(where["request_file"])
+
+
+#: Deeper than the JSON parser goes.
+NESTED = "[" * 200000 + "]" * 200000
+
+
+def test_files_nested_too_deep_read_as_damaged(tmp_path):
+    where = paths(tmp_path)
+    for key in ("request_file", "record_file", "state_file", "switch_file"):
+        pathlib.Path(where[key]).write_text(NESTED)
+    assert files.read_json(where["request_file"]) is None
+    assert absorption.next_request_id(where["request_file"],
+                                      where["record_file"]) == 0
+    assert absorption.standing_request(where["request_file"], BOOT,
+                                       10.0) is None
+    assert absorption.read_state(where["state_file"], BOOT) == {
+        "target": None, "changed": None, "last_id": None, "backoff": 0}
+    assert absorption.read_enabled(where["switch_file"]) is False
+
+
+def test_a_state_file_nested_too_deep_does_not_stop_the_manager(tmp_path):
+    world = World(tmp_path, soc=60.0, charger_hours=2.0, last_balance=DAY)
+    pathlib.Path(world.files["state_file"]).write_text(NESTED)
+    pathlib.Path(world.files["request_file"]).write_text(NESTED)
+    world.machine().once()
+    assert world.request()["absorption_time_hours"] == 8.0
+
+
 def test_a_damaged_switch_does_nothing(tmp_path):
     world = World(tmp_path, soc=60.0, last_balance=DAY)
     pathlib.Path(world.files["switch_file"]).write_text("{")

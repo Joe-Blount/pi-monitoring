@@ -204,6 +204,7 @@ class Loop:
         self._absorption_fields = {}
         self._absorption_failing = False
         self._absorption_request_failing = False
+        self._absorption_withdraw_failing = False
         # When this process first found the clock untrusted, on the monotonic
         # clock, or None while it is trusted. A push is not held for longer
         # than its longest by a clock that stays untrusted.
@@ -880,6 +881,8 @@ class Loop:
     def _absorption_pass(self, block, readings, mono_now, verdict):
         state = self._absorption_state
         enabled = absorption.read_enabled(block["switch_file"])
+        if not enabled:
+            self._withdraw_absorption_request(block)
         charger = absorption.charger_reading(readings, block["charger"])
         due = self._balance_fields.get("balance_due")
         # A push to top balance that runs asks for the long time too, with
@@ -905,6 +908,22 @@ class Loop:
             state.update(target=taken.target, changed=mono_now, backoff=0)
         self._save_absorption(block)
         return absorption.fields_for(taken, enabled, charger, standing)
+
+    def _withdraw_absorption_request(self, block):
+        """Take away a request left on the card while the manager is off,
+        on every such pass, the clock and the readings aside. A removal that
+        fails is reported once, and the next pass tries again."""
+        try:
+            absorption.clear_request_if_off(block["request_file"],
+                                            block["switch_file"])
+        except OSError as exc:
+            if not self._absorption_withdraw_failing:
+                sys.stderr.write("could not withdraw the absorption time "
+                                 "request while the manager is off: %s\n"
+                                 % exc)
+            self._absorption_withdraw_failing = True
+        else:
+            self._absorption_withdraw_failing = False
 
     def _absorption_request(self, block, taken, charger, standing, mono_now,
                             failed):

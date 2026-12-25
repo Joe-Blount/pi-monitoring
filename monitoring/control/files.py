@@ -114,7 +114,9 @@ def read_json(path):
     try:
         with open(path) as handle:
             value = json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # RecursionError for a file nested deeper than the parser goes,
+        # which is damage like any other.
         return None
     return value if isinstance(value, dict) else None
 

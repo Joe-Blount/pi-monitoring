@@ -612,11 +612,33 @@ def write_request_unless_off(path, hours, next_id, switch_path, now=None,
     if not read_enabled(switch_path):
         _remove(path)
         return False
-    write_request(path, hours, next_id, now=now, boot=boot)
+    try:
+        write_request(path, hours, next_id, now=now, boot=boot)
+    finally:
+        # Also when the write raises: it may have failed after the rename,
+        # with the request on the card.
+        off = not read_enabled(switch_path)
+        if off:
+            _remove(path)
+    return not off
+
+
+def clear_request_if_off(request_path, switch_path):
+    """Remove the request file while the manager is off, and say whether
+    it is off.
+
+    Off removes the request when the switch is written. A removal that
+    failed then leaves a request on the card that the collector would still
+    carry out, and with the manager off nothing writes another. So the
+    controller calls this on each pass that reads the switch off, whatever
+    else the pass can judge. A missing request file is not an error. Raises
+    OSError when the file is there and cannot be removed: the next call
+    tries again.
+    """
     if read_enabled(switch_path):
-        return True
-    _remove(path)
-    return False
+        return False
+    _remove(request_path)
+    return True
 
 
 def next_request_id(request_path, record_path):
