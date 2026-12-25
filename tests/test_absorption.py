@@ -3,6 +3,7 @@
 import json
 import os
 import stat
+import time
 
 import pytest
 
@@ -177,13 +178,13 @@ def test_the_defaults_are_eight_and_two_hours():
 
 def test_a_request_is_one_the_collector_reads_as_asked(tmp_path):
     path = tmp_path / "request.json"
-    absorption.write_request(str(path), 8.0, 7, now=81234.5, boot="3f2a")
+    absorption.write_request(str(path), 8.0, 7, now=12.5, boot="3f2a")
     content = json.loads(path.read_text())
     assert content == {"id": 7, "absorption_time_hours": 8.0,
-                       "boot_id": "3f2a", "monotonic": 81234.5}
+                       "boot_id": "3f2a", "monotonic": 12.5}
     assert vedirect.parse_request(content) == (7, 800, None)
-    assert vedirect.request_age(content, "3f2a", 81240.5) == 6.0
-    assert vedirect.request_age(content, "4e1b", 81240.5) is None
+    assert vedirect.request_age(content, "3f2a", 18.5) == 6.0
+    assert vedirect.request_age(content, "4e1b", 18.5) is None
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o644
     assert os.listdir(tmp_path) == ["request.json"]
 
@@ -209,6 +210,42 @@ def test_no_request_is_written_where_the_kernel_gives_no_boot_id(
     with pytest.raises(ValueError, match="boot id"):
         absorption.write_request(str(path), 8.0, 1)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("stamp", [
+    "wall clock", "far ahead", -1.0, 4e9 + 1, float("nan"), "12"])
+def test_a_stamp_not_from_the_monotonic_clock_is_not_written(tmp_path,
+                                                             stamp):
+    now = {"wall clock": time.time(),
+           "far ahead": files.monotonic() + 60}.get(stamp, stamp)
+    path = tmp_path / "request.json"
+    with pytest.raises(ValueError):
+        absorption.write_request(str(path), 8.0, 1, now=now)
+    assert not path.exists()
+
+
+def test_a_stamp_just_read_from_the_monotonic_clock_is_written(tmp_path):
+    path = tmp_path / "request.json"
+    absorption.write_request(str(path), 8.0, 1, now=files.monotonic())
+    assert path.exists()
+
+
+def test_a_request_and_the_switch_are_synced_and_readable(tmp_path,
+                                                          monkeypatch):
+    """Both are synced, the directory too, so neither is lost to a power
+    cut, and both are readable by the collector."""
+    calls = []
+    real = files.write_json
+
+    def watching(path, data, **options):
+        calls.append(options)
+        real(path, data, **options)
+
+    monkeypatch.setattr(files, "write_json", watching)
+    absorption.write_request(str(tmp_path / "request.json"), 8.0, 1)
+    absorption.write_enabled(str(tmp_path / "absorption.json"), False,
+                             str(tmp_path / "request.json"))
+    assert calls == [{"mode": 0o644, "durable": True}] * 2
 
 
 def test_a_request_replaces_the_one_before(tmp_path):
@@ -312,6 +349,113 @@ def test_a_request_is_left_only_while_the_manager_is_on(tmp_path,
     assert absorption.write_request_unless_off(
         str(request), 8.0, 1, str(switch)) is stands
     assert request.exists() is stands
+
+
+def test_a_pass_with_the_manager_off_writes_nothing_and_clears_a_request(
+        tmp_path, monkeypatch):
+    """A request left by a removal that failed is cleared, and the card is
+    not written."""
+    switch = tmp_path / "absorption.json"
+    request = tmp_path / "request.json"
+    absorption.write_request(str(request), 8.0, 1)
+    switch.write_text('{"enabled": false}')
+
+    def no_write(*args, **kwargs):
+        raise AssertionError("a request was written with the manager off")
+
+    monkeypatch.setattr(absorption, "write_request", no_write)
+    assert absorption.write_request_unless_off(
+        str(request), 8.0, 2, str(switch)) is False
+    assert not request.exists()
+
+
+def test_off_removes_the_request_when_the_switch_cannot_be_written(
+        tmp_path, monkeypatch):
+    switch = tmp_path / "absorption.json"
+    request = tmp_path / "request.json"
+    absorption.write_request(str(request), 8.0, 1)
+
+    def full_card(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(files, "write_json", full_card)
+    with pytest.raises(OSError):
+        absorption.write_enabled(str(switch), False, str(request))
+    assert not request.exists()
+
+
+def test_a_request_off_could_not_remove_is_cleared_by_the_next_pass(
+        tmp_path, monkeypatch):
+    switch = tmp_path / "absorption.json"
+    request = tmp_path / "request.json"
+    absorption.write_request(str(request), 8.0, 1)
+    real = os.remove
+    failures = []
+
+    def failing_once(path):
+        if not failures:
+            failures.append(path)
+            raise OSError(5, "the removal fails once")
+        real(path)
+
+    monkeypatch.setattr(absorption.os, "remove", failing_once)
+    with pytest.raises(OSError):
+        absorption.write_enabled(str(switch), False, str(request))
+    assert absorption.read_enabled(str(switch)) is False
+    assert request.exists()
+    assert absorption.write_request_unless_off(
+        str(request), 8.0, 2, str(switch)) is False
+    assert not request.exists()
+
+
+def _same_file_spellings(tmp_path):
+    folder = tmp_path / "state"
+    folder.mkdir()
+    (tmp_path / "linked").symlink_to(folder)
+    plain = str(folder / "absorption.json")
+    return [(plain, plain),
+            (plain, str(folder / ".." / "state" / "absorption.json")),
+            (plain, str(tmp_path / "linked" / "absorption.json"))]
+
+
+def test_a_request_and_a_switch_in_one_file_are_refused(tmp_path):
+    for request, switch in _same_file_spellings(tmp_path):
+        with pytest.raises(ValueError, match="both"):
+            absorption.write_request_unless_off(request, 8.0, 1, switch)
+        with pytest.raises(ValueError, match="both"):
+            absorption.write_enabled(switch, False, request)
+        assert not os.path.exists(request)
+
+
+@pytest.mark.parametrize("request_body,record_body,expected", [
+    (None, None, 0),
+    ({"id": 7, "absorption_time_hours": 8.0}, None, 8),
+    (None, {"handled": 9, "id": 12, "result": -1.0}, 13),
+    ({"id": 3}, {"handled": 9, "id": 9, "result": 1.0}, 10),
+    (None, {"id": 5, "result": 0.0}, 6),
+    (None, {"handled": None, "id": -1, "result": -1.0}, 0),
+    ({"id": True}, {"handled": "9", "id": 2.0}, 0),
+    ({"id": 2 ** 60}, {"handled": 4}, 5),
+    ("{", "[1, 2]", 0)])
+def test_the_next_request_id_is_above_every_id_in_either_file(
+        tmp_path, request_body, record_body, expected):
+    request = tmp_path / "request.json"
+    record = tmp_path / "record.json"
+    for path, body in ((request, request_body), (record, record_body)):
+        if body is not None:
+            path.write_text(body if isinstance(body, str)
+                            else json.dumps(body))
+    assert absorption.next_request_id(str(request), str(record)) == expected
+
+
+def test_no_request_id_is_left_after_the_last_one(tmp_path):
+    record = tmp_path / "record.json"
+    record.write_text(json.dumps({"handled": vedirect.MAX_REQUEST_ID,
+                                  "id": vedirect.MAX_REQUEST_ID,
+                                  "result": 1.0}))
+    with pytest.raises(ValueError, match="no request id is left"):
+        absorption.next_request_id(str(tmp_path / "request.json"),
+                                   str(record))
 
 
 def test_a_switch_turned_off_during_the_write_removes_the_request(

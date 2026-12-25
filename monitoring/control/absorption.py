@@ -25,14 +25,24 @@ the manager never guesses.
 The off switch
 --------------
 Off means no request stands. Turning the manager off writes the switch
-first and then removes the request file. A controller pass leaves a request
-with write_request_unless_off, which reads the switch before the request is
-written and again after. If the switch went off in between, it removes the
-request. Either the pass reads the switch after it went off and removes
-its own request, or its request was written before the switch went off and
-the removal that follows takes it away. So no request stands once off is
-written. A Set the collector sent before then stays on the charger: off
-leaves the charger at the last time written.
+first and then removes the request file, and it removes the request even
+when the switch cannot be written. A controller pass leaves a request with
+write_request_unless_off, which reads the switch before the request is
+written and again after. When the switch reads off, it removes any request
+there. Either the pass reads the switch after it went off and removes its
+own request, or its request was written before the switch went off and the
+removal that follows takes it away. So once off is written and any pass in
+progress has ended, no request stands. A removal that fails is made good by
+the next pass, which finds the switch off. A Set the collector sent before
+then stays on the charger: off leaves the charger at the last time written.
+
+The request ids
+---------------
+The collector handles each id once, and only an id above the last one it
+handled. next_request_id gives the id to start from, read from the request
+file and the collector's record, so a controller that starts again does not
+reuse an id. It is read when the controller starts, and the ids count up
+from there.
 """
 
 import collections
@@ -174,6 +184,15 @@ def decide(soc_pct, balance_due, now, last_change_time, settings=None,
     return Decision(wanted, _hours(wanted, spec), True, why)
 
 
+#: A monotonic stamp is seconds since this boot. One above this, about 126
+#: years, is a wall clock time given by mistake.
+MAX_MONOTONIC_STAMP = 4e9
+
+#: How far past the monotonic clock a stamp may read, for the time between
+#: the caller reading the clock and the check here.
+MONOTONIC_SLACK_SECONDS = 5.0
+
+
 def write_request(path, hours, next_id, now=None, boot=None):
     """Leave a request for the charger's collector to set the absorption
     time.
@@ -182,15 +201,20 @@ def write_request(path, hours, next_id, now=None, boot=None):
     files.publish_reading stamps a reading. The collector carries a request
     out only in the boot that wrote it and within an hour of it, on that
     clock, so a step of the wall clock does not change its age. `now` and
-    `boot` stand in for the clock and the boot id, for a test.
+    `boot` stand in for the clock and the boot id. A `now` given must be a
+    stamp of CLOCK_MONOTONIC, the clock files.monotonic reads and the
+    collector compares with. A stamp that is negative, over
+    MAX_MONOTONIC_STAMP, or later than that clock reads by more than
+    MONOTONIC_SLACK_SECONDS is a wall clock time or no time at all.
 
     Written by temp and rename, so the collector reads the whole of one
     request or the whole of the next. Mode 0644, so the collector can read
     it. Synced, because the file is kept on the card. The collector handles
     each id once, and only an id above the last one it handled, so
     `next_id` must rise with every request. Raises ValueError, and writes
-    nothing, for an id or a time the collector would not take, or where the
-    kernel gives no boot id.
+    nothing, for an id, a time or a stamp the collector would not take, or
+    where the kernel gives no boot id. Raises OSError when the file cannot
+    be written, as on a full card.
     """
     if (isinstance(next_id, bool) or not isinstance(next_id, int)
             or not 0 <= next_id <= vedirect.MAX_REQUEST_ID):
@@ -209,6 +233,10 @@ def write_request(path, hours, next_id, now=None, boot=None):
     stamp = _number(files.monotonic() if now is None else now)
     if stamp is None:
         raise ValueError("the monotonic clock cannot be read")
+    if (stamp < 0 or stamp > MAX_MONOTONIC_STAMP
+            or stamp > files.monotonic() + MONOTONIC_SLACK_SECONDS):
+        raise ValueError("%r is not a stamp of the monotonic clock, which "
+                         "reads %r" % (now, files.monotonic()))
     files.write_json(path, {"id": next_id, "absorption_time_hours": number,
                             "boot_id": boot, "monotonic": stamp},
                      mode=0o644, durable=True)
@@ -220,17 +248,65 @@ def write_request_unless_off(path, hours, next_id, switch_path, now=None,
     stands.
 
     The switch is read before the request is written and again after it.
-    If it went off in between, the request is removed again, so a request
-    never outlives the off switch. See "The off switch" above. Raises as
-    write_request does.
+    When it reads off, any request there is removed, so a request never
+    outlives the off switch. See "The off switch" above.
+
+    Each call writes the card and uses up an id, so call it only when the
+    target changes or a request is due to be sent again, never on every
+    pass. `now` and `boot` are as for write_request.
+
+    Raises ValueError, and writes nothing, when `path` and `switch_path`
+    name the same file, and as write_request does. Raises OSError when a
+    file cannot be written or removed, as on a full card. The caller must
+    handle it: the request may or may not stand, and the next call settles
+    it.
     """
+    if _same_file(path, switch_path):
+        raise ValueError("the request file and the switch file are both %s"
+                         % path)
     if not read_enabled(switch_path):
+        _remove(path)
         return False
     write_request(path, hours, next_id, now=now, boot=boot)
     if read_enabled(switch_path):
         return True
     _remove(path)
     return False
+
+
+def next_request_id(request_path, record_path):
+    """The id to start from: one above the highest id in the request file
+    and the collector's record, or 0 where neither holds one.
+
+    The way to seed the ids when the controller starts. Both files are read
+    tolerantly: a missing, damaged or partly readable file gives what ids it
+    can, and nothing else. Raises ValueError when no id is left above
+    vedirect.MAX_REQUEST_ID. Removing both files then starts the ids again
+    from 0.
+    """
+    request = files.read_json(request_path) or {}
+    record = files.read_json(record_path) or {}
+    found = [value for value in (request.get("id"), record.get("handled"),
+                                 record.get("id"))
+             if not isinstance(value, bool) and isinstance(value, int)
+             and 0 <= value <= vedirect.MAX_REQUEST_ID]
+    following = max(found) + 1 if found else 0
+    if following > vedirect.MAX_REQUEST_ID:
+        raise ValueError("no request id is left above %d; remove %s and %s "
+                         "to start the ids again from 0"
+                         % (vedirect.MAX_REQUEST_ID, request_path,
+                            record_path))
+    return following
+
+
+def _same_file(first, second):
+    """Whether two paths name one file, however they are spelled."""
+    if os.path.realpath(first) == os.path.realpath(second):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
 
 
 def _remove(path):
@@ -266,10 +342,20 @@ def write_enabled(path, enabled, request_file):
     is withdrawn and not carried out later. The switch is written first and
     the request removed after it. In the other order, a controller pass
     between the two could read the switch still on and leave a request that
-    stays. See "The off switch" above.
+    stays. The request is removed even when the switch cannot be written,
+    and the error is raised after. See "The off switch" above.
+
+    Raises ValueError, and writes nothing, when `path` and `request_file`
+    name the same file. Raises OSError when a file cannot be written or
+    removed.
     """
     if not isinstance(enabled, bool):
         raise TypeError("enabled must be True or False, found %r" % (enabled,))
-    files.write_json(path, {"enabled": enabled}, mode=0o644, durable=True)
-    if not enabled:
-        _remove(request_file)
+    if _same_file(path, request_file):
+        raise ValueError("the switch file and the request file are both %s"
+                         % path)
+    try:
+        files.write_json(path, {"enabled": enabled}, mode=0o644, durable=True)
+    finally:
+        if not enabled:
+            _remove(request_file)
