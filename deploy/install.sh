@@ -337,6 +337,59 @@ elif [[ -f "$REPO/location.yaml.example" ]]; then
     echo "    out example point."
 fi
 
+echo "==> control block"
+# Whether this node runs control at all comes from the node file, read
+# with the same loader the controller uses rather than by grepping for a
+# line: a commented-out block must not count, and neither must the word
+# appearing in a comment.
+CONTROL_WANTED=$(
+    cd "$REPO" && python3 - "$NODE_FILE" <<'WANTS' 2>/dev/null
+import sys
+try:
+    from monitoring import config, drivers
+    node = config.load(sys.argv[1], drivers.names())
+    print("yes" if node.control.get("enabled") else "no")
+except Exception:
+    print("unknown")
+WANTS
+)
+CONTROL_WANTED="${CONTROL_WANTED:-unknown}"
+
+# A control block the controller cannot use stops it at its next start.
+# Every load then sits at its wired fail-safe: the cameras run, nothing sheds
+# and the cell floor is gone. So where control runs, the block is read here by
+# the controller's own code, a dry run, before any service is restarted. A
+# refusal ends the install, and a controller that runs keeps the block it
+# started with.
+#
+# The dry run reads the example location. The block's checks do not depend
+# on it, and the step above reports this machine's own file, so a template
+# not yet filled in does not stop an update. A dry run drives no pin and
+# writes no file. No byte code is written, as root, into the checkout.
+if [[ "$CONTROL_WANTED" == "yes" ]]; then
+    control_status=0
+    control_refusal=$(
+        cd "$REPO" && PYTHONDONTWRITEBYTECODE=1 \
+            MONITORING_LOCATION="$REPO/location.yaml.example" \
+            python3 "$REPO/bin/control" dry-run --node "$NODE_FILE" \
+            2>&1 >/dev/null
+    ) || control_status=$?
+    if [[ "$control_status" != "0" ]]; then
+        echo "    ERROR: the controller refuses the control block in" >&2
+        echo "    $NODE_FILE:" >&2
+        printf '%s\n' "$control_refusal" | sed "s/^/    /" >&2
+        echo "    No service was restarted. A controller that runs keeps the" >&2
+        echo "    block it started with. Fix the node file and run this again." >&2
+        exit 1
+    fi
+    echo "    the controller reads the control block"
+elif [[ "$CONTROL_WANTED" == "no" ]]; then
+    echo "    control is not enabled here, so the block is not checked"
+else
+    echo "    the node file did not load, so the block is not checked here."
+    echo "    The collector listing below stops the install and says why."
+fi
+
 echo "==> node file"
 ln -sfn "$NODE_FILE" /etc/monitoring/node.yaml
 echo "    /etc/monitoring/node.yaml -> $NODE_FILE"
@@ -679,25 +732,8 @@ if [[ -f "$REPO/deploy/monitoring-control.service" ]]; then
     fi
     systemctl daemon-reload
 
-    # Whether this node runs control at all comes from the node file, read
-    # with the same loader the controller uses rather than by grepping for a
-    # line: a commented-out block must not count, and neither must the word
-    # appearing in a comment.
-    # Read with the loader the controller itself uses, the same way the
-    # Bluetooth check above does and for the same reason: matching the text
-    # counts a commented-out block, and the word appears in comments.
-    CONTROL_WANTED=$(
-        cd "$REPO" && python3 - "$NODE_FILE" <<'WANTS' 2>/dev/null
-import sys
-try:
-    from monitoring import config, drivers
-    node = config.load(sys.argv[1], drivers.names())
-    print("yes" if node.control.get("enabled") else "no")
-except Exception:
-    print("unknown")
-WANTS
-    )
-    CONTROL_WANTED="${CONTROL_WANTED:-unknown}"
+    # CONTROL_WANTED is read from the node file before any service is
+    # touched, in the control block step above.
 
     # Some kernels keep an output driven after the process holding it dies,
     # and then a crashed controller leaves every relay where it was. The

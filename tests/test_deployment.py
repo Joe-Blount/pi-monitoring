@@ -1368,3 +1368,98 @@ def test_the_kernel_warning_is_given_only_where_control_may_run():
     assert "warn_if_outputs_persist" not in branches["no)"]
     assert INSTALL_CODE[:start].count("warn_if_outputs_persist") == 1, (
         "defined before the case and called from nowhere else")
+
+
+#: Where the installer reads the control block with the controller's code.
+CONTROL_CHECK = 'dry-run --node "$NODE_FILE"'
+
+
+def test_the_control_block_is_checked_before_any_service_is_restarted():
+    """A block the controller refuses stops it at its next start, and every
+    load falls to its fail-safe. The check comes before the first step that
+    reloads, stops or restarts a service the node runs on, and after the
+    package step that makes yaml readable."""
+    check = INSTALL_CODE.index(CONTROL_CHECK)
+    assert INSTALL_CODE.index("install_from_apt python3-yaml") < check
+    for later in ("systemctl daemon-reload", "rm -f /etc/telegraf/telegraf.d/",
+                  'echo "==> checking devices"',
+                  "systemctl restart monitoring-control",
+                  "systemctl stop monitoring-control",
+                  "systemctl restart telegraf"):
+        assert check < INSTALL_CODE.index(later), later
+    device_check = INSTALL_CODE.index('echo "==> checking devices"')
+    assert "stop_telegraf_once\n" in INSTALL_CODE[device_check:]
+    assert INSTALL_CODE.index("CONTROL_WANTED=$(") < check
+
+
+def _run_the_control_check(tmp_path, node_text):
+    """The installer's real control block step, run with bash against a
+    node file, followed by a line that marks whether the script went on."""
+    block = INSTALL[INSTALL.index('echo "==> control block"'):]
+    block = block[:block.index('echo "==> node file"')]
+    node = tmp_path / "node.yaml"
+    node.write_text(node_text)
+    script = tmp_path / "check.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        "REPO='%s'\nNODE_FILE='%s'\n%s\n"
+        "echo \"REACHED $CONTROL_WANTED\"\n" % (REPO, node, block))
+    env = _python3_on_path(tmp_path)
+    env.pop("MONITORING_LOCATION", None)
+    # A node has a boot identity, and the machine running this may not.
+    env["MONITORING_BOOT_ID"] = "install-check-boot"
+    return node, subprocess.run(["bash", str(script)], capture_output=True,
+                                text=True, env=env, timeout=120)
+
+
+def _controlled_text(tmp_path, extra_control=""):
+    from tests.test_control_cli import controlled_node
+    return controlled_node(tmp_path, extra_control=extra_control).read_text()
+
+
+#: An absorption block with no balance block, which the controller refuses.
+REFUSED_BLOCK = ("  absorption:\n"
+                 "    source: {device: bms, field: state_of_charge_pct}\n"
+                 "    charger: mppt\n")
+
+
+def test_a_control_block_the_controller_refuses_stops_the_install(tmp_path):
+    node, result = _run_the_control_check(
+        tmp_path, _controlled_text(tmp_path, REFUSED_BLOCK))
+    assert result.returncode == 1
+    assert "REACHED" not in result.stdout
+    assert "ERROR: the controller refuses the control block" in result.stderr
+    assert str(node) in result.stderr
+    assert "needs a balance block" in result.stderr
+    assert "No service was restarted" in result.stderr
+
+
+def test_a_control_block_the_controller_reads_lets_the_install_go_on(
+        tmp_path):
+    _, result = _run_the_control_check(tmp_path, _controlled_text(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert "the controller reads the control block" in result.stdout
+    assert "REACHED yes" in result.stdout
+
+
+def test_the_blind_s_control_block_is_read_by_the_check(tmp_path):
+    text = (REPO / "sites" / "blind1" / "downstairs.yaml").read_text()
+    _, result = _run_the_control_check(tmp_path, text)
+    assert result.returncode == 0, result.stderr
+    assert "REACHED yes" in result.stdout
+
+
+def test_a_node_that_runs_no_controller_is_not_held_up_by_its_block(
+        tmp_path):
+    text = _controlled_text(tmp_path, REFUSED_BLOCK).replace(
+        "enabled: true", "enabled: false")
+    _, result = _run_the_control_check(tmp_path, text)
+    assert result.returncode == 0, result.stderr
+    assert "REACHED no" in result.stdout
+
+
+def test_a_node_file_that_does_not_load_is_left_to_the_listing(tmp_path):
+    _, result = _run_the_control_check(tmp_path, "devices: [\n")
+    assert result.returncode == 0, result.stderr
+    assert "REACHED unknown" in result.stdout
+    assert "The collector listing below stops the install" in result.stdout
