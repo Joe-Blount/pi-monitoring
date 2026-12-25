@@ -89,8 +89,9 @@ devices:
       # here. Before a Set the driver reads the battery type and the
       # absorption time afresh, and sends it only for user defined (battery
       # type 255). It sends at most one Set in ten minutes, none in the
-      # first ten minutes of the stream, and none for a request file more
-      # than an hour old. The driver keeps the id it last handled in the
+      # first ten minutes of the stream, and none for a request written in
+      # another boot or more than an hour before on the monotonic clock. The
+      # driver keeps the id it last handled in the
       # record file, so no id is handled twice. Both files are on the card,
       # which the collector and the controller can both write as telegraf.
       request_file: /var/lib/monitoring/absorption-request.json

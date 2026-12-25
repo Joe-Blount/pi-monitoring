@@ -1412,8 +1412,9 @@ The manager has an off switch. A missing switch file reads as on. A damaged
 switch file reads as off. Turning the manager off writes the switch first.
 Then it removes the request file, so a request that waits is not carried
 out. Each time the controller writes a request, it reads the switch again.
-If the switch went off, the controller removes the request. So no request
-stands once the manager is off. Off does not undo a Set. Off leaves the
+If the switch went off, the controller removes the request. So once the
+manager is off and a controller pass in progress has ended, no request
+stands. Off does not undo a Set. Off leaves the
 charger at the last time written, until it is changed by hand or the
 manager is on again and asks for another.
 
@@ -1431,7 +1432,9 @@ whatever the request says.
 - When a request is due, the collector asks the charger for the battery
   type and the absorption time, and decides only on those answers. The
   settings it reads every ten minutes are not used for this, because they
-  can be up to half an hour old.
+  can be up to half an hour old. While an answer to an earlier Get of
+  either could still come, the check waits, for up to 30 seconds, so the
+  answers it takes are to its own Gets.
 - It sends the Set only for battery type 255, which is user defined, and an
   absorption time at least 0.02 hours from the request. If not, it skips the
   request. Under a preset the charger echoes a Set but does not apply it.
@@ -1458,10 +1461,12 @@ whatever the request says.
   kept, no Set is sent. For refused and skipped requests, the record is
   written at most once in ten seconds, with the last outcome.
 - A record is damaged when it cannot be read, or when it lacks one of its
-  keys: `handled`, `id` and `result`. The collector then takes the request
-  that is there when it starts as handled. It does not send that request,
-  and the log says so once. It takes a later request with a higher id as
-  usual. So a request whose write failed is not sent a second time.
+  keys: `handled`, `id` and `result`. The collector then takes the first
+  request it reads with a usable id as handled, whether it is there when
+  the collector starts or comes later. It skips that request without a Set
+  and records it. It takes a request with a higher id after that as usual.
+  So while the controller's ids rise, a request whose write failed is not
+  sent a second time.
 - A request file that cannot be read is read again about once a second,
   until it can be. The log says so once for each version of the file.
 
