@@ -800,8 +800,8 @@ def cmd_balance(args):
         sys.stderr.write("%s\n" % exc)
         return 2
     if block is None:
-        sys.stderr.write("%s has no balance block, so nothing tracks top "
-                         "balance here\n" % args.node)
+        sys.stderr.write("%s has no balance block, or no load to control, so "
+                         "nothing tracks top balance here\n" % args.node)
         return 2
     pushing = block["push"]
     try:
@@ -862,7 +862,9 @@ def cmd_balance(args):
         sys.stdout.write("push to top balance: running until %s%s\n" % (
             _when(end, zone),
             ", %.1f hours left" % max(0.0, (end - now) / 3600.0) if trusted
-            else "; the clock is not trusted, so it holds until it is"))
+            else "; the clock is not trusted, so it holds until it is, or "
+            "until the controller has found it untrusted for %s without a "
+            "break" % override._span(pushing["longest"])))
         for phrase in balance.describe(pushing):
             sys.stdout.write("    %s\n" % phrase)
     elif state == balance.REACHED:

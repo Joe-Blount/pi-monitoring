@@ -1383,9 +1383,12 @@ def load_balance(node, loads):
     `auto_off` names loads with an auto_off block, which go off with the
     loads they follow while it runs. A push ends at top balance, or after
     `longest`. See monitoring/control/balance.py.
+
+    None also when `loads` is empty: with no load to control the loop runs
+    no tracker, so the page and the command line show none either.
     """
     raw = node.control.get("balance")
-    if raw is None:
+    if raw is None or not loads:
         return None
     where = "control balance"
     _only(where, raw, BALANCE_KEYS)

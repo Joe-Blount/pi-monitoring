@@ -299,6 +299,12 @@ ends on the next pass. The controller records that time as the last top
 balance again. This also ends a push when the clock stepped back between its
 start and the hold.
 
+When a trusted clock steps back to before the push's start, the controller
+counts the push as started at the first pass that finds the clock there. The
+push then ends 5 days after that pass, not 5 days after its stored start. The
+page and `control balance status` still show the stored end. The
+`push_ends_at` field shows the end the controller uses.
+
 The push only reduces load. The controller decides each load as it does
 without the push. The floor, the tiers, the low-battery guard, the overrides
 and the minimum times all apply. Then the push turns off a load that its limit
@@ -312,17 +318,29 @@ push's effect from pass to pass. A load that the push let come on can stay on
 for up to its minimum run time. A load that the push turned off early can come
 back up to its minimum off time sooner than it would without the push.
 
+The push turns off only a load that the rest of the decision runs. A camera
+that the tiers shed while its minimum run time still holds it on is not
+taken off by the push. It stays on until that time ends, up to 10 minutes.
+Auto off reads the hours, not the timers, so the recorder can be off for
+those minutes while that camera is still on.
+
 Overrides during the push:
 
 - A force on of the recorder still runs it. A force on gets past auto off,
   and the push limits only the cameras.
-- The cameras that the push limits ignore a force on. A force on, a minimum,
-  or a pin at a level that runs them more than the push's level runs them no
-  more than the push lets them: the far cameras stay off, and the near
-  cameras run at dawn and dusk only. The page shows a notice when it saves
-  such an override, and beside the override while the push runs.
+- For the cameras that the push limits, the push's limit applies after a
+  force on, a minimum, or a pin at a level that runs them more than the
+  push's level. The far cameras stay off. The near cameras run only at dawn
+  and dusk. Inside those hours the override still counts: a force on runs
+  the near cameras at dawn even when the battery has shed all their tiers.
+  The page shows a notice when it saves such an override, and beside the
+  override while the push runs.
 - A force off, a limit, or a pin at the push's level or deeper applies as it
   does without the push.
+- For the recorder's auto off, a camera runs at a time only when its own
+  rules, its override among them, run it then and the push's limit lets it.
+  When an override on the cameras ends during the push, the push's limit
+  still holds them, so the recorder does not come back at that end.
 
 The push does not change the overrides or the auto off box. When the push
 ends, the switches file applies as it stands:
@@ -351,9 +369,13 @@ holds nothing back. No top balance is recorded then. A trusted pass starts
 the count again, and so does a restart of the controller.
 
 The record of a top balance goes to the card before the controller's state.
-If the card refuses the record, or the controller stops between the two, a
-restart does not take the hold as completed. The hold starts again, and the
-next one records the balance.
+
+- If the card refuses the record, a restart does not take the hold as
+  completed. The hold starts again, and the next one records the balance.
+- If the controller stops after the record and before the state, the record
+  is on the card. The state from the pass before comes back, with the hold
+  not yet completed. That hold completes again on the next passing reading,
+  and the controller records that time.
 
 The Chins dashboard shows the last top balance, the days since, whether one
 is due, the push with its end and its hours left, the time left in the hold,

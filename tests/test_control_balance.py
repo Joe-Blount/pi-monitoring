@@ -388,6 +388,21 @@ def test_on_an_untrusted_clock_a_push_is_not_expired():
                                5 * DAY)[0] == balance.RUNNING
 
 
+def test_a_push_ahead_of_a_stepped_back_clock_counts_from_when_it_was_found():
+    longest = 5 * DAY
+    found = WALL - 2 * DAY
+    assert balance.push_status(PUSHED, None, found + longest - 1, True,
+                               longest, since=found) == (
+        balance.RUNNING, found + longest)
+    assert balance.push_status(PUSHED, None, found + longest, True,
+                               longest, since=found)[0] == balance.EXPIRED
+    assert balance.push_status(PUSHED, found + HOUR, found + 2 * HOUR, True,
+                               longest, since=found)[0] == balance.REACHED
+    # Found after the start, which cannot be a step back, it changes nothing.
+    assert balance.push_status(PUSHED, None, WALL + DAY, True, longest,
+                               since=WALL + HOUR)[1] == WALL + longest
+
+
 def test_a_push_expires_once_the_clock_has_been_untrusted_for_its_longest():
     longest = 5 * DAY
     assert balance.push_status(PUSHED, None, WALL, False, longest,
@@ -788,8 +803,9 @@ OPERATOR = [
       "expires_epoch": AHEAD}
      for level in (1, 2, 3) for bound in ("exactly", "at_least", "at_most")]
 
-#: The battery's level for every load, as a state of charge.
-CHARGES = (90.0, 45.0, 30.0, 15.0, 3.0)
+#: The battery's level for every load, as a state of charge. At 8% the
+#: cameras have latched every tier and the recorder none.
+CHARGES = (90.0, 45.0, 30.0, 15.0, 8.0, 3.0)
 
 #: The hours of the day the decision is asked about.
 HOURS = (3, 6, 12, 19, 23)
@@ -810,8 +826,8 @@ def _latched(soc, hour, trusted, cell):
 
 
 def _decide(switches, soc, hour, trusted, prior=None, push=None,
-            blocked=False, cell=3.40):
-    when = datetime.datetime(2026, 6, 21, hour, 0, tzinfo=ZONE)
+            blocked=False, cell=3.40, minute=0):
+    when = datetime.datetime(2026, 6, 21, hour, minute, tzinfo=ZONE)
     readings = cells(soc=soc, cell_min=cell, taken=1000.0)
     state = copy.deepcopy(_latched(soc, hour, trusted, cell))
     if prior:
@@ -929,64 +945,38 @@ def test_on_an_untrusted_clock_a_push_still_keeps_a_load_off():
         "kept off by the push to top balance")
 
 
-def test_merging_a_push_leaves_the_switches_as_they_were():
-    switches = {"loads": {"cameras_far": {"force": "on",
-                                          "expires_epoch": AHEAD}},
+@pytest.mark.parametrize("held", [
+    {"force": "off"},
+    {"force": "level", "level": 3, "bound": "at_most"},
+    {"force": "level", "level": 3, "bound": "exactly"}])
+def test_the_recorder_stays_off_when_a_camera_override_ends_under_a_push(
+        held):
+    """An operator holds the near cameras off until 16:00 while the push
+    runs. After 16:00 the push still keeps them off until dusk, so the
+    recorder neither comes on before the override ends nor goes off again
+    after it."""
+    ends = datetime.datetime(2026, 6, 21, 16, 0, tzinfo=ZONE).timestamp()
+    switches = {"loads": {"cameras_near": dict(held, expires_epoch=ends)},
                 "auto_off": {}}
-    before = copy.deepcopy(switches)
-    when = datetime.datetime(2026, 6, 21, 12, tzinfo=ZONE)
-    balance.merge(switches, _limits(), SPECS, when, True)
-    assert switches == before
+    for hour, minute in ((15, 0), (15, 58), (16, 8)):
+        decisions = _decide(switches, 90.0, hour, True, push=_limits(),
+                            minute=minute)
+        assert not decisions["cameras_near"].connected
+        assert not decisions["cameras_far"].connected
+        assert decisions["nvr"].reason_code == decide.AUTO_OFF, (
+            hour, minute, decisions["nvr"].reason)
 
 
-def _level(level, bound, expires=AHEAD):
-    return {"force": "level", "level": level, "bound": bound,
-            "expires_epoch": expires}
-
-
-KEPT = "kept"
-
-
-@pytest.mark.parametrize("name, held, depth, merged", [
-    # The near cameras, limited to level 2.
-    ("cameras_near", None, 0, ("at_most", 2)),
-    ("cameras_near", {"force": "on", "expires_epoch": AHEAD}, 3,
-     ("exactly", 2)),
-    ("cameras_near", {"force": "on", "expires_epoch": 1.0}, 3,
-     ("at_most", 2)),
-    ("cameras_near", {"force": "off", "expires_epoch": AHEAD}, 0, KEPT),
-    ("cameras_near", {"force": "off", "expires_epoch": 1.0}, 0,
-     ("at_most", 2)),
-    ("cameras_near", _level(1, "exactly"), 3, ("exactly", 2)),
-    ("cameras_near", _level(2, "exactly"), 0, KEPT),
-    ("cameras_near", _level(3, "exactly"), 0, KEPT),
-    ("cameras_near", _level(1, "at_least"), 3, ("exactly", 2)),
-    ("cameras_near", _level(1, "at_least"), 1, ("at_most", 2)),
-    ("cameras_near", _level(3, "at_least"), 0, ("at_most", 2)),
-    ("cameras_near", _level(1, "at_most"), 0, ("at_most", 2)),
-    ("cameras_near", _level(3, "at_most"), 0, KEPT),
-    ("cameras_near", _level(3, "at_most", expires=1.0), 0, ("at_most", 2)),
-    # The far cameras, kept off.
-    ("cameras_far", None, 0, ("off",)),
-    ("cameras_far", {"force": "on", "expires_epoch": AHEAD}, 3, ("off",)),
-    ("cameras_far", {"force": "off", "expires_epoch": AHEAD}, 0, KEPT),
-    ("cameras_far", _level(1, "at_least"), 3, ("off",)),
-])
-def test_a_push_is_laid_over_an_override_as_the_load_then_runs(
-        name, held, depth, merged):
-    """The hours another load follows are those the load runs with the push
-    and the override together, at the battery's level."""
-    when = datetime.datetime(2026, 6, 21, 12, tzinfo=ZONE)
-    switches = {"loads": {} if held is None else {name: held}, "auto_off": {}}
-    out = balance.merge(switches, _limits(), SPECS, when, True,
-                        depths={name: depth})
-    entry = out["loads"][name]
-    if merged == KEPT:
-        assert entry == held
-    elif merged == ("off",):
-        assert entry == {"force": "off", "expires_epoch": AHEAD}
-    else:
-        assert entry == _level(merged[1], merged[0])
+def test_the_hours_a_push_gives_the_recorder_end_with_the_push():
+    """A push that ends at 13:00 holds nothing after it, so the recorder
+    comes back the lead before the cameras do."""
+    ends = datetime.datetime(2026, 6, 21, 13, 0, tzinfo=ZONE).timestamp()
+    noon = _decide({"loads": {}, "auto_off": {}}, 90.0, 12, True,
+                   push=_limits(ends))
+    assert noon["nvr"].reason.endswith("until 12:58")
+    back = _decide({"loads": {}, "auto_off": {}}, 90.0, 12, True,
+                   push=_limits(ends), minute=59)
+    assert back["nvr"].connected, back["nvr"].reason
 
 
 def test_the_recorder_stays_on_while_cameras_forced_on_run_under_a_push():
@@ -1008,8 +998,7 @@ def test_under_a_push_the_recorder_is_never_off_while_a_camera_runs(shedding):
     """Over every operator override, charge and hour, with no timer in play:
     auto off under the push keeps the recorder off only while every camera
     it follows is off."""
-    for entry, soc, hour in itertools.product(OPERATOR, CHARGES + (8.0,),
-                                              HOURS):
+    for entry, soc, hour in itertools.product(OPERATOR, CHARGES, HOURS):
         loads = {} if entry is None else {
             "cameras_near": entry, "cameras_far": entry}
         switches = {"shedding_enabled": shedding, "loads": loads,
@@ -1620,6 +1609,32 @@ def test_the_untrusted_time_that_ends_a_push_has_no_break(tmp_path):
     decisions = machine.once()
     assert world.fields["push_active"] == 1.0
     assert not decisions["cameras_far"].connected
+
+
+def test_a_push_ahead_of_a_stepped_back_clock_ends_its_longest_after(
+        tmp_path):
+    """The clock steps back two days past the push's start. The push ends
+    five days after the first pass that found it so, not five days after its
+    stored start, which would hold the cameras back for seven."""
+    world = World(tmp_path)
+    world.start()
+    machine = world.machine()
+    world.readings = cells(high=3.40, taken=world.mono)
+    machine.once()
+    world.now -= datetime.timedelta(days=2)
+    world.advance(60, high=3.40)
+    machine.once()
+    found = world.now.timestamp()
+    assert world.fields["push_ends_at"] == found + 5 * DAY
+    world.advance(5 * DAY - 60, high=3.40)
+    decisions = machine.once()
+    assert world.fields["push_active"] == 1.0
+    assert not decisions["cameras_far"].connected
+    world.advance(60, high=3.40)
+    decisions = machine.once()
+    assert world.fields["push_active"] == 0.0
+    assert world.stored_push() is None
+    assert decisions["cameras_far"].connected
 
 
 def test_the_guide_gives_the_longest_push_the_node_file_sets():
