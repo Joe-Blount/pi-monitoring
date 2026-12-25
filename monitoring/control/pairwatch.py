@@ -5,18 +5,22 @@ current once the metered pack's is taken away. When such a pack's protection
 opens, that difference falls to the meters' small offset and stays there,
 while the bank's voltage reads as normal. Nothing else on the node shows it.
 
-The watch keeps a window of the samples taken while the bank carries at least
-`min_amps` in either direction. For each sample, the metered pack's current is
-taken in the bank's direction. The share the other packs carry is one minus
-the sum of those currents over the sum of the bank's, as a percent. It is
-quiet when the window spans at least `quiet_for` and the share is under
-`quiet_below_pct`. It is back when the window spans at least `back_for` and
-the share is at or above `back_above_pct`. In between, and while the window
-holds too little, the flag keeps what it was.
+The watch keeps the samples taken while the bank carries at least
+`min_amps` in either direction. A sample counts once however many passes see
+it. For each sample, the metered pack's current is taken in the bank's
+direction. The share the other packs carry over a stretch is one minus the
+sum of those currents over the sum of the bank's, as a percent.
 
-Nothing is kept across a restart: after one, the flag reads unknown until
-the bank has carried the current for `back_for`, or for `quiet_for` when it
-is quiet. The watch reads no file and publishes only fields.
+It is quiet when the share over the last `quiet_for` is under
+`quiet_below_pct`. It is back when the share over the last `back_for` is at
+or above `back_above_pct`. A stretch is judged only when its samples cover at
+least three quarters of it and number at least a few. The time between two
+samples counts as covered up to MAX_GAP, so hours at a low bank current do
+not count as time spent watching. Otherwise, and between the two limits, the
+flag keeps what it was.
+
+Nothing is kept across a restart: after one, the flag reads unknown until a
+stretch has been covered. The watch reads no file and publishes only fields.
 """
 
 import collections
@@ -25,6 +29,17 @@ import math
 #: Every field the watch publishes. The share is left out while the window
 #: holds nothing, and the flag until it has been decided once.
 PUBLISHED_FIELDS = ("pair_share_pct", "pair_quiet")
+
+#: The most a gap between two samples counts as time watched, in seconds.
+MAX_GAP = 120.0
+
+#: How much of a stretch its samples must cover for it to be judged.
+COVERAGE = 0.75
+
+#: The fewest samples a stretch is judged on, and how many per this many
+#: seconds of it are wanted beyond that.
+MIN_SAMPLES = 3
+SECONDS_PER_SAMPLE = 240.0
 
 
 def _finite(value):
@@ -51,12 +66,27 @@ class Watch:
             return None, None
         return float(value), record.get("taken_at")
 
+    def _stretch(self, now, seconds):
+        """The share, in percent, over the last `seconds`, or None when the
+        samples there cover too little of it."""
+        samples = [sample for sample in self._window
+                   if now - sample[0] <= seconds]
+        wanted = max(MIN_SAMPLES, int(seconds / SECONDS_PER_SAMPLE))
+        if len(samples) < wanted:
+            return None
+        covered = sum(min(later[0] - earlier[0], MAX_GAP)
+                      for earlier, later in zip(samples, samples[1:]))
+        if covered < COVERAGE * seconds:
+            return None
+        total = sum(sample[1] for sample in samples)
+        carried = sum(sample[2] for sample in samples)
+        return 100.0 * (1.0 - carried / total)
+
     def step(self, readings, mono_now):
         """Take this pass's readings and return the fields to publish."""
         spec = self.spec
         bank, bank_at = self.reading(readings, spec["bank"])
         pack, pack_at = self.reading(readings, spec["pack"])
-        # A reading counts once however many passes see it.
         fresh = (bank is not None and pack is not None
                  and (bank_at, pack_at) != self._last_taken.get("both"))
         if fresh:
@@ -72,12 +102,12 @@ class Watch:
             return self._with_flag(out)
         total = sum(sample[1] for sample in self._window)
         carried = sum(sample[2] for sample in self._window)
-        share = 100.0 * (1.0 - carried / total)
-        out["pair_share_pct"] = share
-        span = self._window[-1][0] - self._window[0][0]
-        if span >= spec["quiet_for"] and share < spec["quiet_below_pct"]:
+        out["pair_share_pct"] = 100.0 * (1.0 - carried / total)
+        quiet = self._stretch(mono_now, spec["quiet_for"])
+        back = self._stretch(mono_now, spec["back_for"])
+        if quiet is not None and quiet < spec["quiet_below_pct"]:
             self.quiet = True
-        elif span >= spec["back_for"] and share >= spec["back_above_pct"]:
+        elif back is not None and back >= spec["back_above_pct"]:
             self.quiet = False
         return self._with_flag(out)
 

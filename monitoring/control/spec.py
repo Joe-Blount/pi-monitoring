@@ -1540,15 +1540,20 @@ def load_pair_watch(node):
     if not 0 < quiet_below < back_above <= 100:
         _fail(where, "needs 0 < quiet_below_pct < back_above_pct <= 100, "
                      "found %g and %g" % (quiet_below, back_above))
+    times = {name: _duration(where, raw.get(name, default), name,
+                             allow_zero=False)
+             for name, default in (("stale_after", "5m"), ("quiet_for", "20m"),
+                                   ("back_for", "5m"))}
+    if times["back_for"] > times["quiet_for"]:
+        _fail(where, "back_for must not be longer than quiet_for")
+    if times["stale_after"] >= times["quiet_for"]:
+        _fail(where, "stale_after must be shorter than quiet_for, or one "
+                     "stale reading could decide it")
     return {
         "bank": bank, "pack": pack, "min_amps": min_amps,
         "quiet_below_pct": quiet_below, "back_above_pct": back_above,
-        "stale_after": _duration(where, raw.get("stale_after", "5m"),
-                                 "stale_after", allow_zero=False),
-        "quiet_for": _duration(where, raw.get("quiet_for", "20m"),
-                               "quiet_for", allow_zero=False),
-        "back_for": _duration(where, raw.get("back_for", "5m"), "back_for",
-                              allow_zero=False),
+        "stale_after": times["stale_after"], "quiet_for": times["quiet_for"],
+        "back_for": times["back_for"],
     }
 
 

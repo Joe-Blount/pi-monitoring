@@ -31,16 +31,49 @@ def test_a_pair_carrying_its_share_is_not_quiet():
     watch = pairwatch.Watch(SPEC)
     out, _ = run(watch, -5.2, -3.7, 1500)
     assert out["pair_share_pct"] == pytest.approx(28.8, abs=0.1)
-    assert out["pair_quiet"] == 0.0 or "pair_quiet" not in out
     assert watch.quiet is not True
+    out, _ = run(watch, -5.2, -3.7, 600, start=1600.0)
+    assert out["pair_quiet"] == 0.0
 
 
 def test_a_pair_carrying_nothing_is_quiet_after_the_quiet_time():
     watch = pairwatch.Watch(SPEC)
-    out, _ = run(watch, -5.2, -5.4, 1100)
+    out, _ = run(watch, -5.2, -5.4, 600)
     assert "pair_quiet" not in out
-    out, _ = run(watch, -5.2, -5.4, 400, start=1110.0)
+    out, _ = run(watch, -5.2, -5.4, 600, start=630.0)
     assert out["pair_quiet"] == 1.0
+
+
+@pytest.mark.parametrize("start,every", [(1000.123, 10.03), (0.0, 59.7),
+                                         (5.5, 31.37), (0.0, 30.0)])
+def test_a_dead_pair_is_flagged_whatever_the_pass_times(start, every):
+    watch = pairwatch.Watch(SPEC)
+    out, _ = run(watch, -8.0, -8.25, 6 * 3600, start=start, every=every)
+    assert out["pair_quiet"] == 1.0
+
+
+def test_two_samples_twenty_minutes_apart_decide_nothing():
+    watch = pairwatch.Watch(SPEC)
+    watch.step(readings(-4.1, -9.0, 0.0), 0.0)
+    watch.step(readings(-3.0, -2.0, 600.0), 600.0)
+    out = watch.step(readings(-5.0, -3.2, 1200.0), 1200.0)
+    assert "pair_quiet" not in out
+
+
+def test_a_pair_that_carries_its_share_is_not_flagged_by_one_lagging_sample():
+    watch = pairwatch.Watch(SPEC)
+    watch.step(readings(-4.1, -12.0, 0.0), 0.0)
+    out, _ = run(watch, -5.0, -3.2, 1500, start=30.0)
+    assert out["pair_quiet"] == 0.0
+
+
+def test_time_at_a_low_bank_current_is_not_time_watched():
+    watch = pairwatch.Watch(SPEC)
+    run(watch, -5.2, -3.7, 300)
+    watch2 = pairwatch.Watch(SPEC)
+    watch2.step(readings(-5.2, -5.4, 0.0), 0.0)
+    out = watch2.step(readings(-5.2, -5.4, 1250.0), 1250.0)
+    assert "pair_quiet" not in out
 
 
 def test_the_share_is_taken_in_the_banks_direction_while_charging():
@@ -133,6 +166,8 @@ def test_the_block_reads_with_its_defaults():
     {"quiet_below_pct": 30},
     {"back_above_pct": 101},
     {"quiet_for": 0},
+    {"back_for": "30m"},
+    {"stale_after": "30m"},
     {"surprise": 1}])
 def test_a_block_the_controller_cannot_use_is_refused(change):
     with pytest.raises(spec.SpecError):

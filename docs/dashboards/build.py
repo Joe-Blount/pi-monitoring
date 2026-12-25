@@ -1237,9 +1237,9 @@ CHINS_BALANCE_COLUMNS = [
 PAIR_STATUS = """\
 // Whether the packs with no meter of their own carry their share of the
 // bank's current, from the controller's newest publish in the last ten
-// minutes. "state" is "not carrying load" once they have carried under 12% of
-// the bank's current for 20 minutes while the bank carried 4 A or more, and
-// "carrying load" once they carry 20% or more again. It is empty until the
+// minutes. "state" is "not carrying load" once they carried under 12% of the
+// bank's current over the last 20 minutes, with three quarters of them at 4 A or
+// more, and "carrying load" once they carry 20% or more over the last 5. It is empty until the
 // controller has decided, and it holds through hours when the bank carries
 // less. "share" is the percent they carried over the last 20 minutes of such
 // current. "read" is how long ago the controller published.

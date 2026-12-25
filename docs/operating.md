@@ -931,8 +931,10 @@ It shows:
 - the **Weize pair** cell. The controller watches the share of the bank's
   current that the packs with no meter carry. While the bank carries 4 A or
   more, it keeps the share over the last 20 minutes. The cell reads NOT
-  CARRYING LOAD once that share stays under 12% for 20 minutes. It reads
-  "carrying load" again at 20% or more for 5 minutes. A pack's protection
+  CARRYING LOAD once the share over the last 20 minutes is under 12%, and at
+  least three quarters of them were at 4 A or more. It reads "carrying load"
+  again once the share over the last 5 minutes is 20% or more, and at least
+  three quarters of them were at 4 A or more. A pack's protection
   can open and leave the bank's voltage normal, so this cell is the one
   place it shows. It holds its last state through hours when the bank carries
   less, and it is empty after a restart until the bank has carried 4 A or
