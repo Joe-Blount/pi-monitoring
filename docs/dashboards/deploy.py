@@ -474,6 +474,15 @@ def decide(template, live, stacks, protected=()):
     return Plan(UPDATE, dashboard_id=dashboard_id, stack_id=stack_id)
 
 
+def canonical_id(value):
+    """An id as Cloud's listings spell it, sixteen hex digits. A template
+    reply spells the same id as a decimal number, which is never sixteen
+    digits long for an id Cloud makes."""
+    if (isinstance(value, str) and value.isdigit() and len(value) != 16):
+        return "%016x" % int(value)
+    return value.lower() if isinstance(value, str) else value
+
+
 def dry_run_problem(plan, reply):
     """Why Cloud's dry run does not show the one change the plan expects,
     or None when it does. In place, the one dashboard exists; as a
@@ -491,7 +500,8 @@ def dry_run_problem(plan, reply):
     if entry.get("stateStatus") != expected:
         return ("the dry run shows the dashboard as %r, not %r"
                 % (entry.get("stateStatus"), expected))
-    if plan.action == UPDATE and entry.get("id") != plan.dashboard_id:
+    if (plan.action == UPDATE and canonical_id(entry.get("id"))
+            != canonical_id(plan.dashboard_id)):
         return ("the dry run changes dashboard %s, not %s"
                 % (entry.get("id"), plan.dashboard_id))
     return None
@@ -507,7 +517,7 @@ def reply_ids(reply):
         for entry in entries if isinstance(entries, list) else []:
             value = _dict(entry).get("id")
             if isinstance(value, str) and value.strip("0"):
-                ids.add(value)
+                ids.add(canonical_id(value))
     return ids
 
 
@@ -515,7 +525,7 @@ def made_by_apply(reply, old):
     """The id of the dashboard an apply made and the id of its stack, each
     None when the reply does not name it. Two different ids name no one
     dashboard."""
-    ids = reply_ids(reply) - {old}
+    ids = reply_ids(reply) - {canonical_id(old)}
     stack = _dict(reply).get("stackID")
     return (ids.pop() if len(ids) == 1 else None,
             stack if isinstance(stack, str) and stack.strip("0") else None)
@@ -528,7 +538,7 @@ def apply_problem(reply, secret, dashboard_id=None):
     errors = _dict(reply).get("errors")
     if errors:
         return "the reply holds errors: %s" % json_text(errors, secret)
-    if dashboard_id is not None and dashboard_id not in reply_ids(reply):
+    if dashboard_id is not None and canonical_id(dashboard_id) not in reply_ids(reply):
         return "the reply does not name dashboard %s" % dashboard_id
     return None
 
