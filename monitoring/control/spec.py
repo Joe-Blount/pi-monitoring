@@ -16,10 +16,11 @@ nothing to check.
 
 import datetime
 import math
+import os
 
 from ..duration import DurationError
 from ..duration import seconds as _seconds
-from . import absorption, balance, levels, override, relay, runway
+from . import absorption, balance, files, levels, override, relay, runway
 
 #: Load types a controller will drive. Anything else declared is refused at
 #: load time rather than skipped at run time, because a load the file says is
@@ -1508,10 +1509,12 @@ def load_absorption(node, loads):
     a shed ladder reads, so the manager and the ladders never act on two
     figures. A reading older than `stale_after` (10 minutes by default)
     counts as none. `charger` names the vedirect device whose collector
-    takes the requests: its `request_file` must be the block's, and its
+    takes the requests. It must be resident, since a polled read carries
+    out no request. Its `request_file` must be the block's, and its
     `record_file` is where that collector keeps the id it last handled.
     `switch_file` is the off switch and `state_file` the target kept across
-    a restart. `long_hours`, `short_hours`, `long_below_pct` and
+    a restart. The four files must be different files, and none of them
+    the overrides file or the top balance record. `long_hours`, `short_hours`, `long_below_pct` and
     `short_at_pct` are as absorption.resolve_settings reads them. The block
     needs a balance block, since a top balance due decides the target. See
     monitoring/control/absorption.py.
@@ -1552,10 +1555,17 @@ def load_absorption(node, loads):
     if device.driver != "vedirect":
         _fail(where, "charger %r has to be a vedirect device, found driver %r"
                      % (charger, device.driver))
+    if device.mode != "resident":
+        _fail(where, "charger %r has to be in resident mode, found %r. Only "
+                     "the resident collector carries out a request"
+                     % (charger, device.mode))
     request_file = _absolute(where, raw.get("request_file",
                                             absorption.REQUEST_FILE),
                              "request_file")
-    if device.params.get("request_file") != request_file:
+    device_request = device.params.get("request_file")
+    if (not isinstance(device_request, str)
+            or os.path.normpath(device_request)
+            != os.path.normpath(request_file)):
         _fail(where, "request_file is %r, and device %r reads %r. The "
                      "collector reads only its own request_file, so a "
                      "request left anywhere else is never carried out"
@@ -1569,11 +1579,14 @@ def load_absorption(node, loads):
     state_file = _absolute(where, raw.get("state_file",
                                           absorption.STATE_FILE),
                            "state_file")
-    named = [request_file, record_file, switch_file, state_file]
-    if len(set(named)) != len(named):
+    named = [request_file, record_file, switch_file, state_file,
+             files.SWITCHES, files.BALANCE]
+    if len({os.path.normpath(path) for path in named}) != len(named):
         _fail(where, "request_file, the device's record_file, switch_file "
-                     "and state_file must be four different files, found %s"
-                     % ", ".join(named))
+                     "and state_file must be four different files, and none "
+                     "of them the overrides file %s or the top balance "
+                     "record %s, found %s"
+                     % (files.SWITCHES, files.BALANCE, ", ".join(named[:4])))
     try:
         settings = absorption.resolve_settings(
             {key: raw[key] for key in ABSORPTION_SETTINGS if key in raw})

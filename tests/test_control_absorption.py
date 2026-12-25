@@ -37,11 +37,13 @@ BALANCE = {"sources": {
 
 
 class Device:
-    def __init__(self, name, driver="other", params=None, enabled=True):
+    def __init__(self, name, driver="other", params=None, enabled=True,
+                 mode="poll"):
         self.name = name
         self.driver = driver
         self.params = dict(params or {})
         self.enabled = enabled
+        self.mode = mode
 
 
 def paths(tmp_path):
@@ -75,7 +77,8 @@ class Node:
         self.devices = [Device("bms"), charger or Device(
             "mppt", "vedirect", {"port": "/dev/null",
                                  "request_file": where["request_file"],
-                                 "record_file": where["record_file"]})]
+                                 "record_file": where["record_file"]},
+            mode="resident")]
         self.control = {"loads": copy.deepcopy(loads or {"cameras": CAMERAS}),
                         "relay_trigger": "high"}
         if balancing:
@@ -165,6 +168,52 @@ def test_two_names_for_one_file_are_refused(tmp_path):
     with pytest.raises(SpecError, match="four different files"):
         load_block(Node(tmp_path, absorbing=block(
             tmp_path, state_file=where["switch_file"])))
+
+
+def spelled_again(path, how):
+    """`path` with one more separator, or with a "." component, before its
+    last part."""
+    head, tail = os.path.split(path)
+    return head + ("//" if how == "//" else "/./") + tail
+
+
+@pytest.mark.parametrize("how", ["//", "/./"])
+@pytest.mark.parametrize("key, same_as", [
+    ("state_file", "switch_file"), ("switch_file", "request_file"),
+    ("state_file", "record_file")])
+def test_one_file_spelled_two_ways_is_refused(tmp_path, how, key, same_as):
+    where = paths(tmp_path)
+    with pytest.raises(SpecError, match="four different files"):
+        load_block(Node(tmp_path, absorbing=block(
+            tmp_path, **{key: spelled_again(where[same_as], how)})))
+
+
+@pytest.mark.parametrize("how", ["//", "/./", ""])
+@pytest.mark.parametrize("key", ["switch_file", "state_file"])
+@pytest.mark.parametrize("taken", [files.SWITCHES, files.BALANCE])
+def test_a_file_the_controller_keeps_for_another_purpose_is_refused(
+        tmp_path, how, key, taken):
+    named = spelled_again(taken, how) if how else taken
+    with pytest.raises(SpecError, match="none of them the overrides file"):
+        load_block(Node(tmp_path, absorbing=block(tmp_path, **{key: named})))
+
+
+@pytest.mark.parametrize("how", ["//", "/./"])
+def test_the_request_file_may_be_spelled_another_way_on_the_device(
+        tmp_path, how):
+    node = Node(tmp_path)
+    node.devices[1].params["request_file"] = spelled_again(
+        paths(tmp_path)["request_file"], how)
+    assert load_block(node)["request_file"] == paths(tmp_path)["request_file"]
+
+
+def test_a_polled_charger_is_refused(tmp_path):
+    """A polled vedirect read carries out no request, so a block naming
+    one would ask for times that are never written."""
+    node = Node(tmp_path)
+    node.devices[1].mode = "poll"
+    with pytest.raises(SpecError, match="resident mode"):
+        load_block(node)
 
 
 def test_a_charger_with_no_record_file_is_refused(tmp_path):
