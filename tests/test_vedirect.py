@@ -628,8 +628,7 @@ def test_only_one_set_can_be_built_and_only_gets_and_it_are_written():
             written.add((owner, argument.func.id))
     assert built == {("hex_get", "GET"), ("hex_ping", "PING"),
                      ("hex_set_absorption_time", "SET")}
-    assert written == {("_ask_next", "hex_get"), ("_flight_ask", "hex_get"),
-                       ("_send", "frame")}
+    assert written == {("_ask", "hex_get"), ("_send", "frame")}
     send = inspect.getsource(vedirect.VedirectDriver._send)
     assert 'frame = hex_set_absorption_time(flight["hundredths"])' in send
     assert [name for name in dir(vedirect) if name.startswith("hex_set")] == [
@@ -1279,13 +1278,17 @@ def test_a_wall_clock_step_after_a_fresh_request_changes_nothing(
     assert readings[-1]["cfg_write_result"] == vedirect.WRITE_OK
 
 
-def test_a_driver_that_cannot_tell_its_boot_sends_nothing(tmp_path, clock):
+def test_a_driver_that_cannot_tell_its_boot_sends_nothing(tmp_path, clock,
+                                                          capsys):
     ask(tmp_path, 8.0)
     clock.boot = None
     charger = Charger(clock)
     readings = drain(writing_driver(tmp_path, charger))
     assert charger.sets == []
     assert readings[-1]["cfg_write_result"] == vedirect.WRITE_SKIPPED
+    said = capsys.readouterr().err
+    assert "request 1 skipped: boot not known" in said
+    assert "another boot" not in said
 
 
 @pytest.mark.parametrize("stamps", [
@@ -1637,6 +1640,190 @@ def test_a_set_keeps_its_record_at_once_after_spaced_refusals(
     assert [entry[1:] for entry in writes] == [
         (None, 1, vedirect.WRITE_REFUSED), (3, 3, vedirect.WRITE_FAILED),
         (3, 3, vedirect.WRITE_OK)]
+
+
+def test_the_outcome_of_a_set_is_kept_at_once_after_a_refusal(
+        tmp_path, clock, monkeypatch):
+    """A refusal five seconds before the Set starts the spacing. The Set's
+    outcome is kept as it is known, not when the spacing has passed."""
+    writes = _record_writes(monkeypatch, clock)
+
+    def requests(index, now):
+        if index == 119:                      # 1595 s
+            ask(tmp_path, 12.0, 1)
+        elif index == 120:
+            ask(tmp_path, 8.0, 2)
+
+    charger = Charger(clock, on_frame=requests)
+    drain(writing_driver(tmp_path, charger))
+    (set_at, _), = charger.sets
+    assert writes == [(1595.0, None, 1, vedirect.WRITE_REFUSED),
+                      (set_at, 2, 2, vedirect.WRITE_FAILED),
+                      (set_at, 2, 2, vedirect.WRITE_OK)]
+
+
+def test_the_echo_and_the_readback_share_the_limit_from_the_set(tmp_path,
+                                                               clock):
+    """The echo comes a second and a half after the Set, and the readback a
+    second after the echo: two and a half seconds from the Set, past the
+    limit."""
+    ask(tmp_path, 8.0)
+    charger = Charger(clock, frames=400, fine_from=110, echo_delay=3,
+                      readback_delay=2)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert len(charger.sets) == 1
+    assert last_write(readings) == {"cfg_write_id": 1.0,
+                                    "cfg_write_result": vedirect.WRITE_FAILED}
+
+
+def test_an_echo_for_another_register_confirms_nothing(tmp_path, clock):
+    """The echo of the Set never comes. An echo for another register comes
+    in its place, carrying the value asked for."""
+    def echo_another(charger, data):
+        if vedirect.hex_parse(data)[0] == vedirect.SET:
+            charger.replies.append((charger.frame_index, vedirect.hex_frame(
+                vedirect.SET, vedirect.ABSORPTION_VOLTAGE.to_bytes(2, "little")
+                + b"\x00" + (800).to_bytes(2, "little"))))
+
+    ask(tmp_path, 8.0)
+    charger = Charger(clock, echo=False, on_write=echo_another)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert len(charger.sets) == 1
+    assert last_write(readings) == {"cfg_write_id": 1.0,
+                                    "cfg_write_result": vedirect.WRITE_FAILED}
+
+
+def test_a_damaged_record_skips_the_first_request_that_comes_later(
+        tmp_path, clock, capsys):
+    """The record names request 5 as failed, and has no handled id. No
+    request is there at the start. Request 5 comes later, and is skipped
+    without a Set; request 6 after it is sent."""
+    def later(index, now):
+        if index == 30:
+            ask(tmp_path, 8.0, 5)
+        elif index == 150:
+            ask(tmp_path, 6.0, 6)
+
+    (tmp_path / "record.json").write_text('{"id": 5, "result": 0.0}')
+    charger = Charger(clock, frames=300, on_frame=later)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert last_write(readings[35:40]) == {
+        "cfg_write_id": 5.0, "cfg_write_result": vedirect.WRITE_SKIPPED}
+    assert [value for _, value in charger.sets] == [600]
+    assert record(tmp_path) == kept(6, vedirect.WRITE_OK)
+    said = capsys.readouterr().err
+    assert said.count("cannot be read, so the first request read") == 1
+    assert "request 5 skipped: the record was damaged" in said
+
+
+def test_a_request_with_no_usable_id_does_not_end_a_damaged_record(
+        tmp_path, clock):
+    """The refusal is published, and the damaged record is left as it is,
+    so a restart still finds it damaged."""
+    kept_then = []
+
+    def later(index, now):
+        if index == 30:
+            (tmp_path / "request.json").write_text(
+                json.dumps({"absorption_time_hours": 8.0}))
+        elif index == 35:
+            kept_then.append((tmp_path / "record.json").read_text())
+        elif index == 40:
+            ask(tmp_path, 8.0, 5)
+
+    (tmp_path / "record.json").write_text("{")
+    charger = Charger(clock, frames=200, on_frame=later)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert last_write(readings[32:35]) == {
+        "cfg_write_id": float(vedirect.NO_REQUEST_ID),
+        "cfg_write_result": vedirect.WRITE_REFUSED}
+    assert kept_then == ["{"]
+    assert charger.sets == []
+    assert last_write(readings) == {"cfg_write_id": 5.0,
+                                    "cfg_write_result": vedirect.WRITE_SKIPPED}
+    assert record(tmp_path) == kept(5, vedirect.WRITE_SKIPPED)
+
+
+@pytest.mark.parametrize("failing", [1, 2])
+def test_a_read_that_fails_when_the_request_falls_due_drops_nothing(
+        tmp_path, clock, monkeypatch, failing):
+    """The request file is read as the check begins and again just before
+    the Set. One of those reads fails once, and the file is unchanged. The
+    request is read again and sent."""
+    real = vedirect._read_regular
+    due_reads = []
+
+    def failing_once(path, limit):
+        if (path.endswith("request.json")
+                and clock.now >= 1000.0 + vedirect.MIN_WRITE_GAP_SECONDS):
+            due_reads.append(clock.now)
+            if len(due_reads) == failing:
+                raise OSError(5, "the read fails once")
+        return real(path, limit)
+
+    monkeypatch.setattr(vedirect, "_read_regular", failing_once)
+    ask(tmp_path, 8.0)
+    charger = Charger(clock)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert len(due_reads) > failing
+    assert [value for _, value in charger.sets] == [800]
+    assert readings[-1]["cfg_write_result"] == vedirect.WRITE_OK
+
+
+def test_a_late_answer_to_the_settings_round_is_not_taken_for_the_check(
+        tmp_path, clock):
+    """The round asks for the battery type and gets its answer two frames
+    late, still saying user defined. Between the two, the charger is put on
+    a preset and the request comes. The check takes its own answer."""
+    state = {}
+
+    def late_round_answer(charger, data):
+        charger.get_delay = 0
+        due = clock.now >= 1000.0 + vedirect.MIN_WRITE_GAP_SECONDS
+        if due and data == GET_BATTERY and "round" not in state:
+            state["round"] = charger.frame_index
+            charger.get_delay = 2
+
+    def preset_then_ask(index, now):
+        if "round" in state and index == state["round"] + 1:
+            charger.registers[vedirect.BATTERY_TYPE] = 8
+        if "round" in state and index == state["round"] + 2:
+            ask(tmp_path, 8.0)
+
+    charger = Charger(clock, on_write=late_round_answer,
+                      on_frame=preset_then_ask)
+    readings = drain(writing_driver(tmp_path, charger))
+    assert "round" in state
+    assert charger.sets == []
+    assert last_write(readings) == {"cfg_write_id": 1.0,
+                                    "cfg_write_result": vedirect.WRITE_SKIPPED}
+
+
+def test_a_get_the_charger_never_answers_holds_the_check_back_only_a_while(
+        tmp_path, clock):
+    """The round's Get of the battery type gets no answer. A request that
+    comes just after waits until that Get is taken as lost, and is then
+    sent."""
+    state = {}
+
+    def lose_round_answer(charger, data):
+        charger.answers = True
+        due = clock.now >= 1000.0 + vedirect.MIN_WRITE_GAP_SECONDS
+        if due and data == GET_BATTERY and "lost" not in state:
+            state["lost"] = clock.now
+            charger.answers = False
+
+    def ask_soon(index, now):
+        if "lost" in state and "asked" not in state:
+            state["asked"] = now
+            ask(tmp_path, 8.0)
+
+    charger = Charger(clock, on_write=lose_round_answer, on_frame=ask_soon)
+    readings = drain(writing_driver(tmp_path, charger))
+    (sent_at, value), = charger.sets
+    assert value == 800
+    assert sent_at - state["lost"] >= vedirect.GET_LOST_SECONDS
+    assert readings[-1]["cfg_write_result"] == vedirect.WRITE_OK
 
 
 @pytest.mark.parametrize("call", ["read", "check", "raw"])

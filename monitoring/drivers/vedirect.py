@@ -242,6 +242,14 @@ MIN_WRITE_GAP_SECONDS = 600.0
 #: missing answer is settled on the first frame after this has passed.
 WRITE_REPLY_SECONDS = 2.0
 
+#: How long a Get may go unanswered before it is taken as lost. A reply
+#: names only its register, so a reply for the battery type or the
+#: absorption time can answer any Get for it still unanswered. The check
+#: before a Set does not start while the settings round has one of those
+#: Gets unanswered, so the answers the check takes are to its own Gets.
+#: Only a reply later than this could be taken for the check's.
+GET_LOST_SECONDS = 30.0
+
 #: The oldest a request may be when its Set would go out. A request lives
 #: no longer than the intent that wrote it, so one left behind by a
 #: controller that stopped is skipped, not carried out later.
@@ -746,6 +754,9 @@ class VedirectDriver(Driver):
         self._settings = {}
         self._to_ask = []
         self._next_round = 0.0
+        # When each Get still unanswered was sent, by register, oldest
+        # first.
+        self._unanswered_gets = {}
         # Where the load controller leaves a request to change the absorption
         # time, and where this driver keeps the id it last handled. Both
         # absent means no Set is ever sent.
@@ -765,6 +776,22 @@ class VedirectDriver(Driver):
         self._write_after = None
         self._record_lags = False
         self._spaced_at = None
+        self._record_damaged = False
+
+    def _ask(self, register, now):
+        """Send a Get, and count it unanswered until a reply for its
+        register comes or it is taken as lost."""
+        self._unanswered_gets[register] = (
+            self._live_gets(register, now) + [now])
+        self._serial.write(hex_get(register))
+
+    def _live_gets(self, register, now):
+        """When the Gets for a register still unanswered and not taken as
+        lost were sent, oldest first."""
+        live = [at for at in self._unanswered_gets.get(register, ())
+                if now - at < GET_LOST_SECONDS]
+        self._unanswered_gets[register] = live
+        return live
 
     def _heard(self, line):
         """Keep the value from one HEX reply to a Get, if it is a setting,
@@ -780,6 +807,9 @@ class VedirectDriver(Driver):
             register, flags, value = hex_get_reply(command, payload)
         except HexError:
             return
+        waiting = self._unanswered_gets.get(register)
+        if waiting:
+            waiting.pop(0)
         if not flags:
             for field, reg, size, divisor, signed in SETTINGS:
                 if reg == register and len(value) == size:
@@ -841,14 +871,15 @@ class VedirectDriver(Driver):
         try:
             self._handled_id, self._outcome = read_record(self.record_file)
         except RecordDamaged as exc:
-            # A damaged record cannot say which id was handled. The request
-            # waiting at the start is taken as handled, so it is never sent a
-            # second time, and the next id is handled as usual.
-            parsed = parse_request(_load_request(self.request_file))
-            self._handled_id = parsed[0] if parsed else None
+            # A damaged record cannot say which id was handled. The first
+            # request read with a usable id, there at the start or later, is
+            # taken as handled and skipped, never sent: it may be the one
+            # the record named. A higher id is handled as usual.
+            self._handled_id = None
             self._outcome = None
-            _say("absorption time record %s cannot be read, so the request "
-                 "waiting at the start is not acted on: %s"
+            self._record_damaged = True
+            _say("absorption time record %s cannot be read, so the first "
+                 "request read is not acted on: %s"
                  % (self.record_file, _quote(str(exc))))
 
     def _write_fields(self):
@@ -881,6 +912,11 @@ class VedirectDriver(Driver):
             self._next_look = now + REQUEST_CHECK_SECONDS
             self._look()
         if self._pending is not None and now >= self._write_after:
+            if any(self._live_gets(register, now)
+                   for register in (BATTERY_TYPE, ABSORPTION_TIME_LIMIT)):
+                # A Get sent before may still be answered, and its answer
+                # would be taken for the check's. The round waits too.
+                return True
             self._begin(now)
         return self._in_flight is not None
 
@@ -922,6 +958,12 @@ class VedirectDriver(Driver):
                  "is %d, and only a higher id is taken: %s"
                  % (request_id, self._handled_id, _quote(content)))
             return
+        if self._record_damaged and request_id is not None:
+            self._record_damaged = False
+            self._conclude(request_id, WRITE_SKIPPED, (
+                "the record was damaged, so this request may have been sent "
+                "already"))
+            return
         if refusal is not None:
             # A refusal does not use up the id, so a corrected request can
             # carry it, and a request with a wild id cannot lock the channel.
@@ -939,8 +981,7 @@ class VedirectDriver(Driver):
         if problem is not None:
             result, why = problem
             if result is None:
-                _say("absorption time request %d withdrawn: %s"
-                     % (request_id, why))
+                self._withdrawn(request_id, why)
             else:
                 self._conclude(request_id, result, why)
             return
@@ -959,7 +1000,12 @@ class VedirectDriver(Driver):
         parsed = parse_request(content)
         if parsed is None or parsed[:2] != (request_id, hundredths):
             return None, "the request file holds another request"
-        age = request_age(content, boot_id(), monotonic())
+        this_boot = boot_id()
+        if this_boot is None:
+            return WRITE_SKIPPED, ("boot not known: the kernel does not say "
+                                   "which boot this is, so the request's age "
+                                   "cannot be told")
+        age = request_age(content, this_boot, monotonic())
         if age is None:
             return WRITE_SKIPPED, ("the request was written in another boot, "
                                    "so its age cannot be told")
@@ -974,11 +1020,18 @@ class VedirectDriver(Driver):
                 % (age, MAX_REQUEST_AGE_SECONDS))
         return None
 
+    def _withdrawn(self, request_id, why):
+        """Drop a request the file no longer holds as it was. The file is
+        read again at the next look, since the read that found it gone may
+        have failed for a moment."""
+        self._request_seen = None
+        _say("absorption time request %d withdrawn: %s" % (request_id, why))
+
     def _flight_ask(self, register):
         """Ask for a register a write in flight waits for. A Get that cannot
         be sent settles the write."""
         try:
-            self._serial.write(hex_get(register))
+            self._ask(register, time.monotonic())
         except Exception as exc:
             step = self._in_flight["step"]
             self._finish(_unanswered(step), "%s could not be sent: %s"
@@ -1000,8 +1053,7 @@ class VedirectDriver(Driver):
             result, why = problem
             if result is None:
                 self._in_flight = None
-                _say("absorption time request %d withdrawn: %s"
-                     % (request_id, why))
+                self._withdrawn(request_id, why)
             else:
                 self._finish(result, why)
             return
@@ -1052,7 +1104,10 @@ class VedirectDriver(Driver):
             self._handled_id = request_id
         shown = NO_REQUEST_ID if request_id is None else request_id
         self._outcome = (shown, result)
-        if keep:
+        # A damaged record stays as it is until a request with a usable id
+        # settles it. Written over sooner, with no id handled, it would read
+        # as sound after a restart.
+        if keep and not self._record_damaged:
             now = time.monotonic()
             if (result in SPACED_RESULTS and self._spaced_at is not None
                     and now - self._spaced_at < RECORD_SPACING_SECONDS):
@@ -1084,7 +1139,7 @@ class VedirectDriver(Driver):
             self._next_round = now + self.settings_every
         if self._to_ask:
             try:
-                self._serial.write(hex_get(self._to_ask.pop(0)))
+                self._ask(self._to_ask.pop(0), now)
             except Exception:
                 self._to_ask = []
 

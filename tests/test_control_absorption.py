@@ -36,6 +36,15 @@ BALANCE = {"sources": {
     "cell_spread": {"device": "bms", "field": "cell_spread_volts"}}}
 
 
+@pytest.fixture(autouse=True)
+def machine_clock_far_ahead(monkeypatch):
+    """The loops here run on a clock of their own, days past its start.
+    The request writer refuses a stamp later than the machine's monotonic
+    clock, so that clock reads far ahead of every loop's, however long the
+    machine running the tests has been up."""
+    monkeypatch.setattr(files, "monotonic", lambda: 1e8)
+
+
 class Device:
     def __init__(self, name, driver="other", params=None, enabled=True,
                  mode="poll"):
