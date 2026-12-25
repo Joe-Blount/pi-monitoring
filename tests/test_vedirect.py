@@ -1950,3 +1950,49 @@ def test_only_gets_and_the_absorption_set_are_ever_written(tmp_path, clock):
     assert len(times) > 3
     assert all(later - earlier >= vedirect.MIN_WRITE_GAP_SECONDS
                for earlier, later in zip(times, times[1:]))
+
+
+# -- a node switched between cables --------------------------------------
+
+def opened_with(monkeypatch, ports, present):
+    """The path the driver opens, given the paths that exist."""
+    import serial
+    seen = []
+
+    def fake_serial(path, *args, **kwargs):
+        seen.append(path)
+        return SilentPort()
+    monkeypatch.setattr(serial, "Serial", fake_serial)
+    monkeypatch.setattr(vedirect.os.path, "exists", lambda p: p in present)
+    driver = vedirect.VedirectDriver("mppt", {"port": ports}, {})
+    driver._open()
+    return seen, driver
+
+
+def test_the_first_listed_cable_that_is_plugged_in_is_opened(monkeypatch):
+    seen, driver = opened_with(monkeypatch, ["/dev/a", "/dev/b"], {"/dev/b"})
+    assert seen == ["/dev/b"]
+    assert driver.port == "/dev/b"
+
+
+def test_the_first_listed_cable_wins_when_both_are_plugged_in(monkeypatch):
+    seen, _ = opened_with(monkeypatch, ["/dev/a", "/dev/b"],
+                          {"/dev/a", "/dev/b"})
+    assert seen == ["/dev/a"]
+
+
+def test_no_listed_cable_present_names_every_path(monkeypatch):
+    with pytest.raises(DriverError) as exc:
+        opened_with(monkeypatch, ["/dev/a", "/dev/b"], set())
+    assert "/dev/a" in str(exc.value) and "/dev/b" in str(exc.value)
+
+
+def test_one_path_is_opened_whether_or_not_it_is_there(monkeypatch):
+    seen, _ = opened_with(monkeypatch, "/dev/a", set())
+    assert seen == ["/dev/a"]
+
+
+@pytest.mark.parametrize("ports", [[], [""], [1], ["/dev/a", None], {}])
+def test_a_port_that_is_not_a_path_or_a_list_of_paths_is_refused(ports):
+    with pytest.raises(DriverError):
+        vedirect.VedirectDriver("mppt", {"port": ports}, {})

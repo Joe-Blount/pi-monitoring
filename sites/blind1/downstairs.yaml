@@ -77,7 +77,11 @@ devices:
     mode: resident
     tags: {location: solar}
     params:
-      port: /dev/serial/by-id/usb-VictronEnergy_BV_VE_Direct_cable_VEAWO3NQ-if00-port0
+      # Either cable works. The first one listed that is plugged in is used.
+      # The first is the Victron cable, the second a QinHeng one.
+      port:
+        - /dev/serial/by-id/usb-VictronEnergy_BV_VE_Direct_cable_VEAWO3NQ-if00-port0
+        - /dev/serial/by-id/usb-1a86_USB_Single_Serial_5C81001714-if00
       baud: 19200
       emit_every: 30s
       # Connects directly on this node. The upstairs Pi needed a USB

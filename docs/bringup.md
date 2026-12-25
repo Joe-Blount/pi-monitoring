@@ -424,6 +424,8 @@ with a confusing read error. Stop the service first.
 **A device path changed by itself.** A `by-id` path contains the *cable's*
 serial number, not the device's. A replacement cable changes the path.
 
+A node that is switched between two cables can list both paths under `port`, as a list. The first listed path that exists is opened, so either cable works and the Victron one wins when both are plugged in. A cable swapped while the controller runs is picked up when the collector next restarts, which is within seconds.
+
 **A sensor reads 85 C exactly.** That is a DS18B20's power-on reset value, not
 a temperature. It usually means a missing or wrong pull-up resistor.
 

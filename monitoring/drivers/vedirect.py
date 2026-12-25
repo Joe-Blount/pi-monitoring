@@ -739,7 +739,18 @@ class VedirectDriver(Driver):
 
     def __init__(self, name, params, tags):
         Driver.__init__(self, name, params, tags)
-        self.port = required(self.params, "port", name)
+        # One path, or several, tried in order. A cable of another make
+        # shows up under another name, so a node that is switched between
+        # two cables lists both and uses the first that is plugged in.
+        ports = required(self.params, "port", name)
+        if isinstance(ports, str):
+            ports = [ports]
+        if (not isinstance(ports, list) or not ports
+                or not all(isinstance(p, str) and p for p in ports)):
+            raise DriverError("device %s: port must be a path or a list of "
+                              "paths, found %r" % (name, ports))
+        self.ports = ports
+        self.port = ports[0]
         self.baud = int(self.params.get("baud", DEFAULT_BAUD))
         self.read_timeout = float(self.params.get("read_timeout", 2))
         # Below telegraf's exec timeout on purpose. At or above it, a silent
@@ -1157,6 +1168,12 @@ class VedirectDriver(Driver):
         except ImportError:
             raise DriverError(
                 "the vedirect driver needs pyserial (apt install python3-serial)")
+        present = [p for p in self.ports if os.path.exists(p)]
+        if present:
+            self.port = present[0]
+        elif len(self.ports) > 1:
+            raise DriverError("cannot open any of %s: none is there"
+                              % ", ".join(self.ports))
         try:
             # Exclusive: if telegraf already holds this port, a manual run
             # must fail saying so rather than both readers seeing torn frames,
