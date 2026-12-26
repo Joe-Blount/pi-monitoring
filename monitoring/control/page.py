@@ -978,7 +978,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             push = view.balance["push"]
             if name in push["limit"] and balance.cuts(
                     push["limit"][name]["level"],
-                    {"force": state, "level": level, "bound": bound}):
+                    {"force": state, "level": level, "bound": bound,
+                     "short": expires - now <= (balance.SHORT_SECONDS
+                                                + balance.SHORT_SLACK)}):
                 cut = push_cut_words(push, name)
                 note = cut if note is None else "%s %s" % (note, cut)
 

@@ -1020,6 +1020,17 @@ def test_a_force_on_saved_during_a_push_says_the_push_holds_the_load(
     assert "<div class=notice>%s</div>" % cut in text
 
 
+def test_a_short_force_on_saved_during_a_push_has_no_notice(balancing):
+    server, paths = balancing
+    request(server, "POST", "/balance", {"state": "start"})
+    status, _ = request(server, "POST", "/force",
+                        {"load": "cameras", "state": "on", "for": "5m"})
+    assert status == 303
+    assert switches(paths)["loads"]["cameras"]["short"] is True
+    _, text = request(server, "GET", "/")
+    assert "The push to top balance holds cameras" not in text
+
+
 @pytest.mark.parametrize("form, stopped", [
     ({"state": "off", "for": "1h"}, False),
     ({"state": "on", "for": "1h"}, True)])
