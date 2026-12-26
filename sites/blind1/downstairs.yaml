@@ -245,8 +245,8 @@ control:
 
   # Every relay channel shares one 2x6 connector on physical pins 11 to 22,
   # so the relay harness moves to a replacement Pi as one plug. The relay
-  # board's ground is physical 14 and its input VCC is 3V3 on 17, both in
-  # the same connector. The box sensor has its own plug.
+  # board's ground is physical 14, in the same connector. The box sensor has
+  # its own plug.
   #
   # The relay numbers do not follow the pin numbers. By relay, with the GPIO
   # that drives it:
@@ -264,11 +264,11 @@ control:
   spare_pins: [17, 18]               # physical 11 and 12
 
   # The relay board energizes a coil when its input is pulled to ground.
-  # Wired so an undriven pin leaves every coil off: the JD-VCC jumper is
-  # removed, the coils take 5 V from the supply on JD-VCC, and the input
-  # side's VCC takes the Pi's 3.3 V on physical 17, inside the connector.
-  # A pin driven high then carries no current through the input at all, and
-  # a dead Pi takes the input side down with it.
+  # Its input side needs about 5 V, and 3.3 V on VCC does not pull a coil
+  # in. So VCC and JD-VCC both take the 5 V supply. With that wiring a pin
+  # the Pi leaves undriven can leave its coil on: at boot, after a crash and
+  # with the Pi off. A buffer between the Pi and the board gives a defined
+  # off state, and with one the trigger is high. See docs/bringup.md.
   relay_trigger: low
 
   # What each load draws, measured as the step in the bank's current when

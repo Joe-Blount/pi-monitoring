@@ -388,11 +388,37 @@ board works if it is wired so an undriven pin leaves every coil off:
   carries no current through the input, and a dead Pi takes the inputs down
   with it.
 
+A board whose input side needs about 5 V does not work that way. With 3.3 V on
+VCC its coils do not pull in. Feeding VCC from 5 V instead leaves a pin that the
+Pi does not drive, such as at boot, after a crash or with the Pi off, able to
+pull its coil in. For such a board put a buffer between the Pi and the board,
+for example a ULN2803A with a pull-down resistor of 10 k on each input, and
+leave VCC and JD-VCC on the 5 V supply. A pin the Pi leaves floating then
+leaves every coil off. The buffer inverts the drive, so set `control.relay_trigger`
+to `high`. Check that every relay pulls in when its pin is driven.
+
 Either way, watch the indicator LEDs through a complete boot, and through a
 controller killed with `kill -9`, with the loads disconnected. No LED may
 light. At boot the Pi holds an undriven pin low only weakly, and after a
 controller dies the pin floats with no bias at all, so in both cases the
 board's own input decides, and only watching it settles that.
+
+### Protecting the machine
+
+A Pi that runs from a shared 12 V bus is exposed to what that bus does. The
+bus can spike when a battery leaves it while a charger makes power.
+
+- Feed the Pi from a regulated converter that takes the bus voltage range with
+  margin and limits its output voltage if it fails.
+- Fuse the converter's input. Put a transient suppressor across the input
+  after the fuse, and one across the 5 V output behind its own small fuse.
+- Measure the 5 V output at the Pi's connector with the bank connected and
+  with the charger running, before the Pi is plugged in. It must read between
+  5.0 V and 5.25 V under load.
+- Switch the solar input off before any work on the battery side, and never
+  remove the last battery from the bus while a charger makes power.
+- Unplug the relay harness from the Pi before any wiring change on the supply
+  or the board.
 
 ---
 
