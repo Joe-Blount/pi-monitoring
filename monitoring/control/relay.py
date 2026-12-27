@@ -191,7 +191,9 @@ def lgpio_classes():
 
         class Factory(LGPIOFactory):
             def __init__(self, chip=None):
-                LGPIOFactory.__init__(self, chip)
+                # Older gpiozero takes only a number here, and defaults it.
+                LGPIOFactory.__init__(
+                    self, *(() if chip is None else (chip,)))
                 self.pin_class = Pin
 
             def pin(self, name):

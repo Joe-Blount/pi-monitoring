@@ -403,6 +403,23 @@ light. At boot the Pi holds an undriven pin low only weakly, and after a
 controller dies the pin floats with no bias at all, so in both cases the
 board's own input decides, and only watching it settles that.
 
+### lgpio on Debian 11
+
+The controller drives pins through lgpio. Debian 11 has no package for it, and
+its gpiozero is too old for the current lgpio. Build both from source once. The
+machine needs gcc, make and swig.
+
+```
+sudo apt-get install -y --no-install-recommends swig
+curl -fsSL -o lg.tar.gz https://github.com/joan2937/lg/archive/refs/tags/v0.2.2.tar.gz
+tar xzf lg.tar.gz && cd lg-* && make && sudo make install && sudo ldconfig
+sudo pip3 install --no-deps --no-binary :all: lgpio
+sudo pip3 install --no-deps "gpiozero>=2,<3"
+```
+
+Check it with `python3 -c "import lgpio"`. Then pulse one relay with the
+loads disconnected and watch that it releases when the command ends.
+
 ### Protecting the machine
 
 A Pi that runs from a shared 12 V bus is exposed to what that bus does. The

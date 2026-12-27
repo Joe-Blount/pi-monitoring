@@ -555,6 +555,13 @@ def board(monkeypatch, fresh_backend):
     return fake
 
 
+def test_the_controller_factory_opens_its_chip_by_number(board):
+    relay.controller_factory()
+    opened = [c for c in board.calls if c[0] == "gpiochip_open"]
+    assert opened
+    assert all(isinstance(c[1], int) for c in opened)
+
+
 def test_a_low_trigger_relay_is_claimed_high_in_one_call_through_the_library(
         board):
     """The whole path the machine takes: the library's own device and pin

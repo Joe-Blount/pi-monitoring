@@ -751,6 +751,17 @@ if [[ -f "$REPO/deploy/monitoring-control.service" ]]; then
         fi
     }
 
+    # The controller drives pins through lgpio. Debian 11 has no package for
+    # it, and a machine without it cannot switch a relay.
+    warn_if_no_lgpio() {
+        if ! python3 -c "import lgpio" >/dev/null 2>&1; then
+            echo "    WARNING: python3 cannot import lgpio, so the controller" >&2
+            echo "    cannot drive a relay on this machine. See the lgpio" >&2
+            echo "    section of docs/bringup.md." >&2
+        fi
+    }
+    warn_if_no_lgpio
+
     case "$CONTROL_WANTED" in
     yes)
         warn_if_outputs_persist
