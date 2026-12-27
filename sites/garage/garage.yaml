@@ -9,29 +9,24 @@ tags:
 
 devices:
 
-  # The box sensor: a DHT22 on the kernel driver, on the same pin and in the
-  # same 2x3 plug (physical 1 to 6) as the other nodes' box sensors, so a
-  # sensor moves between machines as one plug.
+  # The box sensor, on the kernel driver, on the same pin and in the same 2x3
+  # plug (physical 1 to 6) as the other nodes' box sensors, so a sensor moves
+  # between machines as one plug. The data line is on GPIO 3, physical 5.
   #
-  # Until it is wired this is off, and the DHT22 stays on the existing compiled
-  # telegraf plugin, which reads GPIO 4. Turn this on only together with taking
-  # that plugin off the node, or two readers poll one sensor. The overlay line
-  # it needs is dtoverlay=dht11,gpiopin=3 in /boot/firmware/config.txt (the
-  # overlay is called dht11 for a DHT22 as well), and that needs a reboot.
+  # The overlay line it needs is dtoverlay=dht11,gpiopin=3 in
+  # /boot/config.txt, and that needs a reboot. The overlay is called dht11
+  # whatever sensor is attached. The kernel works out from each frame which
+  # sensor it is talking to, so the model below only names it in messages.
   #
-  # Why the kernel driver was not adopted on the old pin: over ten attempts,
-  # four failed with no signal edges at all, which means the sensor never
-  # pulled the line down and no driver can fix that. The sensor sat on a
-  # breakout on short jumper leads inside a case, and the connectors are the
-  # suspect. Wiring it afresh on a plug is the chance to measure it against a
-  # sensor that answers.
+  # The older compiled telegraf plugin reads GPIO 4. A sensor wired to that
+  # pin would be polled by two readers, so take that plugin off the node first.
   - name: box
     driver: dht
     mode: poll
     interval: 30s
-    enabled: false
+    enabled: true
     tags: {location: box}
-    params: {model: DHT22, pin: 3, retries: 3}
+    params: {model: DHT11, pin: 3, retries: 3}
 
   - name: host
     driver: host

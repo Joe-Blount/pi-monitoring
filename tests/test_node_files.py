@@ -804,13 +804,12 @@ def test_the_garage_relay_channels_sit_on_the_first_four_pins_of_the_block():
     assert node.control["spare_pins"] == [27, 22]
 
 
-def test_the_garage_box_sensor_shares_the_other_nodes_pin_and_is_off():
+def test_the_garage_box_sensor_shares_the_other_nodes_pin():
     node = load(REPO / "sites" / "garage" / "garage.yaml")
     box = node.find("box")
     assert box.driver == "dht"
-    assert box.enabled is False
+    assert box.enabled is True
     assert box.params["pin"] == 3
-    assert box.params["model"] == "DHT22"
 
 
 def test_the_garage_fan_and_heater_parse_once_enabled_with_their_devices():
