@@ -1414,8 +1414,9 @@ which one applied and, when it stayed off, which gate stopped it.
    so a sensor that goes quiet while hot keeps the heat off until a reboot. A
    `control override` to on does not get past this.
 2. **Ordinary heat.** The coldest fresh sensor at or below `coldest_below_f`, with
-   panel voltage fresh and above `above_volts`. It stops at or above
-   `coldest_above_f`, or when production is lost. Between the two bounds it does
+   panel voltage above `above_volts`. With no fresh panel voltage reading, it
+   heats on temperature alone. It stops at or above `coldest_above_f`, or when
+   a fresh panel voltage reading falls to `above_volts` or less. Between the two bounds it does
    what it was last commanded to do. Each change waits out `heat_dwell` or
    `stop_dwell`.
 3. **Preheat.** Within `lead` before sunrise, a cold pack heats with no
@@ -1424,7 +1425,14 @@ which one applied and, when it stayed off, which gate stopped it.
    threshold.
 4. **No temperature to trust.** With every sensor stale, or two further apart
    than `max_disagreement_f`, it heats on production alone as the plain heater
-   did, bounded by the snap-disc cutout. With production unread too, it is off.
+   did, bounded by the snap-disc cutout. With every sensor stale and production
+   unread too, it heats by default. With sensors that disagree and production
+   unread, it is off.
+5. **Charge floor.** Optional. While the lowest fresh charge reading is below
+   `below_pct`, none of the rules above heat unless the heat is confirmed:
+   fresh temperatures that agree, cold enough to heat, and panel voltage above
+   `above_volts`. A charge reading that is stale or missing does not hold the
+   heat back.
 
 `max_run_per_day` caps all of that together, per local day, or per rolling 24
 hours while the clock is untrusted. `cooldown` is the off time after a run ends,
@@ -1832,7 +1840,7 @@ a collector fault, never a load with nothing to say.
 | 4 | override | An operator forced this with `control override`, or the push to top balance holds it back. `reason` says which. |
 | 5 | shedding disabled | `control shedding off` is holding this load on despite its tiers. |
 | 6 | schedule suspended | A latched tier has a schedule, and the clock cannot be trusted to judge it. |
-| 7 | no reading | A fan or heater lacks a reading it needs. A CPU fan runs if it has had a reading since the machine booted, and stays off if it has not. A vent fan stops. A heater with no temperature to trust heats on production alone, and a heater with no fresh production reading does not heat unless a preheat lets it. |
+| 7 | no reading | A fan or heater lacks a reading it needs. A CPU fan runs if it has had a reading since the machine booted, and stays off if it has not. A vent fan stops. A heater with no temperature to trust heats on production alone, and a heater with no fresh production reading heats on temperature alone. A heater below its charge floor stays off unless good temperatures and panel voltage confirm the heat. |
 | 8 | thermal | A fan or heater decided on its temperatures: at or above its upper bound, at or below its lower bound, or between them and keeping its last state. A heater's hard stop and its preheat are in here too; `reason` tells them apart. |
 | 9 | refused | The node file declares a load type this controller does not drive. |
 | 10 | held by timer | The decision is correct, but a minimum run or minimum off time has not elapsed, so it has not taken effect yet. Also a heater that wants heat with its daily cap used up or its cooldown still running. |

@@ -841,6 +841,10 @@ def test_the_garage_heating_block_parses_once_enabled_with_its_devices():
     assert heater["production"]["above_volts"] == 80.0
     assert (heater["max_run_per_day"], heater["cooldown"]) == (21600.0, 900.0)
 
+    floor = heater["charge_floor"]
+    assert [s["device"] for s in floor["sources"]] == ["pack1", "pack2"]
+    assert floor["below_pct"] == 50.0
+
     preheat = heater["preheat"]
     assert preheat["lead"].total_seconds() == 7200.0
     assert [s["device"] for s in preheat["soc_sources"]] == ["pack1", "pack2"]

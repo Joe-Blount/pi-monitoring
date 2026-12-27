@@ -755,12 +755,12 @@ def _heating_wish(spec, coldest, volts, running, readings, now, suns,
     if volts is not None and volts > production["above_volts"]:
         return (True, THERMAL, "%s, %s=%.1f above %g" % (
             summary, field, volts, production["above_volts"]))
+    if volts is None:
+        return (True, NO_READING, "%s, and no fresh %s, so heating on "
+                                  "temperature alone" % (summary, field))
     refusal = _preheat_refusal(spec, readings, now, suns, clock_trusted)
     if refusal is None:
         return True, THERMAL, "%s, preheating before sunrise" % summary
-    if volts is None:
-        return (False, NO_READING,
-                "%s, but no fresh %s, and %s" % (summary, field, refusal))
     return (False, THERMAL, "%s, but %s=%.1f not above %g, and %s" % (
         summary, field, volts, production["above_volts"], refusal))
 
@@ -781,12 +781,38 @@ def _heating_fallback(spec, temperatures, volts):
     if spec["on_stale_data"] == "deny":
         return None, "%s, and on_stale_data says not to heat without one" % why
     if volts is None:
-        return None, "%s and no fresh %s, so the heat is off" % (why, field)
+        if temperatures:
+            return None, "%s and no fresh %s, so the heat is off" % (why, field)
+        return True, "%s and no fresh %s, so heating by default" % (why, field)
     if volts > production["above_volts"]:
         return True, "%s, so heating on production alone, %s=%.1f" % (
             why, field, volts)
     return False, "%s, and %s=%.1f not above %g" % (
         why, field, volts, production["above_volts"])
+
+
+def _charge_floor(spec, readings, volts, temperatures, wanted, reason):
+    """Hold the heat back while the bank is low, unless it is plainly needed.
+
+    Below the floor, heat has to be confirmed: temperatures that are fresh and
+    agree, cold enough to heat, with panel voltage above its threshold. Anything
+    short of that, a fallback or a preheat included, would spend charge on a
+    guess. A charge reading that cannot be read does not hold the heat back.
+    """
+    floor = spec["charge_floor"]
+    charge = [value for value in (
+        _reading(readings, source, floor["stale_after"])
+        for source in floor["sources"]) if value is not None]
+    if not charge or min(charge) >= floor["below_pct"]:
+        return wanted, reason
+    agreed = (temperatures and max(temperatures) - min(temperatures)
+              <= spec["max_disagreement_f"])
+    if (agreed and volts is not None
+            and volts > spec["production"]["above_volts"]):
+        return wanted, reason
+    return False, ("%s, but the lowest charge %.1f is below %g and the heat is "
+                   "not confirmed by good temperatures and panel voltage" % (
+                       reason, min(charge), floor["below_pct"]))
 
 
 def heating_decision(name, spec, readings, now, mono_now, suns, clock_trusted,
@@ -812,7 +838,12 @@ def heating_decision(name, spec, readings, now, mono_now, suns, clock_trusted,
     far apart, it heats on production alone. That is the dumb heater this
     replaces, the snap-disc cutout bounds it, and refusing would let a flaky
     radio cost a winter of charging. A hard stop still applies to any sensor that
-    is reading. With no production reading either, there is no case for heat.
+    is reading. With no production reading, a cold pack heats on temperature
+    alone, and with no temperature at all it heats by default. Sensors that
+    disagree and no production reading to settle it leave the heat off.
+
+    Below the charge floor, if the spec has one, none of that applies unless the
+    heat is confirmed by good temperatures and panel voltage.
 
     Heat with no draw behind it is normal, because the tape carries a thermostat
     of its own, so nothing here asks whether the heater is drawing anything.
@@ -868,6 +899,9 @@ def heating_decision(name, spec, readings, now, mono_now, suns, clock_trusted,
         wanted, reason = _heating_fallback(spec, temperatures, volts)
     if decided_on is not None:
         new_state["informed"] = True
+    if wanted and spec.get("charge_floor"):
+        wanted, reason = _charge_floor(
+            spec, readings, volts, temperatures, wanted, reason)
 
     if running:
         cap = _heating_cap(spec, runs, now, mono_now, clock_trusted)

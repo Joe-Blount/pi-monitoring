@@ -1060,6 +1060,32 @@ def test_the_preheat_block_parses_to_what_its_decision_reads():
     assert preheat["forecast_stale_after"] == 64800.0
 
 
+def test_the_charge_floor_block_parses_to_what_its_decision_reads():
+    floor = heater(charge_floor={
+        "sources": [{"device": "pack1", "field": "state_of_charge_pct"}],
+        "below_pct": 50, "stale_after": "10m"})["charge_floor"]
+    assert floor == {
+        "sources": [{"device": "pack1", "field": "state_of_charge_pct"}],
+        "below_pct": 50.0, "stale_after": 600.0}
+
+
+def test_a_heater_with_no_charge_floor_has_none():
+    assert heater()["charge_floor"] is None
+
+
+@pytest.mark.parametrize("below", [0, 100, -5])
+def test_a_charge_floor_outside_a_percentage_is_refused_by_its_own_block(below):
+    block = {"sources": [{"device": "pack1", "field": "state_of_charge_pct"}],
+             "below_pct": below, "stale_after": "10m"}
+    assert "below_pct" in heater_refused(charge_floor=block)
+
+
+def test_a_charge_floor_missing_a_key_is_refused():
+    block = {"sources": [{"device": "pack1", "field": "state_of_charge_pct"}],
+             "stale_after": "10m"}
+    assert "below_pct" in heater_refused(charge_floor=block)
+
+
 def test_a_heater_with_no_preheat_block_has_no_preheat():
     merged = {k: v for k, v in HEATER.items() if k != "preheat"}
     assert spec.load_spec("h", merged, HEATER_DEVICES)["preheat"] is None

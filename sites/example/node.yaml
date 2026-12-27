@@ -503,7 +503,9 @@ control:
       #   deny      refuse. Correct only with no over-temperature cutout.
       #
       # Sensors further apart than max_disagreement_f count as no temperature.
-      # With no production reading either, the heater is off on both answers.
+      # With no production reading either, the heater heats by default on
+      # fallback and is off on deny. Sensors that disagree with no production
+      # reading are off on both answers.
       on_stale_data: fallback
 
       temperature:
@@ -573,6 +575,17 @@ control:
         source: {device: mppt, field: pv_volts}
         above_volts: 80             # well above a dark array, well below the
                                     # open-circuit rating. Measure and adjust.
+        stale_after: 10m
+
+      # Optional. Below this charge, no heat unless it is confirmed: fresh
+      # agreeing temperatures, cold enough to heat, and panel voltage above
+      # above_volts. A charge reading that is stale or missing does not hold
+      # the heat back. Absent means no floor.
+      charge_floor:
+        sources:
+          - {device: pack1, field: state_of_charge_pct}
+          - {device: pack2, field: state_of_charge_pct}
+        below_pct: 50
         stale_after: 10m
 
       # Optional. Heat ahead of sunrise with no production, on a morning worth

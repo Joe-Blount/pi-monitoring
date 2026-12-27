@@ -73,7 +73,7 @@ VENT_STOP_KEYS = {"inside_below_f", "outside_cooler_by_less_than_f",
 HEATER_KEYS = {"type", "enabled", "control_pin", "polarity", "on_stale_data",
                "temperature", "heat_if_all", "stop_if_any", "heat_dwell",
                "stop_dwell", "min_run", "min_off", "require_production",
-               "limits", "preheat", "readback"}
+               "limits", "preheat", "charge_floor", "readback"}
 HEATER_TEMPERATURE_KEYS = {"sources", "fallback_sources", "max_disagreement_f",
                            "stale_after"}
 HEATER_START_KEYS = {"coldest_below_f"}
@@ -82,6 +82,7 @@ HEATER_PRODUCTION_KEYS = {"enabled", "source", "above_volts", "stale_after"}
 HEATER_LIMIT_KEYS = {"max_run_per_day", "cooldown"}
 PREHEAT_KEYS = {"enabled", "lead", "soc", "soc_above_pct", "forecast"}
 PREHEAT_SOC_KEYS = {"sources", "stale_after"}
+CHARGE_FLOOR_KEYS = {"sources", "below_pct", "stale_after"}
 PREHEAT_FORECAST_KEYS = {"source", "above_wm2", "stale_after"}
 
 #: Answers a heater may give for a temperature it cannot read. No default, since
@@ -658,6 +659,25 @@ def _preheat(where, raw, devices):
     }
 
 
+def _charge_floor(where, raw, devices):
+    """The charge below which heat has to be confirmed, or None when unset."""
+    if "charge_floor" not in raw:
+        return None
+    block = _block(where, raw, "charge_floor", CHARGE_FLOOR_KEYS)
+    at = where + " charge_floor"
+    _required(at, block, "sources", "below_pct", "stale_after")
+    below = _number(at, block["below_pct"], "below_pct")
+    if not 0 < below < 100:
+        _fail(at, "below_pct must be a percentage between 0 and 100, found %r"
+                  % (block["below_pct"],))
+    return {
+        "sources": _sources(at, block, devices),
+        "below_pct": below,
+        "stale_after": _duration(at, block["stale_after"], "stale_after",
+                                 allow_zero=False),
+    }
+
+
 def _battery_heater(where, raw, devices):
     """A battery heater's sensors, bounds, gates, limits and preheat.
 
@@ -742,6 +762,7 @@ def _battery_heater(where, raw, devices):
         "max_run_per_day": cap,
         "cooldown": _duration(where, limits["cooldown"], "cooldown"),
         "preheat": _preheat(where, raw, devices),
+        "charge_floor": _charge_floor(where, raw, devices),
     }
 
 

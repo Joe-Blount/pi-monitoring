@@ -2340,9 +2340,9 @@ def test_a_cold_pack_in_the_dark_stays_off_and_says_production_stopped_it():
     assert decision.reason_code == decide.THERMAL
 
 
-def test_stale_production_with_good_temperatures_gives_no_ordinary_heat():
+def test_stale_production_with_good_cold_temperatures_heats_on_temperature_alone():
     decision, _ = heater(heat_world(volts_age=601.0))
-    assert not decision.connected
+    assert decision.connected
     assert decision.reason_code == decide.NO_READING
     assert "pv_volts" in decision.reason
 
@@ -2626,19 +2626,88 @@ def test_the_fallback_does_not_heat_in_the_dark():
     assert decision.reason_code == decide.NO_READING
 
 
-def test_with_neither_temperature_nor_production_it_is_off():
+def test_with_neither_temperature_nor_production_it_heats_by_default():
     decision, state = heater(heat_world(temps=UNREADABLE, volts=None))
-    assert not decision.connected
+    assert decision.connected
     assert decision.reason_code == decide.NO_READING
     assert decision.decided_on is None
 
 
-def test_a_running_heater_stops_at_once_when_nothing_at_all_can_be_read():
-    spec = dict(HEATER, stop_dwell=3600.0)
-    state = heating(spec=spec)
+def test_a_running_heater_keeps_running_when_nothing_at_all_can_be_read():
+    state = heating()
     decision, _ = heater(heat_world(temps=UNREADABLE, volts=None), state=state,
-                         mono=30.0, spec=spec)
+                         mono=30.0)
+    assert decision.connected
+
+
+def test_sensors_that_disagree_with_no_production_reading_stay_off():
+    decision, _ = heater(heat_world(temps=(35.0, 35.0, 35.0, 60.0), volts=None))
     assert not decision.connected
+    assert decision.reason_code == decide.NO_READING
+
+
+def test_a_fresh_sensor_at_the_hard_stop_beats_the_default_heat():
+    decision, _ = heater(heat_world(temps=(104.0, None, None, None),
+                                    volts=None))
+    assert not decision.connected
+
+
+# ... the charge floor
+
+FLOORED = dict(HEATER, charge_floor={
+    "sources": PREHEAT["soc_sources"], "below_pct": 50.0, "stale_after": 600.0})
+
+
+def test_above_the_charge_floor_nothing_changes():
+    assert heater(heat_world(soc=(60.0, 60.0)), spec=FLOORED)[0].connected
+    assert heater(heat_world(temps=UNREADABLE, soc=(60.0, 50.0)),
+                  spec=FLOORED)[0].connected
+
+
+def test_below_the_charge_floor_confirmed_cold_and_charging_still_heats():
+    decision, _ = heater(heat_world(soc=(45.0, 60.0)), spec=FLOORED)
+    assert decision.connected
+
+
+def test_below_the_charge_floor_one_low_pack_holds_the_heat_back_on_a_fallback():
+    decision, _ = heater(heat_world(temps=UNREADABLE, soc=(45.0, 60.0)),
+                         spec=FLOORED)
+    assert not decision.connected
+    assert "below 50" in decision.reason
+
+
+def test_below_the_charge_floor_no_temperature_and_no_production_stays_off():
+    decision, _ = heater(heat_world(temps=UNREADABLE, volts=None,
+                                    soc=(45.0, 45.0)), spec=FLOORED)
+    assert not decision.connected
+
+
+def test_below_the_charge_floor_missing_production_stays_off():
+    decision, _ = heater(heat_world(volts=None, soc=(45.0, 45.0)),
+                         spec=FLOORED)
+    assert not decision.connected
+
+
+def test_below_the_charge_floor_disagreeing_sensors_stay_off():
+    decision, _ = heater(heat_world(temps=(35.0, 35.0, 35.0, 50.1),
+                                    soc=(45.0, 45.0)), spec=FLOORED)
+    assert not decision.connected
+
+
+def test_below_the_charge_floor_preheat_stays_off():
+    decision, _ = heater(heat_world(volts=DARK, soc=(45.0, 45.0)), when=DAWN,
+                         spec=FLOORED)
+    assert not decision.connected
+
+
+def test_an_unreadable_charge_does_not_hold_the_heat_back():
+    world = heat_world(temps=UNREADABLE, soc=(None, None))
+    assert heater(world, spec=FLOORED)[0].connected
+
+
+def test_a_stale_charge_does_not_hold_the_heat_back():
+    world = heat_world(temps=UNREADABLE, soc=(45.0, 45.0), temp_age=601.0)
+    assert heater(world, spec=FLOORED)[0].connected
 
 
 def test_sensors_that_disagree_fall_back_to_production():

@@ -232,8 +232,11 @@ control:
       #
       # That covers sensors that cannot be believed as well as ones that cannot
       # be read: max_disagreement_f below sends those here too. With the panels
-      # unread as well there is no case for heat, so it is off. The hard stop
-      # below still applies to any sensor that is reading.
+      # unread as well, it heats by default, unless the sensors disagree, which
+      # leaves it off. Panels unread with good cold temperatures heats on
+      # temperature alone. The charge floor below holds all of this back while
+      # the bank is low. The hard stop still applies to any sensor that is
+      # reading.
       on_stale_data: fallback
 
       temperature:
@@ -247,11 +250,8 @@ control:
           - {device: pack2, field: temp_1}
           - {device: pack2, field: temp_2}
 
-        # No ambient fallback on this node. The garage DHT22 deliberately
-        # stays on its old compiled telegraf plugin, so this software does not
-        # read it, and naming it here would be a source that never resolves.
-        # With no fallback, a stale pack reading degrades to heating on
-        # production alone, which is what the existing dumb heater does.
+        # No ambient fallback is allowed. A stale pack reading degrades to
+        # heating on production alone, which is what the plain heater does.
         fallback_sources: []
 
         max_disagreement_f: 15
@@ -281,6 +281,17 @@ control:
         # voltage is set by the sun and cannot be suppressed by the battery.
         source: {device: inverter, field: pv_volts}
         above_volts: 80
+        stale_after: 10m
+
+      # Below this charge, no heat unless it is confirmed: fresh agreeing
+      # temperatures, cold enough to heat, and panel voltage above the
+      # threshold above. A charge reading that is stale or missing does not
+      # hold the heat back.
+      charge_floor:
+        sources:
+          - {device: pack1, field: state_of_charge_pct}
+          - {device: pack2, field: state_of_charge_pct}
+        below_pct: 50
         stale_after: 10m
 
       # Heat before the sun comes up, so the first of it can reach the cells
