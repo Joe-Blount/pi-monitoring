@@ -846,6 +846,22 @@ else
     echo "    timer off: this node has no /etc/monitoring/wavlink-recover.yaml"
 fi
 
+echo "==> uplink"
+# Only a node given the configuration file moves its routes. It needs two ways
+# out, so most nodes never have it.
+install -m 0644 "$REPO/deploy/monitoring-uplink.service" \
+    /etc/systemd/system/monitoring-uplink.service
+install -m 0644 "$REPO/deploy/monitoring-uplink.timer" \
+    /etc/systemd/system/monitoring-uplink.timer
+systemctl daemon-reload
+if [[ -f /etc/monitoring/uplink.yaml ]]; then
+    systemctl enable --now monitoring-uplink.timer >/dev/null 2>&1 || true
+    echo "    timer on: a check runs every minute"
+else
+    systemctl disable --now monitoring-uplink.timer >/dev/null 2>&1 || true
+    echo "    timer off: this node has no /etc/monitoring/uplink.yaml"
+fi
+
 echo "==> what is installed"
 # The host device publishes this record, so a dashboard can say which commit
 # each machine last installed and when. Written after every step that puts

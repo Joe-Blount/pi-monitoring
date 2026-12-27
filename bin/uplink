@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Move a node's preferred way out when the first one is up but dead.
+
+    uplink check             what the timer runs
+    uplink check --dry-run   say what a check would do, change nothing
+    uplink status            the counters and the default routes
+"""
+
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+from monitoring import uplink  # noqa: E402
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    check = sub.add_parser("check", help="one check")
+    check.add_argument("--dry-run", action="store_true")
+    sub.add_parser("status", help="counters and default routes")
+    args = parser.parse_args(argv)
+    try:
+        config = uplink.load_config()
+    except (OSError, uplink.UplinkError) as exc:
+        sys.stderr.write("uplink: %s\n" % exc)
+        return 2
+    if args.command == "check":
+        uplink.check(config, uplink.run_command, dry_run=args.dry_run)
+        return 0
+    print(json.dumps(uplink.load_state()))
+    for name in (config["primary"], config["backup"]):
+        print(name, uplink.default_routes(uplink.run_command, name))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

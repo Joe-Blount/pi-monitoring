@@ -1,0 +1,17 @@
+# Copy to /etc/monitoring/uplink.yaml on a node with two ways out. The node
+# runs the check only when this file exists. Every key is optional.
+
+# The way out that is preferred, and the one used when it is up but dead.
+primary: eth0
+backup: wlan0
+
+# A way out counts as alive when any of these answers a ping through it.
+probe_hosts: [1.1.1.1, 8.8.8.8]
+
+# Checks run once a minute. The first way out is demoted after this many dead
+# checks in a row, and promoted after this many live ones.
+fail_checks: 3
+recover_checks: 3
+
+# Added to the metric of a demoted route.
+demote_by: 1000

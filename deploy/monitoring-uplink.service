@@ -1,0 +1,16 @@
+# One check of the node's two ways out. See monitoring/uplink.py.
+#
+# Separate from the load controller on purpose: a node may have no control at
+# all, and a route change must never wait on the controller's loop.
+
+[Unit]
+Description=Prefer the working internet uplink
+After=network.target
+
+[Service]
+Type=oneshot
+# Root, because changing routes needs it.
+ExecStart=/opt/monitoring/bin/uplink check
+StateDirectory=uplink
+StateDirectoryMode=0755
+TimeoutStartSec=2min

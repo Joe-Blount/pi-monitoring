@@ -1,0 +1,12 @@
+# One check every minute. Calendar rather than relative to the last run, so a
+# check that fails or a clock that jumps never stops the next one.
+
+[Unit]
+Description=Check the internet uplinks every minute
+
+[Timer]
+OnCalendar=minutely
+Unit=monitoring-uplink.service
+
+[Install]
+WantedBy=timers.target

@@ -1325,6 +1325,30 @@ it names came from this unit. Both are root-only and neither is in this
 repository. Take a fresh export after any change to the Wavlink. Never upgrade
 this unit's firmware: it runs a custom build.
 
+## A node with two ways out
+
+A node can have a cable to one router and a wireless link to another. The kernel
+prefers the cable while it has a link, even when the router behind it passes
+nothing. A node with /etc/monitoring/uplink.yaml checks both ways out every
+minute. It pings through each one on its own. After three dead checks in a row on
+the preferred way, it raises that route's metric by 1000, so the other way wins.
+It keeps the route and keeps testing it. After three live checks in a row it
+takes the 1000 off again. If both ways are dead it changes nothing.
+
+The wireless side needs its network saved on the node first. Add it with
+wpa_supplicant, or with NetworkManager on a node that has it. The password is
+entered on the node and is not kept in this repository. deploy/uplink.yaml.example
+lists the keys. Every key is optional.
+
+```
+sudo /opt/monitoring/bin/uplink status          # counters and default routes
+sudo /opt/monitoring/bin/uplink check --dry-run # what a check would do
+journalctl -u monitoring-uplink -n 50
+```
+
+This helps only when the preferred router is the fault. When the internet itself
+is down, both ways are dead.
+
 ## What to do when a Pi will not boot
 
 Check power first: a brownout that drops a Pi mid-write is a far more common
