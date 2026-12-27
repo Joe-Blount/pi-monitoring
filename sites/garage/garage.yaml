@@ -182,32 +182,33 @@ control:
   # first four channels of the same layout the other nodes use for eight: the
   # same pin carries the same channel everywhere. Channel 1 is GPIO 17
   # (physical 11), channel 2 is GPIO 18 (12), channel 3 is GPIO 27 (13) and
-  # channel 4 is GPIO 22 (15). The board's input VCC is 3V3 on physical 17.
-  # The board's own ground goes to the power supply with the coil supply, not
-  # to the Pi: with the jumper removed the inputs return through the Pi's
-  # pins, so physical 14, 16 and 18 are not wired.
+  # channel 4 is GPIO 22 (15). Physical 14, 16 and 18 are not wired.
   #
-  # Channels 3 and 4 have no load yet. They are wired so a load added later
-  # needs no visit, and held here so nothing else can take either pin.
-  spare_pins: [27, 22]
+  # Channel 1 switches the router through its normally closed contact, so
+  # energizing it cuts the router. The controller never drives it. Channel 2
+  # is for the fan and channel 3 has no load. Channel 4 switches the heater
+  # through its normally open contact. Pins with no load here are held so
+  # nothing else can take them.
+  spare_pins: [17, 27]
 
-  # The board energizes a coil when its input is pulled to ground. Wired so an
-  # undriven pin leaves every coil off: the JD-VCC jumper is removed, the
-  # coils take 5 V from the supply on JD-VCC, and the input side's VCC takes
-  # the Pi's 3.3 V on physical 17, so a dead Pi takes the inputs down with it.
-  # Watch the indicator LEDs through a boot and a killed controller before
-  # connecting anything (docs/bringup.md, relays).
+  # The relay board energizes a coil when its input is pulled to ground. Its
+  # input side needs about 5 V, and 3.3 V on VCC does not pull a coil in. So
+  # VCC and JD-VCC both take the 5 V supply. With that wiring a pin the Pi
+  # leaves undriven can leave its coil on: at boot, after a crash and with the
+  # Pi off. That would open the router's contact and close the heater's. A
+  # buffer between the Pi and the board gives a defined off state, and with
+  # one the trigger is high. See docs/bringup.md.
   relay_trigger: low
 
   loads:
 
-    # A small fan aimed at the Pi, on channel 1. Energize to run: a dead Pi
+    # A small fan aimed at the Pi, on channel 2. Energize to run: a dead Pi
     # needs no cooling, so the fan stays off. A fan that has had a reading and
     # loses it runs, and before its first reading after a boot it stays off.
     cpu_fan:
       type: cpu_fan
       enabled: false                  # the relay is not wired
-      control_pin: 17                 # physical 11
+      control_pin: 18                 # physical 12
       polarity: energize_to_connect
       source: {device: host, field: cpu_temp_f}
       stale_after: 2m
@@ -221,8 +222,8 @@ control:
 
     battery_heating:
       type: battery_heating
-      enabled: false                  # the relay is not wired
-      control_pin: 18                 # physical 12
+      enabled: false                  # until the relay is tested
+      control_pin: 22                 # physical 15
       polarity: energize_to_connect   # a dead Pi must not leave a heater on
 
       # Falls back rather than refusing. Heating without a temperature is just

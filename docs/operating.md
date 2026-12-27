@@ -1396,8 +1396,8 @@ seconds on one run, so a check waits for that before it judges.
 | blind1 / downstairs | cpu fan | 24 | 18 | off (normally open) |
 | blind1 / upstairs | cpu fan | 24 | 18 | off (normally open) |
 | blind1 / upstairs | vent fan | 26 | 37 | off (normally open) |
-| garage | cpu fan | 17 | 11 | off (normally open) |
-| garage | battery heating | 18 | 12 | off (normally open) |
+| garage | cpu fan | 18 | 12 | off (normally open) |
+| garage | battery heating | 22 | 15 | off (normally open) |
 
 Of these, the two camera groups, the recorder, the CPU fans, the vent fan
 and battery heating are load types the controller drives. Irrigation is declared

@@ -794,14 +794,15 @@ def test_the_garage_control_block_is_accepted_as_it_stands_and_drives_nothing():
     assert node.control["relay_trigger"] == "low"
 
 
-def test_the_garage_relay_channels_sit_on_the_first_four_pins_of_the_block():
+def test_the_garage_loads_sit_on_their_own_channels_of_the_block():
     """Channel 1 to 4 are GPIO 17, 18, 27 and 22, the same pins the eight
-    channel nodes use for their first four. The two without a load are held."""
+    channel nodes use for their first four. The router is on channel 1 and the
+    heater on channel 4. Pins with no load here are held."""
     node = load(REPO / "sites" / "garage" / "garage.yaml")
     loads = node.control["loads"]
-    assert loads["cpu_fan"]["control_pin"] == 17
-    assert loads["battery_heating"]["control_pin"] == 18
-    assert node.control["spare_pins"] == [27, 22]
+    assert loads["cpu_fan"]["control_pin"] == 18
+    assert loads["battery_heating"]["control_pin"] == 22
+    assert node.control["spare_pins"] == [17, 27]
 
 
 def test_the_garage_box_sensor_shares_the_other_nodes_pin():
@@ -828,7 +829,7 @@ def test_the_garage_heating_block_parses_once_enabled_with_its_devices():
         device.enabled = True
     heater = control_spec.load_control(node)["battery_heating"]
 
-    assert heater["control_pin"] == 18
+    assert heater["control_pin"] == 22
     assert heater["polarity"] == "energize_to_connect"
     assert heater["on_stale_data"] == "fallback"
     assert sorted((s["device"], s["field"]) for s in heater["sources"]) == [
