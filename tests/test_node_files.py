@@ -787,10 +787,10 @@ def garage_heating(**control):
     return node
 
 
-def test_the_garage_control_block_is_accepted_as_it_stands_and_drives_nothing():
-    """Nothing forced. The relays are not wired, so every load is off."""
+def test_the_garage_control_block_drives_the_heater_alone():
+    """The fan has no relay connected, so the heater is the one load."""
     node = load(REPO / "sites" / "garage" / "garage.yaml")
-    assert control_spec.load_control(node) == {}
+    assert sorted(control_spec.load_control(node)) == ["battery_heating"]
     assert node.control["relay_trigger"] == "low"
 
 
@@ -866,18 +866,20 @@ def test_the_garage_heating_block_is_refused_without_a_relay_trigger():
 
 
 def test_the_garage_heating_block_is_refused_while_the_forecast_is_disabled():
-    """As the file stands, enabling the load alone says which device is off
-    rather than running a preheat that could never pass its gate."""
+    """Enabling the load alone says which device is off rather than running a
+    preheat that could never pass its gate."""
+    node = load(REPO / "sites" / "garage" / "garage.yaml")
+    node.find("forecast").enabled = False
     with pytest.raises(control_spec.SpecError) as raised:
-        control_spec.load_control(garage_heating(relay_trigger="high"))
+        control_spec.load_control(node)
     assert "forecast" in str(raised.value)
 
 
-def test_the_garage_forecast_device_is_declared_and_disabled():
+def test_the_garage_forecast_device_is_declared_and_enabled():
     node = load(REPO / "sites" / "garage" / "garage.yaml")
     forecast = node.find("forecast")
     assert forecast.driver == "open_meteo"
-    assert forecast.enabled is False
+    assert forecast.enabled is True
 
 
 def test_the_example_heating_block_parses_once_enabled_with_its_devices():

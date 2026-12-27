@@ -116,14 +116,14 @@ devices:
   # The position comes from /etc/monitoring/location.yaml and is rounded before
   # it leaves the machine. Never write one here: this file is public.
   #
-  # Disabled until the heater goes into service, because the load's preheat names
-  # it and nothing else on this node wants it. Enabled by itself it is harmless.
+  # Enabled with the heater, because the load's preheat names it and nothing
+  # else on this node wants it.
   # Read with the packs on the slow schedule: its ten seconds and five of grace
   # bring that schedule to 105 of the collector's 120 seconds.
   - name: forecast
     driver: open_meteo
     mode: poll
-    enabled: false
+    enabled: true
     tags: {location: forecast}
     params:
       hours: 4
@@ -146,7 +146,7 @@ devices:
     driver: control
     mode: poll
     interval: 30s
-    enabled: false
+    enabled: true
     params: {path: /run/monitoring/control.json}
     tags: {location: control}
 
@@ -161,21 +161,17 @@ devices:
 # cold enough to be the thing standing in the way, and only when the sun can
 # pay for it.
 #
-# Leave control disabled until the relay is wired and the probe reads. Turning
-# it on with no heater attached does nothing useful and makes the dashboard
-# claim a load exists.
-#
-# To put it in service: set enabled: true here, on the load, on the control and
-# forecast devices, and on the box sensor if the load is to use it. The
-# controller refuses to start if any of those is missed. The heat tape runs
-# from the relay's normally open contacts, so a de-energized relay is heat off,
-# and the relay's contact rating has to cover the tape's current.
+# To take it out of service, set enabled: false on the control block, on the
+# load, and on the control and forecast devices. The controller refuses to
+# start if any of those is missed. The heat tape runs from the relay's normally
+# open contacts, so a de-energized relay is heat off, and the relay's contact
+# rating has to cover the tape's current.
 #
 # The tape probably has a thermostat of its own, stopping it near 40 to 50 F,
 # with the snap-disc in series. So heat commanded with no draw behind it is
 # normal, not a fault, and nothing here reads the draw back.
 control:
-  enabled: false
+  enabled: true
   loop_interval: 30s
 
   # The relay channels share one 2x4 connector on physical pins 11 to 18, the
@@ -207,7 +203,7 @@ control:
     # loses it runs, and before its first reading after a boot it stays off.
     cpu_fan:
       type: cpu_fan
-      enabled: false                  # the relay is not wired
+      enabled: false                  # no fan is connected
       control_pin: 18                 # physical 12
       polarity: energize_to_connect
       source: {device: host, field: cpu_temp_f}
@@ -222,7 +218,7 @@ control:
 
     battery_heating:
       type: battery_heating
-      enabled: false                  # until the relay is tested
+      enabled: true
       control_pin: 22                 # physical 15
       polarity: energize_to_connect   # a dead Pi must not leave a heater on
 
